@@ -148,7 +148,7 @@ with `MODEL=` pointing at it.
 
 ## License
 
-Our code and docs: MIT ([LICENSE](../LICENSE)). `plugin/gptoss031/tags.py` is adapted from vLLM (Apache-2.0).
+Our code and docs: MIT ([LICENSE](../../LICENSE)). `plugin/gptoss031/tags.py` is adapted from vLLM (Apache-2.0).
 Antidoom is not included: `antidoom/` expects your own clone of it, which keeps its Apache-2.0 license. gpt-oss-20b
 and any merge of it fall under its Apache-2.0 license.
 

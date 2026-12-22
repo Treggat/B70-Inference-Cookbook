@@ -35,7 +35,7 @@ Most B70 write-ups cover base Qwen3.8 in GPTQ or EXL3. This one covers:
   confidence, and a 1.7x GDN kernel ([docs/RESULTS.md](docs/RESULTS.md#what-we-tried-and-dropped))
 
 Before vLLM we ran the same model on llama.cpp SYCL with our own kernel patches. That work is in
-[b70-llamacpp-cookbook](https://github.com/Treggat/b70-llamacpp-cookbook).
+the [llama.cpp recipe](../../llama.cpp/qwen38-27b/README.md).
 
 ## Results
 
@@ -178,7 +178,7 @@ We link to the upstream patches and don't copy them in. `apply_stack.sh` fetches
 
 ## License
 
-Our code and docs: MIT ([LICENSE](../LICENSE)). Upstream patches and kernels keep their own licenses. The exception is
+Our code and docs: MIT ([LICENSE](../../LICENSE)). Upstream patches and kernels keep their own licenses. The exception is
 `patches/vsplit-verify/b70-verify-kernels.patch`: it modifies vllm-xpu-kernels sources, which are Apache-2.0, and is
 offered under Apache-2.0 too (its license file sits beside it).
 

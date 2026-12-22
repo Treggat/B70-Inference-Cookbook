@@ -8,14 +8,16 @@ Run `python tools/check_docs.py` before every commit. It must print `OK`.
 
 ## What this repo is
 
-Recipes for serving LLMs on the Intel Arc Pro B70 (32 GB) with vLLM XPU. One folder per model. Every number was
+Recipes for serving LLMs on the Intel Arc Pro B70 (32 GB). One chapter per engine, one folder per model in it. Every number was
 measured by us on our own box, and every number can be traced to a raw file in that recipe's `results/`.
 
 ```
-README.md             front page: one row per recipe, what the recipes share
+README.md             front page: pick an engine, or start from the model
 AGENTS.md             this file (CLAUDE.md just points here)
-tools/check_docs.py   link, layout and hygiene checks
-<recipe>/             one model, e.g. qwen38-709l/, gpt-oss-20b/
+docs/                 what every engine shares: hardware, measuring, the results sheet
+tools/check_docs.py   link, layout and hygiene checks (tools/test_check_docs.py tests it)
+<engine>/README.md    the chapter: what the engine is, one row per recipe, what its recipes share
+<engine>/<recipe>/    one model on that engine, e.g. vllm/qwen38-709l/
   README.md           the recipe page: what it is, current results, quick start, layout, credits
   docs/RECIPE.md      how to build, patch and serve it, step by step
   docs/RESULTS.md     every measurement, with its conditions and raw file (once they outgrow the page)
@@ -33,9 +35,10 @@ tools/check_docs.py   link, layout and hygiene checks
 | something that broke | one bullet in `docs/PITFALLS.md`, under the right heading | |
 | a new patch, script or bench | its folder | a row in the recipe README's **Layout** table |
 | a new patch set with its own design | `patches/<name>/README.md` beside the code | link it from the recipe README |
-| a new model | a new `<recipe>/` folder following the tree above | one row in the front-page table |
-| a recipe we stop running | move its row from the front-page table to the front page's **Archive** section; the folder stays where it is | say on the recipe page that it is no longer run, and since when |
-| something the recipes share (engine pins, card pinning) | the front page, "What the recipes share" | |
+| a new model | a new `<engine>/<recipe>/` folder following the tree above, with the [results sheet](docs/results-sheet.md) filled in | one row on the chapter page, one cell on the front page |
+| a new engine | a new `<engine>/` folder with a chapter page | one row in the front page's engine table |
+| a recipe we stop running | move its row to the chapter page's **Archive** section and mark it on the front page; the folder stays where it is | say on the recipe page that it is no longer run, and since when |
+| something the recipes share (engine pins, card pinning) | the chapter page; if it holds for every engine, `docs/` | |
 
 Paths in a recipe are relative to that recipe's folder. Link between files with relative Markdown links, never with
 absolute GitHub URLs to this repo.
@@ -54,7 +57,8 @@ absolute GitHub URLs to this repo.
 ## Numbers
 
 - Every number in a doc comes from a file in `results/`, or from a command anyone can rerun. Name the file next to the
-  table.
+  table. (Exception: the llama.cpp recipe is older than this rule and has no raw files.)
+- Two numbers stand side by side as a comparison only when the same prompts were used. A test that was not run says "not measured".
 - Give the conditions: vLLM version, card count, quant, context, streams, thinking on or off, greedy or sampled,
   date (YYYY-MM-DD). Say when a run is a single pass and what the noise is (±5% for our single runs).
 - Don't round a measured number into a nicer one. Don't compare numbers from different scripts or different days
@@ -79,8 +83,9 @@ absolute GitHub URLs to this repo.
 ## Credits and licenses
 
 - Credit every person and project a recipe builds on, with a link, in that recipe's **Credits** section.
-- Upstream patches are **fetched at a pinned commit**, not copied in (see `qwen38-709l/scripts/apply_stack.sh`). If a
-  file must be copied (kernel patches in `gpt-oss-20b/kernels/patches/`), keep its license file beside it.
+- Upstream patches are **fetched at a pinned commit**, not copied in (see `vllm/qwen38-709l/scripts/apply_stack.sh`). If a
+  file must be copied (kernel patches in `vllm/gpt-oss-20b/kernels/patches/`), keep its license file beside it.
+- Never present Xenithium as ours: Fusion is "Xenithium by Niluthon, plus our patches", and those patches are Apache-2.0.
 - Our code and docs are MIT. Don't add code under another license without saying so in the recipe's License section.
 
 ## Hygiene
@@ -95,12 +100,12 @@ absolute GitHub URLs to this repo.
 
 ## Changing the repo
 
-- One topic per branch and per PR. Branch names: `<recipe>/<topic>` (`qwen38-709l/combo-depth`) or
+- One topic per branch and per PR. Branch names: `<engine>/<recipe>/<topic>` (`vllm/qwen38-709l/combo-depth`) or
   `docs/<topic>` for repo-wide edits.
-- Commit subjects start with the recipe folder or the file touched: `qwen38-709l: ...`, `gpt-oss-20b: ...`,
+- Commit subjects start with the recipe folder or the file touched: `vllm/qwen38-709l: ...`, `fusion/qwen4-35b-a3b: ...`,
   `README: ...`. Imperative, under 72 characters. The body says what changed and why, with the key numbers.
 - Commits are authored by **Treggat <taggert2222@gmail.com>**. Each AI that worked on the change adds a trailer, e.g.
-  `Co-Authored-By: Claude <noreply@anthropic.com>`. PR descriptions end "Opened by Treggat, assisted by ...".
+  `Co-Authored-By: Claude <claude@treggat.us>`. PR descriptions end "Opened by Treggat, assisted by ...".
 - Never push to `main`. Never merge a PR yourself unless the owner asked you to in this conversation.
 - A change to serving flags, patches or weights isn't done until its recipe's sanity tests pass on real hardware
   (`bench/crossing.py` and `bench/bench.py` for the 709-L, `plugin/selftest.py`, `bench/tool_flow.py` and
@@ -111,6 +116,6 @@ absolute GitHub URLs to this repo.
 
 1. `python tools/check_docs.py` prints `OK`.
 2. Every new file is in a Layout table; every removed file is out of it.
-3. The front-page row, the recipe README and RECIPE.md agree on the current config and headline speeds.
+3. The front-page cell, the chapter row, the recipe README and RECIPE.md agree on the current config and headline speeds.
 4. New numbers name their raw file and conditions.
 5. `git status` shows no local config, outputs or `.bak` files staged.

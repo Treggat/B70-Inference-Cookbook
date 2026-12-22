@@ -13,7 +13,7 @@ PASS gate: CPU-quantized head (rounding ties vs the CUDA build) -> ON
 PASS gate: other row count -> OFF
 [B70] draft shortlist: OFF: no int4 draft head on this model (B70_DRAFT_LMHEAD_INT4 off or another drafter)
 PASS gate: no int4 head -> OFF
-[B70] draft shortlist: OFF: cannot load 'G:\\AI\\Projects\\b70-scratch\\claude\\vllm-709L\\draft-pass\\shortlist\\shortlist_r512.pt.missing': FileNotFoundError(2, 'No such file or directory')
+[B70] draft shortlist: OFF: cannot load '<local path>/shortlist_r512.pt.missing': FileNotFoundError(2, 'No such file or directory')
 PASS gate: missing artifact -> OFF
 [B70] draft shortlist: ON: rank 512, N 128, block off, 98816 rows, head fingerprint 696c55ee3aa87e40 (nibbles equal 0.99855, max diff 1), built 2026-10-22 19:15
 PASS N=128 block=0: active

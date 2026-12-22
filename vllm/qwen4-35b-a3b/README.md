@@ -162,6 +162,6 @@ else, change the path in `serve/qwen4.extra`. Thinking is on by default; `reason
 
 ## License
 
-Our code and docs: MIT ([LICENSE](../LICENSE)). The fp8 output head helper inside [`patch_qwen4_b70.py`](../qwen4-35b-a3b-vision/patches/patch_qwen4_b70.py) is
+Our code and docs: MIT ([LICENSE](../../LICENSE)). The fp8 output head helper inside [`patch_qwen4_b70.py`](../qwen4-35b-a3b-vision/patches/patch_qwen4_b70.py) is
 riceharvest's (MIT, [`LICENSE-riceharvest`](../qwen4-35b-a3b-vision/patches/LICENSE-riceharvest)). The model, the quantized checkpoint and the MTP layer are
 Apache-2.0; read the model cards before you use them.

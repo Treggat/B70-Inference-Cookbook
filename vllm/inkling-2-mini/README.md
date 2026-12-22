@@ -178,5 +178,5 @@ times. [docs/PITFALLS.md](docs/PITFALLS.md) has what broke.
 
 ## License
 
-Our code and docs: MIT ([LICENSE](../LICENSE)). `patches/b70_target_lmhead_fp8.py` derives from riceharvest's helper
+Our code and docs: MIT ([LICENSE](../../LICENSE)). `patches/b70_target_lmhead_fp8.py` derives from riceharvest's helper
 (MIT, `patches/LICENSE-riceharvest`). The model keeps its own license; read the model card before you use it.

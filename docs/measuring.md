@@ -1,4 +1,6 @@
-# 6. Measuring honestly
+# Measuring honestly
+
+Written during the llama.cpp work, so its examples name that server and its two tiers. The rules hold for every engine.
 
 - **Read the generated text, not just the t/s.** A fast kernel that produces garbage looks great in a
   benchmark. Every candidate we promoted was checked by reading its output and by a KL/perplexity comparison
@@ -16,4 +18,4 @@
 - **Variance is 5-13% run to run.** Treat differences under 5% as noise; repeat before you believe them.
 - **Do not run `llama-bench` while the server can reload the model.** Two collisions caused GPU engine resets.
 - **Switch sampler modes in your smoke test** (logprobs, `top_k 0`, tool calls). See
-  [the Tier B rules](04-launch-xmx.md#rules-that-will-bite-you).
+  [the Tier B rules](../llama.cpp/qwen38-27b/docs/RECIPE.md#rules-that-will-bite-you).

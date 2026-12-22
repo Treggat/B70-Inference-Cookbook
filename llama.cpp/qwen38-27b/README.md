@@ -1,4 +1,4 @@
-# B70 llama.cpp Cookbook
+# Qwen3.8-27B on llama.cpp
 
 How to run a dense 27B hybrid (the Qwen3.8-27B family, any GGUF that ships the MTP tensors) on one **Intel Arc Pro B70 (32 GB)** with llama.cpp
 SYCL, with fast prefill, image and video input, and MTP speculative decoding in the same `llama-server`.
@@ -14,19 +14,17 @@ pay off. It has two tiers:
 Tier A is small, easy to rebase, and is what most people should run. Tier B roughly doubles decode, but it is
 27 patches (~17.5k lines, mostly SYCL kernels) pinned to one upstream tag, most of it behind environment
 switches, and it is **no longer maintained** (see [Status](#status)). Everything needed to build either tier is in
-this repo.
+this folder.
 
 ## Start here
 
-1. [Hardware checklist](recipes/01-hardware.md): ReBAR, PCIe link, VRAM budget.
-2. [Build](recipes/02-build.md): Tier A and Tier B, both in Docker.
-3. [Launch, Tier A](recipes/03-launch-stock.md): the server command, flag by flag.
-4. [Launch, Tier B](recipes/04-launch-xmx.md): the XMX server command and its switches.
-5. [Vision and video](recipes/05-vision-video.md): image budgets, sending video, frame control.
-6. [Measuring honestly](recipes/06-measuring.md): how not to fool yourself.
+1. [Hardware checklist](../../docs/hardware.md): ReBAR, PCIe link, memory.
+2. [Recipe](docs/RECIPE.md): build either tier in Docker, launch it, images and video.
+3. [Results](docs/RESULTS.md): the measured numbers, and what the three patches fix.
+4. [Pitfalls](docs/PITFALLS.md): everything we tried that did not help.
+5. [Measuring honestly](../../docs/measuring.md): how not to fool yourself.
 
-Then [`numbers.md`](numbers.md) for the measured results and [`dead-ends.md`](dead-ends.md) for everything
-that did not help.
+This recipe has no raw result files: it was written before we kept them.
 
 ## The short version
 
@@ -42,7 +40,7 @@ that did not help.
 
 ## Status
 
-Finished, October 2026. We moved our main server to vLLM ([B70-Vllm-Cookbook](https://github.com/Treggat/B70-Vllm-Cookbook)),
+Finished, October 2026. We moved our main server to vLLM (the [vLLM chapter](../../vllm/README.md)),
 so neither tier gets new work. Upstream has moved on;
 if you port the patches to a newer tag, expect conflicts in `ggml-sycl` and `tools/server`.
 
@@ -63,4 +61,10 @@ if you port the patches to a newer tag, expect conflicts in `ggml-sycl` and `too
 ## Licence
 
 The patches are derived from [llama.cpp](https://github.com/ggml-org/llama.cpp) and carry its MIT
-licence. The text of this cookbook is MIT as well.
+licence. The text of this recipe is MIT as well.
+
+## Layout
+
+| path | what it is |
+|---|---|
+| `patches/` | the 27 patches for upstream tag `b11095`, in order; the message at the top of each says what it adds |

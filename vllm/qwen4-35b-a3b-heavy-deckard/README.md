@@ -150,6 +150,6 @@ it adds. [docs/PITFALLS.md](docs/PITFALLS.md) has what broke.
 
 ## License
 
-Our code and docs: MIT ([LICENSE](../LICENSE)). The model and the quantized checkpoint are Apache-2.0; read the
+Our code and docs: MIT ([LICENSE](../../LICENSE)). The model and the quantized checkpoint are Apache-2.0; read the
 model cards before you use them. DavidAU's chat template and the mode texts in it are marked all rights reserved
 by their author: they are not in this repo, and `modes.json` made from them should stay on your own server.

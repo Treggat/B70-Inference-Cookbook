@@ -2,7 +2,8 @@
 """Checks the cookbook against the rules in AGENTS.md. Run from anywhere: python tools/check_docs.py
 
 - every relative Markdown link (and #anchor) resolves
-- every recipe folder has its row on the front page and the standard pages
+- every engine folder has its row on the front page; every recipe has its row on the chapter page, a cell on the front page,
+  and the standard pages
 - every file in a recipe is covered by its README's Layout table (docs/ is linked from the page itself)
 - no private hosts, local paths, internal names, secrets, .bak files or big binaries
 - the real copy of every *.example config is gitignored
@@ -16,7 +17,7 @@ import subprocess
 import sys
 from collections import Counter
 
-ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+ROOT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(__file__), ".."))
 TEXT_EXT = {".md", ".py", ".sh", ".json", ".jsonl", ".csv", ".out", ".log", ".txt", ".conf", ".yaml", ".yml",
             ".patch", ".example", ".toml", ".cfg"}
 MAX_BYTES = 1_000_000
@@ -30,6 +31,7 @@ BANNED = [
     (r"(?i)\bhearth\b", "internal tool name (say 'our router', or link the project and explain it)"),
     (r"\bDSH\b", "internal tool name (say 'our agent harness')"),
     (r"(?i)\bcard[- ][AB]\b", "internal card name (say 'the first card' / 'the second card')"),
+    (r"\bqwen4-(exp|xen)\b|\bLLM:[A-Z]|(?i:treggat\.us)|b70-(hybrid|scratch)", "name of our own setup"),
     (r"(?i)\bour scratch dir", "a file the reader can't get (ship it in bench/ or drop the reference)"),
     (r"\bhf_[A-Za-z0-9]{30,}|\bsk-[A-Za-z0-9_-]{20,}|\bgh[pousr]_[A-Za-z0-9]{30,}", "token or API key"),
 ]
@@ -67,8 +69,8 @@ def check_links(path, text, problems):
     for m in re.finditer(r"\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)", strip_code(text)):
         url = m.group(1)
         if re.match(r"[a-z]+:", url):
-            if "github.com/Treggat/B70-Vllm-Cookbook/blob" in url:
-                problems.append(f"{path}: absolute link to this repo, use a relative one: {url}")
+            if re.search(r"github.com/Treggat/(B70-Vllm-Cookbook|b70-llamacpp-cookbook|B70-Inference-Cookbook)", url, re.I):
+                problems.append(f"{path}: link to this repo or an old one, use a relative link: {url}")
             continue
         target, _, anchor = url.partition("#")
         dest = os.path.normpath(os.path.join(os.path.dirname(path), target)) if target else path
@@ -96,7 +98,12 @@ def main():
     problems = []
     all_files = files()
     front = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
-    recipes = sorted({f.split("/")[0] for f in all_files if f.count("/") == 1 and f.endswith("/README.md")})
+    engines = sorted({f.split("/")[0] for f in all_files if f.count("/") == 1 and f.endswith("/README.md")})
+    recipes = sorted({"/".join(f.split("/")[:2]) for f in all_files
+                      if f.count("/") > 1 and f.split("/")[0] in engines})
+    for e in engines:
+        if f"]({e}/README.md)" not in front:
+            problems.append(f"README.md: no front-page row linking {e}/README.md")
 
     for f in all_files:
         full = os.path.join(ROOT, f)
@@ -112,7 +119,7 @@ def main():
             text = open(full, encoding="utf-8").read()
         except UnicodeDecodeError:
             continue
-        if f in ("tools/check_docs.py", "AGENTS.md", "CLAUDE.md"):
+        if f in ("tools/check_docs.py", "tools/test_check_docs.py", "AGENTS.md", "CLAUDE.md"):
             continue
         for n, line in enumerate(text.splitlines(), 1):
             for pat, why in BANNED:
@@ -131,9 +138,15 @@ def main():
     for r in recipes:
         if f"]({r}/README.md)" not in front:
             problems.append(f"README.md: no front-page row linking {r}/README.md")
+        engine, name = r.split("/")
+        chapter = open(os.path.join(ROOT, engine, "README.md"), encoding="utf-8").read()
+        if f"]({name}/README.md)" not in chapter:
+            problems.append(f"{engine}/README.md: no row linking {name}/README.md")
         for page in RECIPE_PAGES:
             if not os.path.exists(os.path.join(ROOT, r, page)):
                 problems.append(f"{r}: missing {page}")
+        if not os.path.exists(os.path.join(ROOT, r, "README.md")):
+            continue
         readme = open(os.path.join(ROOT, r, "README.md"), encoding="utf-8").read()
         listed = layout_paths(readme)
         if listed is None:

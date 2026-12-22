@@ -1,0 +1,22 @@
+# llama.cpp on the B70
+
+[Back to the engines](../README.md)
+
+llama.cpp runs GGUF files with one server program and few moving parts. Its SYCL backend drives the B70.
+
+**State: finished, October 2026.** We moved to other engines and this chapter gets no new work. The recipe stays because it is complete: every patch it
+needs is in its folder.
+
+## Recipes
+
+| recipe | model | format | what's in it | speed on one B70 |
+|---|---|---|---|---|
+| [**Qwen3.8-27B**](qwen38-27b/README.md) | the Qwen3.8-27B family, any GGUF with the MTP tensors | Q4_K_M | two tiers: upstream plus 3 patches (small, what most people should run), or all 27 patches with our XMX kernels (about twice the decode speed); images, video and MTP in one server | ~36-38 t/s with 3 patches, ~75-80 t/s with all 27, both at 30-75k of context on real agent traffic |
+
+## Choose it when
+
+- your model is a GGUF file
+- you want one binary and one command
+- one conversation at a time is enough
+
+For many streams at once, or the newest models, use [vLLM](../vllm/README.md).

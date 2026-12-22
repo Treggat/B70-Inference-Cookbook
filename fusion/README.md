@@ -1,0 +1,47 @@
+# Fusion Engine
+
+[Back to the engines](../README.md)
+
+Fusion is [Xenithium](https://github.com/Niluthon/xenithium) by Niluthon, plus our patches. You download Xenithium from its author, apply the patches in the
+recipe's folder, and build.
+
+> **Preview.** The patches, scripts and measurements are not in this chapter yet. The pages show where they go.
+
+## Who made what
+
+**Xenithium** is the engine: a C++ and SYCL server written for the Arc Pro B70, with its own kernels, scheduler, prefix cache, speculative decoding, image input
+and OpenAI-compatible API.
+
+**Our patches** add, for Qwen4-35B-A3B on one card:
+
+| patch | what it adds |
+|---|---|
+| 1. n-gram table scale | loads the FP8 n-gram table as the public checkpoint stores it |
+| 2. 4-bit drafter | the draft model's matrices in 4 bits, for less memory traffic per draft |
+| 3. long chats | a chat that does not fit on the card is moved whole to RAM, or to a drive, and comes back without being read again |
+| 4. many pictures | pictures already read wait in RAM, so one chat can hold more of them than the card has room for |
+| 5. audio input | speech and sound through a Qwen3-Omni encoder and a trained adapter; off by default, and our adapter is not published |
+| 6. effort name | accepts `max` as a reasoning effort |
+| 7. tool calls | a real tool call is told from a quoted one by its token, so a file about tool calls is not cut short |
+
+## Recipes
+
+| recipe | model | format | what's in it | speed on one B70 |
+|---|---|---|---|---|
+| [**Qwen4-35B-A3B**](qwen4-35b-a3b/README.md) | Alibaba Qwen4-35B-A3B, image input on | AutoRound W4A16 (int4 g128), fp8 n-gram table | chats of up to 500,032 tokens, four at once, swapped to RAM when they do not fit together | not measured yet |
+
+## Choose it when
+
+- you run Qwen4-35B-A3B on one B70
+- your chats are long, or several long ones take turns
+
+For any other model, use [vLLM](../vllm/README.md).
+
+## Credits
+
+**[Niluthon](https://github.com/Niluthon/xenithium)** wrote Xenithium. Please go star it. Our patches were written, tested and measured with **Claude**
+(Anthropic), through Claude Code. The recipe page credits the model, drafter and quantization.
+
+## License
+
+Xenithium is Apache-2.0 and so are our patches to it. The text is MIT.

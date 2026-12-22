@@ -182,6 +182,6 @@ projector on one or two B70s, the data, the results, the plug-in, and what the n
 
 ## License
 
-Our code and docs: MIT ([LICENSE](../LICENSE)). The fp8 output head helper inside `patches/patch_qwen4_b70.py` is
+Our code and docs: MIT ([LICENSE](../../LICENSE)). The fp8 output head helper inside `patches/patch_qwen4_b70.py` is
 riceharvest's (MIT, `patches/LICENSE-riceharvest`). The model, the quantized checkpoint and the MTP layer are
 Apache-2.0; read the model cards before you use them.

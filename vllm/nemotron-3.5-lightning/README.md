@@ -165,6 +165,6 @@ default; `reasoning_effort` none / low / medium / high gives off / 2k / 4k / 8k 
 
 ## License
 
-Our code and docs: MIT ([LICENSE](../LICENSE)). `patches/lmhead-fp8/b70_target_lmhead_fp8.py` is riceharvest's (MIT,
+Our code and docs: MIT ([LICENSE](../../LICENSE)). `patches/lmhead-fp8/b70_target_lmhead_fp8.py` is riceharvest's (MIT,
 `patches/lmhead-fp8/LICENSE-riceharvest`). The model, the quantized checkpoint and the MTP layer keep NVIDIA's license;
 read the model card before you use them.

@@ -1,4 +1,6 @@
-# B70 vLLM Cookbook
+# vLLM on the B70
+
+[Back to the engines](../README.md)
 
 Recipes for serving LLMs on the **Intel Arc Pro B70 (32 GB)** with **vLLM 0.32 (XPU)**. Every recipe was run on
 the same box, two B70s with one model per card, and every number in it is ours. Each recipe is one folder with its
@@ -33,7 +35,7 @@ the noise.
 
 One folder per model, named after it, holding `README.md` (the page), `docs/`, and whichever of `patches/`,
 `scripts/`, `serve/`, `bench/` and `results/` it needs. Paths in a recipe are relative to its own folder. Add one row
-to the table above. When we stop running a recipe, its row moves to the Archive section and its folder stays. [AGENTS.md](AGENTS.md) has the full house rules (for people and AI agents alike), and
+to the table above and a cell on the [front page](../README.md). When we stop running a recipe, its row moves to the Archive section and its folder stays. [AGENTS.md](../AGENTS.md) has the full house rules (for people and AI agents alike), and
 `python tools/check_docs.py` checks links, layout tables and hygiene before a commit.
 
 ## Archive
@@ -51,8 +53,8 @@ useful to someone with a B70. Nothing below is kept up to date.
 
 ## Related
 
-Before vLLM we ran Qwen3.8 on llama.cpp SYCL with our own kernel patches:
-[b70-llamacpp-cookbook](https://github.com/Treggat/b70-llamacpp-cookbook).
+Before vLLM we ran Qwen3.8 on llama.cpp SYCL with our own kernel patches: the [llama.cpp chapter](../llama.cpp/README.md). Qwen4-35B-A3B also runs on
+the [Fusion Engine](../fusion/README.md).
 
 ## Credits
 
@@ -61,5 +63,5 @@ measured and written with **Claude** (Anthropic), through Claude Code.
 
 ## License
 
-Our code and docs: MIT ([LICENSE](LICENSE)). Upstream patches, kernels, models and training code keep their own
+Our code and docs: MIT ([LICENSE](../LICENSE)). Upstream patches, kernels, models and training code keep their own
 licenses, and each recipe says which.

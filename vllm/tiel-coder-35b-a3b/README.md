@@ -131,5 +131,5 @@ request with `chat_template_kwargs: {"enable_thinking": false}`.
 
 ## License
 
-Our code and docs: MIT ([LICENSE](../LICENSE)). The files in `patches/riceharvest/` are riceharvest's, MIT, with
+Our code and docs: MIT ([LICENSE](../../LICENSE)). The files in `patches/riceharvest/` are riceharvest's, MIT, with
 their license beside them. The model keeps its own license (MIT, per its model card).
