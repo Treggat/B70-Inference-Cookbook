@@ -1,0 +1,1673 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Treggat <taggert2222@gmail.com>
+Date: Tue, 22 Dec 2026 16:36:45 -0700
+Subject: [PATCH 5/8] vision: a request may carry more pictures than the row
+ pool holds
+
+The card's picture rows are a workspace for one prompt call. Pictures
+already read wait in RAM (XEN_VISION_RAM_GIB, 4) and are copied back bit
+for bit. A picture keeps its ids after its rows go, so the prefix cache
+still matches. Before, one chat's own pictures could fill the pool and
+every retry failed with a 503.
+
+Co-Authored-By: Claude <claude@treggat.us>
+---
+ docs/engine-endpoints.md                      |   3 +-
+ docs/server-env.md                            |   3 +-
+ .../xenithium/arch/common/media_ledger.hpp    | 200 ++++++++++++
+ include/xenithium/arch/common/vision.hpp      |  90 ++++--
+ include/xenithium/arch/qwen35/model.hpp       |   2 +
+ include/xenithium/serve/backend.hpp           |   3 +-
+ include/xenithium/serve/options.hpp           |   1 +
+ include/xenithium/server/server.hpp           |   8 +-
+ src/arch/common/vision.cpp                    | 303 +++++++++++-------
+ src/arch/qwen35/model.cpp                     |  19 +-
+ src/arch/qwen35/serve.cpp                     |   4 +-
+ src/arch/qwen38/serve.cpp                     |   6 +-
+ src/serve/backend.cpp                         |  35 +-
+ src/server/server.cpp                         |  10 +-
+ src/settings/catalog/model_network.cpp        |  18 +-
+ src/settings/rules.cpp                        |   2 +-
+ tests/CMakeLists.txt                          |   1 +
+ tests/data/settings_catalog.json              |   5 +-
+ tests/test_media_ledger.cpp                   | 230 +++++++++++++
+ tests/test_server.cpp                         |  12 +
+ tests/test_vision.cpp                         | 112 +++++++
+ 21 files changed, 881 insertions(+), 186 deletions(-)
+ create mode 100644 include/xenithium/arch/common/media_ledger.hpp
+ create mode 100644 tests/test_media_ledger.cpp
+
+diff --git a/docs/engine-endpoints.md b/docs/engine-endpoints.md
+index 36e985e..ed73a6b 100644
+--- a/docs/engine-endpoints.md
++++ b/docs/engine-endpoints.md
+@@ -272,7 +272,8 @@ end running requests: whoever drains it stops it (the console's launcher when id
+ - With image input on (`XEN_VISION=1`), `/metrics` also has the image counters (absent with it off, and not in the
+   stats' `counters`): `xenithium:vision_images_total` (images and video frames sent, repeats included),
+   `xenithium:vision_cache_hits_total` (found held already: not encoded again), `xenithium:vision_encoded_total`,
+-  `xenithium:vision_evicted_total`, `xenithium:vision_encode_seconds_total` (the vision encoder's wall time; it runs
++  `xenithium:vision_evicted_total` (images whose card rows made room for others), `xenithium:vision_restored_total` (copied
++  back from host memory), `xenithium:vision_host_bytes` (host memory they count for), `xenithium:vision_encode_seconds_total` (the vision encoder's wall time; it runs
+   inside prompt processing, so no other request steps meanwhile), `xenithium:vision_build_seconds_total` (of it, the
+   encoder's kernels built for an image size not seen before) and
+   `xenithium:vision_host_seconds_total{part="fetch|decode|resize|patchify|hash"}` (host time before the encoder; it
+diff --git a/docs/server-env.md b/docs/server-env.md
+index 5e8ab69..52752a2 100644
+--- a/docs/server-env.md
++++ b/docs/server-env.md
+@@ -205,7 +205,8 @@ gets what differs from the model's file and the defaults; keys it already lists
+ | `XEN_PORT` | `8000` | `--port` | Port of the OpenAI-compatible API: `http://HOST:PORT/v1`. |
+ | `XEN_VISION` | `0` | `--vision` | qwen38 and the 27B: lets requests include images. PNG / JPEG as `data:` URLs, or http(s) links the server downloads, in `image_url` or `input_image` parts.<br><br>`on`  load the model's image encoder<br>`off`  text only: image parts are refused<br><br>Gives: + image (and video) input.<br>Takes: - VRAM: about 1.1 GiB per card at the default image size (the encoder on every card). qwen38 takes it from the hot experts, the 27B from the auto KV pool. |
+ | `XEN_VISION_MAX_PIXELS` | `1048576` | `--vision-max-pixels` | Larger images are scaled down to at most this many pixels before encoding.<br><br>`1048576`  ~1,024 prompt tokens per image; reads fine print<br><br>Gives (larger): + detail the model can read in an image.<br>Takes (larger): - prompt tokens and time to first token per image, - VRAM for the image encoder: 0.9-1.0 GiB per card at 1,048,576, 1.0-1.2 GiB at 4,194,304, less with more cards (on the 27B from the auto KV pool). |
+-| `XEN_VISION_IMAGES` | `16` | `--vision-images` | How many images of the largest size stay encoded on the cards at once. A repeated image is not encoded again.<br><br>Gives (more): + time to first token when images repeat across requests.<br>Takes (more): - VRAM: each takes ~5 MiB (qwen38) or ~10 MiB (27B) per card at the default size. |
++| `XEN_VISION_IMAGES` | `16` | `--vision-images` | How many images of the largest size stay encoded on the cards at once. It does not bound a request: the images of a longer chat wait in host memory (`XEN_VISION_RAM_GIB`) and come back when they are read. A repeated image is not encoded again.<br><br>Gives (more): + time to first token when images repeat across requests.<br>Takes (more): - VRAM: each takes ~5 MiB (qwen38) or ~10 MiB (27B) per card at the default size.<br>Note: the server takes more where one prompt call needs it: XEN_PREFILL_CHUNK tokens and two images (or audio clips) of the largest size. |
++| `XEN_VISION_RAM_GIB` | `4` | `--vision-ram-gib` | The most host memory the images, video frames and audio clips of the running requests take, kept encoded ones included. Taken as they come, not at the start.<br><br>`4`  about 320,000 image tokens in one request (300 images of the default size)<br><br>Gives (more): + longer chats with many images, + images kept encoded between requests.<br>Takes (more): - host RAM: up to ~14 MiB per image until it is encoded, ~4 MiB after (qwen38, default size).<br>Note: a request past it is refused (400); one that would fit alone gets a 503 while others hold the memory. |
+ | `XEN_MEDIA_URLS` | `1` | `--media-urls` | With image input on: requests may link images by `http://` or `https://` URL, and the server downloads them.<br><br>`on`  links allowed<br>`off`  only `data:` URLs (the image inside the request)<br><br>Needs: https goes through the system's OpenSSL 3. Without it https links are off. |
+ | `XEN_MEDIA_DOMAINS` | empty | `--media-domains` | Host names the server may download images from, comma-separated: `upload.wikimedia.org,example.com`. Checked on every redirect too. A listed host may be on this machine or the private network (`192.168.0.5`, `camera.lan`).<br><br>`empty`  any host on the public internet: addresses of this machine, the private network, link-local and multicast are refused<br><br>Careful: with any host, anyone who can reach the server can make it fetch any public URL. |
+ | `XEN_VISION_FFMPEG` | `ffmpeg` | `--vision-ffmpeg` | With image input on: requests may also include videos (`video_url` parts: mp4, webm, mov, ... as `data:` or http(s) URLs). This ffmpeg program decodes them.<br><br>`ffmpeg`  the one on PATH, else the first of /usr/bin, /usr/local/bin, /opt/ffmpeg/bin, /snap/bin, ~/bin, ~/.local/bin, ~/.hermes/tools/*/bin<br>`empty`  videos are refused; so is a program that is not found (the log says why)<br><br>Needs: `ffprobe` beside it or on PATH.<br>Note: a video is read only from mp4 / mov, webm / mkv, avi, MPEG-TS / PS, flv and ogg files with common codecs. ffmpeg gets only PATH and LD_LIBRARY_PATH of the server's environment, at most 4 GiB of data and 600 s of CPU per run, and no network where `unshare --map-root-user --net` runs (else the start log says so). A request's images and videos get five minutes together; past that the next one is refused (400). |
+diff --git a/include/xenithium/arch/common/media_ledger.hpp b/include/xenithium/arch/common/media_ledger.hpp
+new file mode 100644
+index 0000000..c76010d
+--- /dev/null
++++ b/include/xenithium/arch/common/media_ledger.hpp
+@@ -0,0 +1,200 @@
++// Xenithium · the books of the media store (arch::VisionStore): which image, video frame or clip holds which token ids,
++// which card rows and how much host memory. No card calls and no lock of its own: the store holds its mutex around every
++// call and moves the bytes, so the rules are tested on the host alone (tests/test_media_ledger.cpp).
++//
++// An entry goes through these places:
++//   input   its preprocessed pixels / features in host memory, from the request that sent it until its encode ends;
++//   rows    its encoded tokens in the cards' row pool. The pool is a workspace: any entry not in a tower and not pinned
++//           by the prompt call being mapped gives its rows up, least recently used first;
++//   copy    its encoded tokens in host memory, taken when its rows are given up; copied back, they are the same bits.
++// A held entry (a running request names it) always has one of the three, so its request can read it (again) at any time
++// however many images the request carries. An entry nobody holds keeps what it has until the host budget or the pool
++// needs the room, and keeps its ids after that: the same picture sent again gets the same ids, so a cached prefix over
++// it still matches.
++#pragma once
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <map>
++#include <span>
++#include <unordered_map>
++#include <utility>
++#include <vector>
++
++namespace xenithium::arch {
++
++template <class Payload>
++class MediaLedger {
++ public:
++  struct Entry {
++    int64_t base = 0;  // ids [base, base + tokens)
++    int tokens = 0;
++    int64_t row = -1;    // pool rows [row, row + tokens); -1 = none
++    bool ready = false;  // the rows hold the encoded tokens (false with a row: a tower is writing them)
++    bool copy = false;
++    size_t input_bytes = 0;  // of the input held; 0 = none
++    int refs = 0;
++    uint64_t used = 0;  // LRU tick
++    Payload data{};     // the store's: the input, the copy's bytes, sizes
++
++    [[nodiscard]] bool resident() const { return row >= 0 && ready; }
++    [[nodiscard]] bool in_tower() const { return row >= 0 && !ready; }
++    [[nodiscard]] bool readable() const { return resident() || copy || input_bytes > 0; }
++  };
++  enum class Refusal : uint8_t { none, host_memory, ids };
++
++  // vocab: the first id handed out. rows / row_bytes: the pool. host_budget: the most bytes of host memory the entries
++  // count for (count_of). names: the entries kept for their ids alone.
++  MediaLedger(int64_t vocab, int64_t rows, size_t row_bytes, size_t host_budget, size_t names = 4096)
++      : rows_(rows), row_bytes_(row_bytes), budget_(host_budget), names_(names), next_base_(vocab) {}
++
++  [[nodiscard]] Entry *find(uint64_t key) {
++    const auto it = by_key_.find(key);
++    return it == by_key_.end() ? nullptr : &it->second;
++  }
++  [[nodiscard]] Entry &at(uint64_t key) { return by_key_.at(key); }
++  // The entry whose ids hold `id`; nullptr = none.
++  [[nodiscard]] const Entry *named(int64_t id) const {
++    const uint64_t *key = key_of(id);
++    return key ? &by_key_.at(*key) : nullptr;
++  }
++  [[nodiscard]] const uint64_t *key_of(int64_t id) const {
++    auto b = by_base_.upper_bound(id);
++    if (b == by_base_.begin()) return nullptr;
++    --b;
++    return id < b->first + by_key_.at(b->second).tokens ? &b->second : nullptr;
++  }
++
++  // One more holder of `key`. take_input: the entry has nothing to read, so the caller stores its input (its bytes are
++  // counted already). With a refusal nothing changed but unheld data dropped for room.
++  struct Hold {
++    Entry *entry = nullptr;
++    bool take_input = false;
++    Refusal refusal = Refusal::none;
++  };
++  Hold hold(uint64_t key, int tokens, size_t input_bytes) {
++    Entry *e = find(key);
++    const bool take = !e || !e->readable();
++    const size_t now = e ? count_of(*e) : 0, held = take ? input_bytes : held_count(*e);
++    if (!e && next_base_ + tokens > INT32_MAX) return {.refusal = Refusal::ids};
++    if (held > now && !host_room(held - now, key)) return {.refusal = Refusal::host_memory};
++    if (!e) {
++      trim_names();
++      e = &by_key_[key];
++      e->base = next_base_, e->tokens = tokens;
++      by_base_[next_base_] = key;
++      next_base_ += tokens;
++    }
++    change(*e, [&] {
++      ++e->refs;
++      if (take) e->input_bytes = input_bytes;
++    });
++    e->used = ++tick_;
++    return {.entry = e, .take_input = take};
++  }
++  void add_ref(Entry &e) {
++    change(e, [&] { ++e.refs; });
++  }
++  void release(uint64_t key) {
++    if (Entry *e = find(key); e && e->refs > 0) change(*e, [&] { --e->refs; });
++  }
++  void touch(Entry &e) { e.used = ++tick_; }
++
++  // Gives e free rows (ready = false until filled()); false = no gap that long: give_way() until one is, or none is left.
++  [[nodiscard]] bool place(Entry &e) {
++    const int64_t at = first_fit(e.tokens);
++    if (at < 0) return false;
++    e.row = at, e.ready = false;
++    return true;
++  }
++  // The entry to give its rows up next; nullptr = every resident one is pinned.
++  [[nodiscard]] Entry *give_way(std::span<const uint64_t> pinned) {
++    Entry *v = nullptr;
++    for (auto &[key, e] : by_key_)
++      if (e.resident() && (!v || e.used < v->used) && std::ranges::find(pinned, key) == pinned.end()) v = &e;
++    return v;
++  }
++  // Whether e's rows go to host memory before they are given up: always for a held entry without a copy; for another
++  // one while the budget has room.
++  [[nodiscard]] bool wants_copy(const Entry &e) const {
++    return !e.copy && (e.refs > 0 || counted_ + copy_bytes(e) <= budget_);
++  }
++  void copied(Entry &e) {
++    change(e, [&] { e.copy = true; });
++  }
++  void drop_rows(Entry &e) { e.row = -1, e.ready = false; }
++  // The rows of e hold its tokens now: encoded (its input is no longer needed) or copied back.
++  void filled(Entry &e) {
++    change(e, [&] { e.ready = true, e.input_bytes = 0; });
++  }
++
++  [[nodiscard]] size_t counted() const { return counted_; }
++  [[nodiscard]] size_t budget() const { return budget_; }
++  [[nodiscard]] int64_t rows() const { return rows_; }
++  [[nodiscard]] size_t size() const { return by_key_.size(); }
++  [[nodiscard]] size_t copy_bytes(const Entry &e) const { return static_cast<size_t>(e.tokens) * row_bytes_; }
++  // What an entry counts for against the budget: a held one the most it can take from now on, so a copy taken for a
++  // running request never needs room that is not there; another one what it has.
++  [[nodiscard]] size_t count_of(const Entry &e) const { return e.refs > 0 ? held_count(e) : e.input_bytes + (e.copy ? copy_bytes(e) : 0); }
++
++  template <class F>
++  void each(F &&f) const {
++    for (const auto &[key, e] : by_key_) f(key, e);
++  }
++
++ private:
++  [[nodiscard]] size_t held_count(const Entry &e) const { return std::max(e.input_bytes, copy_bytes(e)); }
++  template <class F>
++  void change(Entry &e, F &&f) {
++    counted_ -= count_of(e);
++    f();
++    counted_ += count_of(e);
++  }
++  // Drops host data nobody holds, least recently used first, until `bytes` more fit.
++  [[nodiscard]] bool host_room(size_t bytes, uint64_t keep) {
++    while (counted_ + bytes > budget_) {
++      Entry *v = nullptr;
++      for (auto &[key, e] : by_key_)
++        if (e.refs == 0 && key != keep && count_of(e) > 0 && (!v || e.used < v->used)) v = &e;
++      if (!v) return false;
++      change(*v, [&] { v->copy = false, v->input_bytes = 0; });
++      v->data.drop_host();
++    }
++    return true;
++  }
++  void trim_names() {
++    if (by_key_.size() < names_) return;
++    std::vector<std::pair<uint64_t, uint64_t>> bare;  // (used, key) of the entries with ids alone
++    for (const auto &[key, e] : by_key_)
++      if (e.refs == 0 && e.row < 0 && !e.readable()) bare.emplace_back(e.used, key);
++    std::ranges::sort(bare);
++    bare.resize(std::min(bare.size(), std::max<size_t>(1, names_ / 8)));  // an eighth at a time: not a scan per image
++    for (const auto &[used, key] : bare) {
++      by_base_.erase(by_key_.at(key).base);
++      by_key_.erase(key);
++    }
++  }
++  [[nodiscard]] int64_t first_fit(int tokens) const {
++    std::vector<std::pair<int64_t, int>> taken;
++    for (const auto &[key, e] : by_key_)
++      if (e.row >= 0) taken.emplace_back(e.row, e.tokens);
++    std::ranges::sort(taken);
++    int64_t at = 0;
++    for (const auto &[row, n] : taken) {
++      if (row - at >= tokens) return at;
++      at = std::max(at, row + n);
++    }
++    return rows_ - at >= tokens ? at : -1;
++  }
++
++  int64_t rows_;
++  size_t row_bytes_, budget_, names_;
++  size_t counted_ = 0;
++  int64_t next_base_;
++  uint64_t tick_ = 0;
++  std::unordered_map<uint64_t, Entry> by_key_;  // content hash -> entry (its address stays while it lives)
++  std::map<int64_t, uint64_t> by_base_;         // first id -> content hash
++};
++
++}  // namespace xenithium::arch
+diff --git a/include/xenithium/arch/common/vision.hpp b/include/xenithium/arch/common/vision.hpp
+index 873b4b6..e5faf82 100644
+--- a/include/xenithium/arch/common/vision.hpp
++++ b/include/xenithium/arch/common/vision.hpp
+@@ -17,14 +17,15 @@
+ // The image rows (VisionStore's pool) live on EVERY card of the fabric too, because every card's embedding gather
+ // reads them (a four-card model gathers on all four).
+ //
+-// VisionStore: the image embeddings a running request's prompt names. An image registered by the server (any thread)
+-// gets `tokens` consecutive rows of a pool on every card and a range of virtual token ids [base, base + tokens): base >=
+-// the vocabulary, issued once and never reused (a content hash finds an image already held, so the same picture sent
+-// again gets the same ids and the prefix cache can continue a conversation over it; an evicted image registered again
+-// gets new ids, so a cached prefix can never meet another image's rows). The engine thread calls prepare() over a
+-// prefill chunk's tokens: images not yet encoded are encoded then, and the chunk's ids are mapped for the device to
+-// vocab + pool row (the embedding gather reads rows >= vocab from the pool). A Lease keeps an image's rows while its
+-// request lives; rows of images without a lease are evicted least recently used first when a new image needs room.
++// VisionStore: the image embeddings the prompts of running requests name. An image registered by the server (any thread)
++// gets a range of virtual token ids [base, base + tokens): base >= the vocabulary, one range per content hash, never given
++// to another image, so the same picture sent again gets the same ids and the prefix cache can continue a conversation over
++// it. The engine thread calls prepare() over a prefill chunk's tokens: images not yet encoded are encoded then, and the
++// chunk's ids are mapped for the device to vocab + pool row (the embedding gather reads rows >= vocab from the pool).
++// The pool is a workspace, not what bounds a request: it has to hold the images ONE prefill call names (min_rows). When an
++// image needs room, the rows of the least recently used one move to host memory and are copied back, the same bits, when a
++// call names it again. A Lease keeps an image readable (rows, copy or pixels) while its request lives; what nobody holds
++// stays while the host budget (XEN_VISION_RAM_GIB) has room. The books: arch/common/media_ledger.hpp.
+ // The engine can also encode a prompt's images ahead of its prefill calls, in parts with other requests' decode steps
+ // between them (encode_ahead / encode_advance: core::StepModel::prefill_inputs_*); prepare() then finds them encoded.
+ #pragma once
+@@ -42,6 +43,7 @@
+ #include <vector>
+ 
+ #include "xenithium/arch/common/audio.hpp"
++#include "xenithium/arch/common/media_ledger.hpp"
+ #include "xenithium/model/vision.hpp"
+ #include "xenithium/rt/fabric.hpp"
+ #include "xenithium/util/image.hpp"
+@@ -186,13 +188,23 @@ class VisionTower {
+ 
+ class VisionStore {
+  public:
+-  // rows: the pool's rows per card (the most image tokens held at once); a pool on every card of `fab`.
+-  VisionStore(Fabric &fab, std::unique_ptr<VisionTower> tower, const model::VisionConfig &vc, int64_t vocab, int64_t rows);
++  static constexpr size_t kHostBudget = size_t{4} << 30;
++  // rows: the pool's rows per card (the most image tokens on the cards at once); a pool on every card of `fab`.
++  // host_budget: the most host memory the images and clips take, those of running requests included.
++  VisionStore(Fabric &fab, std::unique_ptr<VisionTower> tower, const model::VisionConfig &vc, int64_t vocab, int64_t rows,
++              size_t host_budget = kHostBudget);
+   VisionStore(const VisionStore &) = delete;
+   VisionStore &operator=(const VisionStore &) = delete;
+   ~VisionStore();
+ 
+   static size_t pool_bytes(const model::VisionConfig &vc, int64_t rows) { return static_cast<size_t>(rows) * vc.out_hidden * 2 + 4096; }
++  // The rows a prefill call of `chunk` tokens can need: its own, and the rest of the image or clip cut at either end
++  // (largest: the tokens of the longest one).
++  static int64_t min_rows(int chunk, int64_t largest) { return chunk + 2 * largest; }
++  // Host bytes per token of an image waiting for its encode (its pixels and tables): what a request's media is bounded by.
++  static size_t input_bytes_per_token(const model::VisionConfig &vc);
++  // The most media tokens one request can carry: the host budget over what a token takes before its encode.
++  int64_t max_request_tokens() const { return static_cast<int64_t>(ledger_.budget() / input_bytes_per_token(vc_)); }
+ 
+   struct Lease {
+     int64_t base = 0;  // the first virtual token id
+@@ -201,19 +213,21 @@ class VisionStore {
+     uint64_t key = 0;
+     ~Lease();
+   };
+-  // Any thread. The image (preprocessed) under its content hash; nullptr + err when the pool cannot hold it now.
++  // Any thread. The image (preprocessed) under its content hash; nullptr + err when it is larger than the pool, or the
++  // running requests' images leave no host memory for it (busy = true: a later try can work).
+   // host: the time it took so far (fetch, decode, resize, patchify); add() times the hash and keeps the sum for the
+   // encode's log line and stats().
+-  std::shared_ptr<Lease> add(model::VisionInput &&in, std::string &err, const util::ImageHostMs &host = {});
++  std::shared_ptr<Lease> add(model::VisionInput &&in, std::string &err, const util::ImageHostMs &host = {}, bool *busy = nullptr);
+ 
+   // Audio input (XEN_AUDIO): clips are entries like images, their rows in the same pool under ids of the same kind; the
+   // audio tower encodes them in the same queue. Set at load, before any request.
+   void set_audio(std::unique_ptr<AudioTower> tower);
+   const AudioTower *audio() const { return audio_.get(); }
+   // Any thread. As add(), for a clip's features. host_ms: the time its fetch, decode and features took (the log line).
+-  std::shared_ptr<Lease> add_audio(audio::AudioInput &&in, std::string &err, double host_ms = 0);
++  std::shared_ptr<Lease> add_audio(audio::AudioInput &&in, std::string &err, double host_ms = 0, bool *busy = nullptr);
+ 
+-  // Engine thread: maps tokens[0, m) for the device (ids >= vocab -> vocab + pool row), encoding the images they name
++  // Engine thread: maps tokens[0, m) for the device (ids >= vocab -> vocab + pool row). The rows are theirs until the next
++  // call of prepare() or encode_*: the caller queues its gather before that. The images they name are encoded or copied back
+   // first (one log line per call that encodes: the images' sizes, the tower's parts, their host time before it).
+   // out may equal tokens. An id of no held image maps to the image token (logged once). An encode ahead still under
+   // way runs to its end first.
+@@ -237,12 +251,15 @@ class VisionStore {
+   // pointer read past the list faults on the card and can take the host down with it).
+   const void *pool(int c) const { return pool_.at(static_cast<size_t>(c)); }
+   int cards() const { return static_cast<int>(pool_.size()); }
+-  int64_t rows() const { return rows_; }
++  int64_t rows() const { return ledger_.rows(); }
++  size_t host_budget() const { return ledger_.budget(); }
+   const model::VisionConfig &config() const { return vc_; }
+   int64_t max_pixels = 0;  // the server's cap (preprocess)
+ 
+   struct Stats {
+     uint64_t images = 0, encoded = 0, hits = 0, evicted = 0;  // images: every add() (video frames and hits too)
++    uint64_t restored = 0;  // images whose rows came back from host memory
++    size_t host_bytes = 0;  // host memory the images and clips count for now
+     double encode_ms = 0;  // the tower's wall time over every encode
+     double build_ms = 0;   // of which oneDNN building kernels for new image sizes
+     util::ImageHostMs host{};  // the host time of every add() before the tower (hits too: the hash finds them last)
+@@ -252,28 +269,34 @@ class VisionStore {
+   Stats stats() const;
+ 
+  private:
+-  struct Entry {
+-    int64_t base = 0;   // virtual ids [base, base + tokens)
+-    int64_t row = -1;   // pool rows [row, row + tokens)
+-    int tokens = 0;
++  // What the ledger's entries carry.
++  struct Media {
++    std::unique_ptr<model::VisionInput> input;  // until encoded
++    std::unique_ptr<audio::AudioInput> clip;    // until encoded: a clip's, instead of input
++    util::UninitVector<uint16_t> copy;          // bf16 [tokens][out_hidden]: the rows, in host memory
+     int gh = 0, gw = 0;  // merged grid
+     bool video = false;  // a video's temporal patch
+-    int refs = 0;
+-    bool encoded = false;
+-    uint64_t used = 0;  // LRU tick
+-    std::unique_ptr<model::VisionInput> input;  // until encoded
+-    bool audio = false;                          // a clip: clip instead of input, no grid
+-    std::unique_ptr<audio::AudioInput> clip;     // until encoded
++    bool audio = false;  // a clip: no grid
+     double clip_host_ms = 0;
+     util::ImageHostMs host{};  // its host time before the tower (the encode's log line)
++    void drop_host() { input.reset(), clip.reset(), copy = {}; }
+   };
+-  int64_t alloc_rows(int tokens);  // -1 = no room (caller evicts)
+-  // Under mu_: a new entry of `tokens` rows and ids (what: "image" or "audio" in the refusals); nullptr + err.
+-  Entry *place(uint64_t key, int tokens, const char *what, std::string &err);
+-  std::shared_ptr<Lease> lease_of(uint64_t key, Entry &e);  // under mu_: one more reference
++  using Ledger = MediaLedger<Media>;
++  using Entry = Ledger::Entry;
++  // Under mu_: holds `key` for a request (what: "image" or "audio" in the refusals); an entry without data gets its input
++  // from fill(media). nullptr + err (busy as add()).
++  template <class Fill>
++  std::shared_ptr<Lease> take(uint64_t key, int tokens, size_t bytes, const char *what, std::string &err, bool *busy, bool &hit, Fill &&fill);
+   void release(uint64_t key);
++  // Engine thread: free rows for the held entry `key`, other entries' rows moved to host memory as needed; false = the
++  // pinned ones and those in a tower leave no room.
++  [[nodiscard]] bool make_rows(uint64_t key, std::span<const uint64_t> pinned);
++  void give_up_rows(uint64_t key);  // its rows into its copy (where the ledger wants one), then free
++  void restore(uint64_t key);       // its copy into the rows it was given, on every card
++  // The entries a prompt call names on the cards together.
++  void make_resident(const std::vector<uint64_t> &keys);
+   struct EncodeLog;
+-  // The images tokens[0, m) name that are not encoded, not in `held` and not in the tower yet, appended to `held`; each
++  // The images tokens[0, m) name that wait for their encode, not in `held` and not in the tower yet, appended to `held`; each
+   // gets a reference (held while it encodes outside the lock).
+   void collect_unencoded(const int32_t *tokens, int m, std::vector<uint64_t> &held);
+   std::vector<void *> rows_of(int64_t row) const;  // every card's pool at a pool row
+@@ -296,13 +319,10 @@ class VisionStore {
+   std::unique_ptr<AudioTower> audio_;  // null: no audio input
+   uint64_t clip_key_ = 0;              // the clip in the audio tower
+   model::VisionConfig vc_;
+-  int64_t vocab_ = 0, rows_ = 0;
++  int64_t vocab_ = 0;
+   std::vector<void *> pool_;
+   mutable std::mutex mu_;
+-  std::unordered_map<uint64_t, Entry> by_key_;  // content hash -> entry
+-  std::map<int64_t, uint64_t> by_base_;         // first virtual id -> content hash
+-  int64_t next_base_ = 0;
+-  uint64_t tick_ = 0;
++  Ledger ledger_;
+   Stats stats_;
+   bool warned_ = false;
+   std::vector<uint64_t> in_tower_;        // the images the tower is encoding
+diff --git a/include/xenithium/arch/qwen35/model.hpp b/include/xenithium/arch/qwen35/model.hpp
+index a99942d..389bf17 100644
+--- a/include/xenithium/arch/qwen35/model.hpp
++++ b/include/xenithium/arch/qwen35/model.hpp
+@@ -876,8 +876,10 @@ class Model {
+   void pf_chunk(const int32_t *ids, int m, bool head_all, const std::function<void(int64_t, int)> &on_rows, bool last, int32_t next_tok);
+   void pf_start(const int32_t *ids, int m, bool head_all, const std::function<void(int64_t, int)> &on_rows, bool last, int32_t next_tok);
+   bool pf_step(int layers);
++  void pf_map_images();  // pf_.ids / next: the image ids of pf_.named as pool rows
+   struct PfRun {  // the started chunk (kept across the parts of a call)
+     std::vector<int32_t> ids;
++    std::vector<int32_t> named;  // image input: the chunk's ids and the next token as the prompt names them; else empty
+     int m = 0, l = 0, slot = 0;  // slot: the call's (another slot may be current between its parts)
+     bool head_all = false, last = false, active = false;
+     int32_t next = -1;
+diff --git a/include/xenithium/serve/backend.hpp b/include/xenithium/serve/backend.hpp
+index b11367f..197d7d7 100644
+--- a/include/xenithium/serve/backend.hpp
++++ b/include/xenithium/serve/backend.hpp
+@@ -105,7 +105,8 @@ struct VisionPlan {
+   std::vector<size_t> bytes;   // per card (the same, in bytes: what ModelOptions::later_bytes keeps free)
+   double max_gib() const { return gib.empty() ? 0.0 : *std::max_element(gib.begin(), gib.end()); }
+ };
+-VisionPlan vision_plan(const Options &o, const model::ModelConfig &cfg, int cards);
++// chunk: the most tokens of a prompt call (the rows hold every image one call can name).
++VisionPlan vision_plan(const Options &o, const model::ModelConfig &cfg, int cards, int chunk);
+ // The tower + store of a plan on the fabric (after the model loaded), the store's cap set, the load line logged.
+ std::unique_ptr<arch::VisionStore> load_vision(Fabric &fab, const Options &o, const VisionPlan &vp, int64_t vocab);
+ 
+diff --git a/include/xenithium/serve/options.hpp b/include/xenithium/serve/options.hpp
+index d6fcbad..9afd29e 100644
+--- a/include/xenithium/serve/options.hpp
++++ b/include/xenithium/serve/options.hpp
+@@ -188,6 +188,7 @@ struct Options {
+   int vision = 0;  // load the checkpoint's vision tower (qwen38); 0 = text only
+   long long vision_max_pixels = 1048576;  // an image is scaled down to at most this many pixels (~1,024 tokens at 1M)
+   int vision_images = 16;  // images of the largest size the image rows hold at once (per card)
++  double vision_ram_gib = 4;  // host memory for the images, video frames and clips of the requests (arch::VisionStore)
+   int vision_profile = 0;  // 1 = the encode's log line splits the tower's time by op kind (a host wait after every op)
+   // media URLs (image_url / input_image / video_url): http(s) fetched by the server; data: always
+   int media_urls = 1;  // 0 = data: URLs only
+diff --git a/include/xenithium/server/server.hpp b/include/xenithium/server/server.hpp
+index 7d973df..f24b475 100644
+--- a/include/xenithium/server/server.hpp
++++ b/include/xenithium/server/server.hpp
+@@ -47,7 +47,7 @@ namespace xenithium::server {
+ // Image input. The model side of an image content part (data: URLs only): the server decodes the image
+ // (util:decode_image) on a prepare thread and hands it here; the model registers it and answers with the token ids
+ // that name it in the prompt. The chat template prints one placeholder token (image_token) per image; the server
+-// replaces the k-th one with the k-th image's ids. The lease keeps the image's rows while the request lives.
++// replaces the k-th one with the k-th image's ids. The lease keeps the image readable while the request lives.
+ class MediaHook {
+  public:
+   virtual ~MediaHook() = default;
+@@ -56,11 +56,13 @@ class MediaHook {
+     int64_t base = 0;  // ids base.. base + count - 1
+     int count = 0;
+   };
+-  // false + err: status 400 (an image the model cannot take) or 503 (no room now: retry). host: the time the server
++  // false + err: status 400 (an image the model cannot take) or 503 (other requests' images hold the room: a
++  // later try can work; never for what this request alone sends). host: the time the server
+   // spent fetching and decoding it (the model adds its own parts for the encode's log line and stats()).
+   virtual bool add_image(const util::Image &img, const util::ImageHostMs &host, Tokens &out, int &status, std::string &err) = 0;
+   virtual int32_t image_token() const = 0;
+   virtual int64_t max_pixels() const = 0;  // the cap a larger image is scaled down to
++  virtual int64_t max_request_tokens() const { return INT64_MAX; }  // the most image, frame and clip tokens of one request
+   // Video input. A video file's bytes -> one Tokens per temporal patch (two frames) and the text shown before
+   // each ("<1.5 seconds>"); the template prints one video placeholder token (video_token) per video, which the server
+   // replaces by, per frame, the timestamp's tokens, <|vision_start|>, the frame's ids, <|vision_end|>. `deadline`: the
+@@ -90,6 +92,8 @@ class MediaHook {
+   // The image counters /metrics shows (xenithium:vision_*); nullopt = the hook keeps none (no series).
+   struct Stats {
+     uint64_t images = 0, hits = 0, encoded = 0, evicted = 0;  // images: every image and video frame added, hits too
++    uint64_t restored = 0;  // rows copied back from host memory instead of encoded again
++    size_t host_bytes = 0;  // host memory the images and clips count for
+     double encode_ms = 0, build_ms = 0;  // the encoder's wall time; of it, building kernels for new image sizes
+     util::ImageHostMs host{};  // host time before the encoder, by part, over every image added
+     uint64_t clips = 0, clip_hits = 0;  // audio clips added, and those held already
+diff --git a/src/arch/common/vision.cpp b/src/arch/common/vision.cpp
+index 139f7d2..1ac53cb 100644
+--- a/src/arch/common/vision.cpp
++++ b/src/arch/common/vision.cpp
+@@ -785,9 +785,9 @@ VisionStore::Lease::~Lease() {
+   if (store) store->release(key);
+ }
+ 
+-VisionStore::VisionStore(Fabric &fab, std::unique_ptr<VisionTower> tower, const model::VisionConfig &vc, int64_t vocab, int64_t rows)
+-    : fab_(fab), tower_(std::move(tower)), vc_(vc), vocab_(vocab), rows_(rows) {
+-  next_base_ = vocab;
++VisionStore::VisionStore(Fabric &fab, std::unique_ptr<VisionTower> tower, const model::VisionConfig &vc, int64_t vocab, int64_t rows,
++                         size_t host_budget)
++    : fab_(fab), tower_(std::move(tower)), vc_(vc), vocab_(vocab), ledger_(vocab, rows, static_cast<size_t>(vc.out_hidden) * 2, host_budget) {
+   for (size_t c = 0; c < fab.size(); ++c) {  // every card's embedding gather reads the rows
+     void *p = fab_.alloc(c, pool_bytes(vc, rows));
+     if (!p) {
+@@ -806,54 +806,33 @@ VisionStore::~VisionStore() {
+   for (void *p : pool_) fab_.release(p);
+ }
+ 
+-int64_t VisionStore::alloc_rows(int tokens) {
+-  // first fit over the gaps between held images (by_key_ rows, sorted)
+-  std::vector<std::pair<int64_t, int>> used;
+-  for (const auto &kv : by_key_) used.push_back({kv.second.row, kv.second.tokens});
+-  std::sort(used.begin(), used.end());
+-  int64_t at = 0;
+-  for (const auto &u : used) {
+-    if (u.first - at >= tokens) return at;
+-    at = std::max(at, u.first + u.second);
+-  }
+-  return rows_ - at >= tokens ? at : -1;
++size_t VisionStore::input_bytes_per_token(const model::VisionConfig &vc) {
++  // VisionInput per patch: its pixels (bf16), the position grid's four rows and weights, the rope's cos and sin
++  const size_t patch = static_cast<size_t>(vc.patch_dim()) * 2 + 4 * (sizeof(int32_t) + sizeof(uint16_t)) + 2 * static_cast<size_t>(vc.head_dim() / 2) * sizeof(float);
++  return std::max(patch * static_cast<size_t>(vc.merge * vc.merge), static_cast<size_t>(vc.out_hidden) * 2);
+ }
+ 
+-VisionStore::Entry *VisionStore::place(uint64_t key, int tokens, const char *what, std::string &err) {
+-  if (tokens > rows_) {
+-    err = std::string("the ") + what + " needs " + std::to_string(tokens) + " tokens, more than the server's image rows (" + std::to_string(rows_) + ")";
++template <class Fill>
++std::shared_ptr<VisionStore::Lease> VisionStore::take(uint64_t key, int tokens, size_t bytes, const char *what, std::string &err, bool *busy, bool &hit, Fill &&fill) {
++  if (busy) *busy = false;
++  if (tokens > rows()) {
++    err = std::string("the ") + what + " needs " + std::to_string(tokens) + " tokens, more than the server's image rows (" + std::to_string(rows()) + ")";
+     return nullptr;
+   }
+-  int64_t row = alloc_rows(tokens);
+-  while (row < 0) {  // evict the least recently used image no request holds
+-    auto victim = by_key_.end();
+-    for (auto e = by_key_.begin(); e != by_key_.end(); ++e)
+-      if (e->second.refs == 0 && (victim == by_key_.end() || e->second.used < victim->second.used)) victim = e;
+-    if (victim == by_key_.end()) {
+-      err = "the server's image rows are all held by running requests; retry later";
+-      return nullptr;
+-    }
+-    by_base_.erase(victim->second.base);
+-    by_key_.erase(victim);
+-    ++stats_.evicted;
+-    row = alloc_rows(tokens);
+-  }
+-  if (next_base_ + tokens > INT32_MAX) {
++  const Ledger::Hold h = ledger_.hold(key, tokens, bytes);
++  if (h.refusal == Ledger::Refusal::ids) {
+     err = "the server ran out of image token ids (restart it)";
+     return nullptr;
+   }
+-  Entry e;
+-  e.base = next_base_, e.row = row, e.tokens = tokens;
+-  next_base_ += tokens;
+-  by_base_[e.base] = key;
+-  return &by_key_.emplace(key, std::move(e)).first->second;
+-}
+-
+-std::shared_ptr<VisionStore::Lease> VisionStore::lease_of(uint64_t key, Entry &e) {
+-  ++e.refs;
+-  e.used = ++tick_;
++  if (!h.entry) {
++    if (busy) *busy = true;
++    err = "the images, videos and audio of the running requests use the server's memory for them (XEN_VISION_RAM_GIB); retry when one has ended";
++    return nullptr;
++  }
++  hit = !h.take_input;
++  if (h.take_input) fill(h.entry->data);
+   auto lease = std::make_shared<Lease>();
+-  lease->base = e.base, lease->tokens = e.tokens, lease->store = this, lease->key = key;
++  lease->base = h.entry->base, lease->tokens = h.entry->tokens, lease->store = this, lease->key = key;
+   return lease;
+ }
+ 
+@@ -865,90 +844,159 @@ void VisionStore::set_audio(std::unique_ptr<AudioTower> tower) {
+   audio_ = std::move(tower);
+ }
+ 
+-std::shared_ptr<VisionStore::Lease> VisionStore::add_audio(audio::AudioInput &&in, std::string &err, double host_ms) {
++std::shared_ptr<VisionStore::Lease> VisionStore::add_audio(audio::AudioInput &&in, std::string &err, double host_ms, bool *busy) {
+   if (!audio_) return err = "audio input is off on this server", nullptr;
+   const uint64_t key = audio::content_hash(in);
++  const int tokens = audio::audio_tokens(in.frames);
++  const size_t bytes = in.mel.size() * sizeof(float);
+   std::lock_guard<std::mutex> lk(mu_);
+   ++stats_.clips;
+-  Entry *e = nullptr;
+-  if (const auto it = by_key_.find(key); it != by_key_.end()) {
+-    ++stats_.clip_hits;
+-    e = &it->second;
+-  } else {
+-    e = place(key, audio::audio_tokens(in.frames), "audio", err);
+-    if (!e) return nullptr;
+-    e->audio = true;
+-    e->clip_host_ms = host_ms;
+-    e->clip = std::make_unique<audio::AudioInput>(std::move(in));
+-  }
+-  return lease_of(key, *e);
++  bool hit = false;
++  auto lease = take(key, tokens, bytes, "audio", err, busy, hit, [&](Media &m) {
++    m.audio = true;
++    m.clip_host_ms = host_ms;
++    m.clip = std::make_unique<audio::AudioInput>(std::move(in));
++  });
++  stats_.clip_hits += hit;
++  return lease;
+ }
+ 
+-std::shared_ptr<VisionStore::Lease> VisionStore::add(model::VisionInput &&in, std::string &err, const util::ImageHostMs &host) {
++std::shared_ptr<VisionStore::Lease> VisionStore::add(model::VisionInput &&in, std::string &err, const util::ImageHostMs &host, bool *busy) {
+   const int tokens = in.tokens(vc_.merge);
+   const auto hash_t0 = Clock::now();
+   const uint64_t key = model::content_hash(in);
+   util::ImageHostMs spent = host;
+   spent.hash_ms = ms_between(hash_t0, Clock::now());
++  const size_t bytes = static_cast<size_t>(tokens) * input_bytes_per_token(vc_);
+   std::lock_guard<std::mutex> lk(mu_);
+   ++stats_.images;
+   stats_.host += spent;
+-  if (const auto it = by_key_.find(key); it != by_key_.end()) {
+-    ++stats_.hits;
+-    return lease_of(key, it->second);
+-  }
+-  Entry *e = place(key, tokens, "image", err);
+-  if (!e) return nullptr;
+-  e->gh = in.gh / vc_.merge, e->gw = in.gw / vc_.merge;
+-  e->video = in.video;
+-  e->input = std::make_unique<model::VisionInput>(std::move(in));
+-  e->host = spent;
+-  return lease_of(key, *e);
++  bool hit = false;
++  auto lease = take(key, tokens, bytes, "image", err, busy, hit, [&](Media &m) {
++    m.gh = in.gh / vc_.merge, m.gw = in.gw / vc_.merge;
++    m.video = in.video;
++    m.input = std::make_unique<model::VisionInput>(std::move(in));
++    m.host = spent;
++  });
++  stats_.hits += hit;
++  return lease;
+ }
+ 
+ int32_t VisionStore::pad_token(int64_t id) const {
+   if (id < vocab_) return static_cast<int32_t>(id);
+   std::lock_guard<std::mutex> lk(mu_);
+-  auto b = by_base_.upper_bound(id);
+-  if (b == by_base_.begin()) return vc_.image_token;
+-  --b;
+-  const Entry &e = by_key_.at(b->second);
+-  if (e.audio && id < e.base + e.tokens && audio_) return audio_->config().pad_token;
+-  return e.video && id < e.base + e.tokens && vc_.video_token >= 0 ? vc_.video_token : vc_.image_token;
++  const Entry *e = ledger_.named(id);
++  if (e && e->data.audio && audio_) return audio_->config().pad_token;
++  return e && e->data.video && vc_.video_token >= 0 ? vc_.video_token : vc_.image_token;
+ }
+ 
+ bool VisionStore::image(int64_t id, model::MropeImage &out) const {
+   if (id < vocab_) return false;
+   std::lock_guard<std::mutex> lk(mu_);
+-  auto b = by_base_.upper_bound(id);
+-  if (b == by_base_.begin()) return false;
+-  --b;
+-  const Entry &e = by_key_.at(b->second);
+-  if (id >= e.base + e.tokens || e.audio) return false;
+-  out = model::MropeImage{e.base, e.tokens, e.gh, e.gw};
++  const Entry *e = ledger_.named(id);
++  if (!e || e->data.audio) return false;
++  out = model::MropeImage{e->base, e->tokens, e->data.gh, e->data.gw};
+   return true;
+ }
+ 
+ void VisionStore::release(uint64_t key) {
+   std::lock_guard<std::mutex> lk(mu_);
+-  auto it = by_key_.find(key);
+-  if (it != by_key_.end() && it->second.refs > 0) --it->second.refs;
++  ledger_.release(key);
+ }
+ 
+ void VisionStore::collect_unencoded(const int32_t *tokens, int m, std::vector<uint64_t> &held) {
+   std::lock_guard<std::mutex> lk(mu_);
+   const auto held_or_started = [&](uint64_t key) { return std::ranges::find(held, key) != held.end() || std::ranges::find(in_tower_, key) != in_tower_.end(); };
++  int64_t end = 0;  // of the last entry's ids: a run of them is one lookup
+   for (int i = 0; i < m; ++i) {
+-    if (tokens[i] < vocab_) continue;
+-    auto b = by_base_.upper_bound(tokens[i]);
+-    if (b == by_base_.begin()) continue;
+-    --b;
+-    Entry &e = by_key_.at(b->second);
+-    if (tokens[i] < e.base + e.tokens && !e.encoded && !held_or_started(b->second)) {
+-      held.push_back(b->second);
+-      ++e.refs;
++    if (tokens[i] < vocab_ || (i > 0 && tokens[i] == tokens[i - 1] + 1 && tokens[i] < end)) continue;
++    const uint64_t *key = ledger_.key_of(tokens[i]);
++    if (!key) continue;
++    Entry &e = ledger_.at(*key);
++    end = e.base + e.tokens;
++    if (e.input_bytes > 0 && !held_or_started(*key)) {
++      held.push_back(*key);
++      ledger_.add_ref(e);
++    }
++  }
++}
++
++void VisionStore::give_up_rows(uint64_t key) {
++  util::UninitVector<uint16_t> copy;
++  int64_t row = -1;
++  bool wanted = false;
++  {
++    std::lock_guard<std::mutex> lk(mu_);
++    Entry &e = ledger_.at(key);
++    wanted = ledger_.wants_copy(e);
++    if (wanted) ledger_.add_ref(e);  // the entry stays while its rows are read outside the lock
++    else ledger_.drop_rows(e);
++    row = e.row;
++    if (wanted) copy.resize(static_cast<size_t>(e.tokens) * static_cast<size_t>(vc_.out_hidden));
++    ++stats_.evicted;
++  }
++  if (!wanted) return;
++  // every card holds the same rows; the queue is in order, so the gathers and the encode queued before it come first
++  fab_.compute(0).memcpy(copy.data(), rows_of(row)[0], copy.size() * 2).wait();
++  std::lock_guard<std::mutex> lk(mu_);
++  Entry &e = ledger_.at(key);
++  e.data.copy = std::move(copy);
++  ledger_.copied(e);
++  ledger_.drop_rows(e);
++  ledger_.release(key);
++}
++
++bool VisionStore::make_rows(uint64_t key, std::span<const uint64_t> pinned) {
++  for (;;) {
++    uint64_t victim = 0;
++    {
++      std::lock_guard<std::mutex> lk(mu_);
++      if (ledger_.place(ledger_.at(key))) return true;
++      const Entry *v = ledger_.give_way(pinned);
++      if (!v) return false;
++      victim = *ledger_.key_of(v->base);
+     }
++    give_up_rows(victim);
++  }
++}
++
++void VisionStore::restore(uint64_t key) {
++  const uint16_t *copy = nullptr;
++  size_t bytes = 0;
++  int64_t row = -1;
++  {
++    std::lock_guard<std::mutex> lk(mu_);
++    const Entry &e = ledger_.at(key);  // held: nobody drops its copy meanwhile
++    copy = e.data.copy.data(), bytes = e.data.copy.size() * 2, row = e.row;
+   }
++  const std::vector<void *> dst = rows_of(row);
++  for (size_t c = 0; c < dst.size(); ++c) fab_.compute(c).memcpy(dst[c], copy, bytes);
++  for (size_t c = 0; c < dst.size(); ++c) fab_.compute(c).wait();
++  std::lock_guard<std::mutex> lk(mu_);
++  ledger_.filled(ledger_.at(key));
++  ++stats_.restored;
++}
++
++void VisionStore::make_resident(const std::vector<uint64_t> &keys) {
++  const auto away = [&](uint64_t key) {
++    std::lock_guard<std::mutex> lk(mu_);
++    const Entry &e = ledger_.at(key);
++    return !e.resident() && e.copy;
++  };
++  const auto place_all = [&] {
++    for (const uint64_t key : keys) {
++      if (!away(key)) continue;
++      if (!make_rows(key, keys)) return false;
++      restore(key);
++    }
++    return true;
++  };
++  if (place_all()) return;
++  // the call's images lie so that no gap is long enough: all of them off the cards, then one behind the other
++  for (const uint64_t key : keys)
++    if (!away(key)) give_up_rows(key);
++  if (!place_all())
++    throw std::logic_error("vision store: a prompt call names more image tokens than the server's " + std::to_string(rows()) + " image rows");
+ }
+ 
+ std::vector<void *> VisionStore::rows_of(int64_t row) const {
+@@ -963,8 +1011,8 @@ void VisionStore::begin_encode(uint64_t key) {
+   int64_t row;
+   {
+     std::lock_guard<std::mutex> lk(mu_);
+-    const Entry &e = by_key_.at(key);
+-    in = e.input.get(), clip = e.clip.get(), row = e.row;
++    const Entry &e = ledger_.at(key);
++    in = e.data.input.get(), clip = e.data.clip.get(), row = e.row;
+   }
+   if (clip) {
+     audio_->begin(*clip, rows_of(row));
+@@ -979,11 +1027,11 @@ void VisionStore::begin_encode(uint64_t key) {
+ void VisionStore::encoded(uint64_t key, const EncodeTimes &times, EncodeLog &log) {
+   std::erase(in_tower_, key);
+   std::lock_guard<std::mutex> lk(mu_);
+-  Entry &e = by_key_.at(key);
+-  log.add(*e.input, vc_.merge, e.host, times);
+-  e.encoded = true;
+-  e.input.reset();
+-  --e.refs;
++  Entry &e = ledger_.at(key);
++  log.add(*e.data.input, vc_.merge, e.data.host, times);
++  ledger_.filled(e);
++  e.data.input.reset();
++  ledger_.release(key);
+   ++stats_.encoded;
+ }
+ 
+@@ -991,15 +1039,15 @@ void VisionStore::clip_encoded() {
+   std::erase(in_tower_, clip_key_);
+   const double ms = audio_->last_ms();
+   std::lock_guard<std::mutex> lk(mu_);
+-  Entry &e = by_key_.at(clip_key_);
++  Entry &e = ledger_.at(clip_key_);
+   std::fprintf(stderr, "%s\n",
+                std::format("audio: encoded a clip of {:.1f} s ({} mel frames -> {} tokens) in {:.1f} ms, {} part{}; on the host before: {:.1f} ms",
+-                           static_cast<double>(e.clip->samples) / audio::kSampleRate, e.clip->frames, e.tokens, ms, audio_->last_parts(),
+-                           audio_->last_parts() == 1 ? "" : "s", e.clip_host_ms)
++                           static_cast<double>(e.data.clip->samples) / audio::kSampleRate, e.data.clip->frames, e.tokens, ms, audio_->last_parts(),
++                           audio_->last_parts() == 1 ? "" : "s", e.data.clip_host_ms)
+                    .c_str());
+-  e.encoded = true;
+-  e.clip.reset();
+-  --e.refs;
++  ledger_.filled(e);
++  e.data.clip.reset();
++  ledger_.release(clip_key_);
+   stats_.clip_ms += ms;
+ }
+ 
+@@ -1009,11 +1057,15 @@ void VisionStore::start_queued(std::vector<uint64_t> &queue, EncodeLog &log) {
+     bool clip = false;
+     {
+       std::lock_guard<std::mutex> lk(mu_);
+-      const Entry &e = by_key_.at(queue.front());
+-      clip = e.audio;
+-      if (!clip) patches = e.input->patches_n();
++      const Entry &e = ledger_.at(queue.front());
++      clip = e.data.audio;
++      if (!clip) patches = e.data.input->patches_n();
+     }
+     if (clip ? audio_->encoding() : !tower_->can_begin(patches)) break;  // in order: a large image waits for the cards it needs
++    if (!make_rows(queue.front(), {})) {  // only the rows of encodes under way are left: it starts when they have ended
++      if (!encoding()) throw std::logic_error("vision store: no rows for an image with no encode under way");
++      break;
++    }
+     begin_encode(queue.front());
+     queue.erase(queue.begin());
+   }
+@@ -1072,8 +1124,11 @@ void VisionStore::encode_drop() {
+   tower_->encode_drop();
+   if (audio_ && audio_->encoding()) audio_->drop();
+   std::lock_guard<std::mutex> lk(mu_);
+-  for (const uint64_t key : ahead_) --by_key_.at(key).refs;
+-  for (const uint64_t key : in_tower_) --by_key_.at(key).refs;
++  for (const uint64_t key : ahead_) ledger_.release(key);
++  for (const uint64_t key : in_tower_) {
++    ledger_.drop_rows(ledger_.at(key));
++    ledger_.release(key);
++  }
+   ahead_.clear();
+   in_tower_.clear();
+   ahead_log_.reset();
+@@ -1087,21 +1142,33 @@ void VisionStore::prepare(const int32_t *tokens, int m, int32_t *out) {
+   EncodeLog log;
+   if (!run_queue(todo, 0, log)) throw std::logic_error("vision store: an encode run whole stopped early");
+   if (log.images + log.frames > 0) log.print();
++  std::vector<uint64_t> named;
++  {
++    std::lock_guard<std::mutex> lk(mu_);
++    int64_t end = 0;
++    for (int i = 0; i < m; ++i) {
++      if (tokens[i] < vocab_ || (i > 0 && tokens[i] == tokens[i - 1] + 1 && tokens[i] < end)) continue;
++      const uint64_t *key = ledger_.key_of(tokens[i]);
++      if (!key || std::ranges::find(named, *key) != named.end()) continue;
++      Entry &e = ledger_.at(*key);
++      end = e.base + e.tokens;
++      if (!e.readable()) continue;
++      ledger_.touch(e);
++      ledger_.add_ref(e);  // held until mapped
++      named.push_back(*key);
++    }
++  }
++  make_resident(named);
+   std::lock_guard<std::mutex> lk(mu_);
++  for (const uint64_t key : named) ledger_.release(key);
+   for (int i = 0; i < m; ++i) {
+     const int32_t t = tokens[i];
+     if (t < vocab_) {
+       out[i] = t;
+       continue;
+     }
+-    auto b = by_base_.upper_bound(t);
+-    const Entry *e = nullptr;
+-    if (b != by_base_.begin()) {
+-      --b;
+-      const Entry &x = by_key_.at(b->second);
+-      if (t < x.base + x.tokens && x.encoded) e = &x;
+-    }
+-    if (!e) {
++    const Entry *e = ledger_.named(t);
++    if (!e || !e->resident()) {
+       if (!warned_) std::fprintf(stderr, "vision: token %d names no held image: fed as the image token (warned once)\n", t), warned_ = true;
+       out[i] = vc_.image_token;
+       continue;
+@@ -1112,7 +1179,9 @@ void VisionStore::prepare(const int32_t *tokens, int m, int32_t *out) {
+ 
+ VisionStore::Stats VisionStore::stats() const {
+   std::lock_guard<std::mutex> lk(mu_);
+-  return stats_;
++  Stats s = stats_;
++  s.host_bytes = ledger_.counted();
++  return s;
+ }
+ 
+ }  // namespace xenithium::arch
+diff --git a/src/arch/qwen35/model.cpp b/src/arch/qwen35/model.cpp
+index 6e313da..89f1c1e 100644
+--- a/src/arch/qwen35/model.cpp
++++ b/src/arch/qwen35/model.cpp
+@@ -2989,14 +2989,23 @@ void Model::pf_start(const int32_t *ids, int m, bool head_all, const std::functi
+   pf_.snap_rope = seqs_[static_cast<size_t>(slot_)].rope_delta;
+   pf_delta_before_ = pf_.snap_rope;
+   if (vis_ || tier_limit_.size() > 1) pf_rope_rows(ids, m);  // the rows' M-RoPE, or a tier's delta
++  pf_.named.clear();
+   if (vis_) {  // the ids for the device (image ids -> pool rows, encoded first)
+-    vis_ids_.resize(static_cast<size_t>(m));
+-    vis_->prepare(ids, m, vis_ids_.data());
+-    pf_.ids.assign(vis_ids_.begin(), vis_ids_.end());
+-    if (next_tok >= cfg_.vocab) vis_->prepare(&pf_.next, 1, &pf_.next);
++    pf_.named.assign(ids, ids + m);
++    pf_.named.push_back(next_tok);
++    pf_map_images();
+   }
+ }
+ 
++// The rows are the call's until the store maps or encodes for another one, which can happen between a call's parts: the
++// part that reads the ids again (the drafter KV, with the last layers) maps them again.
++void Model::pf_map_images() {
++  vis_ids_.resize(pf_.named.size());
++  vis_->prepare(pf_.named.data(), static_cast<int>(pf_.named.size()), vis_ids_.data());  // the chunk and its next token at once
++  pf_.next = vis_ids_.back();
++  pf_.ids.assign(vis_ids_.begin(), vis_ids_.end() - 1);
++}
++
+ void Model::pf_rope_rows(const int32_t *ids, int m) {
+   Seq &sq = seqs_[static_cast<size_t>(slot_)];
+   int64_t d = sq.rope_delta;
+@@ -3253,6 +3262,7 @@ void Model::lh_flush() {  // the queues drained: the chunk's hashes to the host
+ bool Model::pf_step(int layers) {
+   if (!pf_.active) throw std::logic_error("qwen35 model: no prefill chunk started");
+   if (slot_ != pf_.slot) use_slot(pf_.slot);  // the engine may have switched slots (begin of another) between parts
++  if (pf_.l > 0 && pf_.l + std::max(layers, 1) >= cfg_.layers && !pf_.named.empty()) pf_map_images();
+   const int32_t *ids = pf_.ids.data();
+   const int m = pf_.m;
+   const bool head_all = pf_.head_all, last = pf_.last;
+@@ -3990,6 +4000,7 @@ void Model::prefill_begin(const PrefillSeg *in, int count) {
+   pf_.on_rows = {};
+   pf_.last = true;
+   pf_.next = -1;
++  pf_.named.clear();  // text rows only (prefill_mergeable)
+   pf_.l = 0;
+   pf_.slot = segs[0].slot;
+   pf_.active = true;
+diff --git a/src/arch/qwen35/serve.cpp b/src/arch/qwen35/serve.cpp
+index 395b17b..a8a7dbf 100644
+--- a/src/arch/qwen35/serve.cpp
++++ b/src/arch/qwen35/serve.cpp
+@@ -364,7 +364,7 @@ memory::Demand demand_of(const serve::Options &opt, const model::ModelConfig &cf
+                     kDense27BlockUnsized{.whole_gib = 0.411, .split_gib = 0.066, .first_use_gib = 0.0};
+   const Unsized &target_unsized = dense27 ? kDense27Unsized : llama ? kLlamaUnsized : kFlintUnsized;
+   const double first_use = target_unsized.first_use_gib;
+-  const serve::VisionPlan vp = serve::vision_plan(o, cfg, C);
++  const serve::VisionPlan vp = serve::vision_plan(o, cfg, C, chunk);
+   const LoraVram lora = lora_vram(o, c, mo.mlp_columns, chunk);
+   // One card's parts besides the KV: its own dense weights and runtime buffers, and what every card holds alike (the
+   // drafters, the trained selection, the fitted parts, the image tower, the adapter).
+@@ -446,7 +446,7 @@ memory::Demand demand(const serve::Options &opt, const model::ModelConfig &cfg,
+ class Backend final : public serve::Backend {
+  public:
+   Backend(const serve::Options &opt, const model::ModelConfig &cfg, std::string_view arch_id) : o_(resolve(opt, arch_id)), arch_(arch_id) {
+-    const serve::VisionPlan vp = serve::vision_plan(o_, cfg, cards_of(o_));
++    const serve::VisionPlan vp = serve::vision_plan(o_, cfg, cards_of(o_), o_.prefill_chunk > 0 ? o_.prefill_chunk : 2048);
+     const Config c = runtime_config(cfg, arch_id);
+     ModelOptions mo = model_options(o_, cfg, c, arch_id);
+     if (!o_.lora.empty())  // a bad adapter ends the start here (exit 2), before the cards are opened
+diff --git a/src/arch/qwen38/serve.cpp b/src/arch/qwen38/serve.cpp
+index cb4d863..d0dbe83 100644
+--- a/src/arch/qwen38/serve.cpp
++++ b/src/arch/qwen38/serve.cpp
+@@ -90,9 +90,11 @@ std::string mtp_dir_of(const serve::Options &o) {
+   return o.model_dir;
+ }
+ 
++int chunk_of(const serve::Options &o) { return o.prefill_chunk > 0 ? o.prefill_chunk : 4096; }
++
+ // --vision 1 (serve::vision_plan): the tower's VRAM kept free through the reserve while the hot experts fill the cards;
+ // the tower loads after the model.
+-serve::VisionPlan vision_plan(const serve::Options &o, const model::ModelConfig &cfg) { return serve::vision_plan(o, cfg, o.tp); }
++serve::VisionPlan vision_plan(const serve::Options &o, const model::ModelConfig &cfg) { return serve::vision_plan(o, cfg, o.tp, chunk_of(o)); }
+ 
+ // Card 0's attention shape as the model will build it (the QSA kernels' refusals and scratch sizes before the load).
+ kernels::QsaShape qsa_shape_of(const serve::Options &o, const Config &c, kernels::QsaKv kv, kernels::QsaKvSplit split) {
+@@ -154,7 +156,7 @@ ModelOptions model_options_at(const serve::Options &o, const model::ModelConfig
+   mo.prefill_owner_rows_tp2 = o.prefill_owner_rows;
+   mo.ple_ram = o.ple_ram;
+   mo.ple_read_ahead = o.ple_read_ahead && !o.ple_ram;  // (in RAM: nothing to read ahead)
+-  mo.prefill_chunk = o.prefill_chunk > 0 ? o.prefill_chunk : 4096;
++  mo.prefill_chunk = chunk_of(o);
+   // The routed experts' columns per card, resolved once for the load and its plan (expert_spans_of): every shape, blob
+   // layout and size below reads this table.
+   mo.expert_spans = spans;
+diff --git a/src/serve/backend.cpp b/src/serve/backend.cpp
+index 16de582..aa613ab 100644
+--- a/src/serve/backend.cpp
++++ b/src/serve/backend.cpp
+@@ -308,20 +308,17 @@ class VisionHook final : public server::MediaHook {
+     }
+     const int n = static_cast<int>(rs.size());
+     if (n < vc.temporal) return err = "the video has " + std::to_string(n) + " readable frame(s); at least " + std::to_string(vc.temporal) + " are needed", false;
+-    const int per = (rh / vc.patch) * (rw / vc.patch) / (vc.merge * vc.merge);
+     const int patches = (n + vc.temporal - 1) / vc.temporal;
+-    if (static_cast<int64_t>(per) * patches > st_.rows())
+-      return err = "the video needs " + std::to_string(static_cast<int64_t>(per) * patches) + " tokens, more than the server's image rows (" +
+-                   std::to_string(st_.rows()) + "): raise XEN_VISION_IMAGES or lower XEN_VIDEO_MAX_PIXELS / XEN_VIDEO_FPS", false;
+     for (const double t : model::video_timestamps(idx, vi.fps, vc.temporal)) stamps.push_back(model::video_timestamp_text(t));
+     for (int t = 0; t < patches; ++t) {
+       const auto patchify_t0 = std::chrono::steady_clock::now();
+       model::VisionInput in;
+       model::preprocess_frames(vc, rs[static_cast<size_t>(t * vc.temporal)], rs[static_cast<size_t>(std::min(t * vc.temporal + 1, n - 1))], in);
+       const util::ImageHostMs spent{.patchify_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - patchify_t0).count()};
+-      auto lease = st_.add(std::move(in), err, spent);
++      bool busy = false;
++      auto lease = st_.add(std::move(in), err, spent, &busy);
+       if (!lease) {
+-        status = err.rfind("the image needs", 0) == 0 ? 400 : 503;
++        status = busy ? 503 : 400;
+         return false;
+       }
+       Tokens tk;
+@@ -343,9 +340,10 @@ class VisionHook final : public server::MediaHook {
+     if (!util::decode_audio(bytes, tools_, st_.audio()->config().max_seconds, left_s, pcm, err)) return false;
+     audio::AudioInput in;
+     if (!audio::log_mel(pcm, in, err)) return false;
+-    auto lease = st_.add_audio(std::move(in), err, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
++    bool busy = false;
++    auto lease = st_.add_audio(std::move(in), err, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), &busy);
+     if (!lease) {
+-      status = err.rfind("the audio needs", 0) == 0 ? 400 : 503;
++      status = busy ? 503 : 400;
+       return false;
+     }
+     out.base = lease->base, out.count = lease->tokens;
+@@ -367,9 +365,10 @@ class VisionHook final : public server::MediaHook {
+     model::patchify_image(st_.config(), resized, in);
+     spent.resize_ms = std::chrono::duration<double, std::milli>(patchify_t0 - resize_t0).count();
+     spent.patchify_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - patchify_t0).count();
+-    auto lease = st_.add(std::move(in), err, spent);
++    bool busy = false;
++    auto lease = st_.add(std::move(in), err, spent, &busy);
+     if (!lease) {
+-      status = err.rfind("the image needs", 0) == 0 ? 400 : 503;
++      status = busy ? 503 : 400;
+       return false;
+     }
+     out.base = lease->base, out.count = lease->tokens;
+@@ -378,9 +377,10 @@ class VisionHook final : public server::MediaHook {
+   }
+   int32_t image_token() const override { return st_.image_token(); }
+   int64_t max_pixels() const override { return st_.max_pixels; }
++  int64_t max_request_tokens() const override { return st_.max_request_tokens(); }
+   std::optional<Stats> stats() const override {
+     const arch::VisionStore::Stats s = st_.stats();
+-    return Stats{.images = s.images, .hits = s.hits, .encoded = s.encoded, .evicted = s.evicted, .encode_ms = s.encode_ms, .build_ms = s.build_ms, .host = s.host,
++    return Stats{.images = s.images, .hits = s.hits, .encoded = s.encoded, .evicted = s.evicted, .restored = s.restored, .host_bytes = s.host_bytes, .encode_ms = s.encode_ms, .build_ms = s.build_ms, .host = s.host,
+                  .clips = s.clips, .clip_hits = s.clip_hits, .clip_ms = s.clip_ms};
+   }
+ 
+@@ -395,7 +395,7 @@ class VisionHook final : public server::MediaHook {
+ 
+ }  // namespace
+ 
+-VisionPlan vision_plan(const Options &o, const model::ModelConfig &cfg, int cards) {
++VisionPlan vision_plan(const Options &o, const model::ModelConfig &cfg, int cards, int chunk) {
+   VisionPlan v;
+   if (!o.vision) return v;
+   v.vc = model::VisionConfig::parse(cfg);
+@@ -410,6 +410,9 @@ VisionPlan vision_plan(const Options &o, const model::ModelConfig &cfg, int card
+     } catch (const std::exception &e) {
+       throw OptionError(settings::engine_rule(settings::EngineRule::unreadable_checkpoint), "--audio " + o.audio + ": " + e.what());
+     }
++  // what one prompt call can name: a small XEN_VISION_IMAGES, or clips beside the images, never leaves a call without rows
++  const int64_t clip = v.ac.present ? audio::audio_tokens(v.ac.max_seconds * 100) : 0;
++  v.rows = std::max(v.rows, arch::VisionStore::min_rows(chunk, std::max<int64_t>(v.max_patches / mm, clip)));
+   for (int c = 0; c < cards; ++c) {  // the tower and the image rows on every card
+     v.bytes.push_back(arch::VisionTower::bytes_on(v.vc, v.max_patches, cards, c) + arch::VisionStore::pool_bytes(v.vc, v.rows) +
+                       (v.ac.present ? arch::AudioTower::bytes_on(v.ac, c) : 0));
+@@ -422,7 +425,8 @@ std::unique_ptr<arch::VisionStore> load_vision(Fabric &fab, const Options &o, co
+   const auto t0 = std::chrono::steady_clock::now();
+   const auto ck = model::Checkpoint::open(o.model_dir);
+   auto tower = std::make_unique<arch::VisionTower>(fab, ck, vp.vc, vp.max_patches, arch::VisionTowerOptions{.profile = o.vision_profile != 0});
+-  auto store = std::make_unique<arch::VisionStore>(fab, std::move(tower), vp.vc, vocab, vp.rows);
++  auto store = std::make_unique<arch::VisionStore>(fab, std::move(tower), vp.vc, vocab, vp.rows,
++                                                   static_cast<size_t>(o.vision_ram_gib * 1073741824.0));
+   store->max_pixels = o.vision_max_pixels;
+   log_vision(*store, vp.gib, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+   if (vp.ac.present) {
+@@ -457,9 +461,10 @@ void log_vision(const arch::VisionStore &store, const std::vector<double> &gib_p
+   }
+   std::fprintf(stderr,
+                "server: vision on: tower %d blocks (hidden %d, %d heads) loaded in %.1f s; images up to %lld pixels (~%lld tokens each), "
+-               "%lld image rows on each of %d cards (%s GiB per card); image_url / input_image parts take PNG / JPEG\n",
++               "%lld image rows on each of %d cards (%s GiB per card), up to %.1f GiB of host memory for the images of the requests "
++               "(%lld tokens of them in one request); image_url / input_image parts take PNG / JPEG\n",
+                vc.depth, vc.hidden, vc.heads, load_s, static_cast<long long>(px), static_cast<long long>(max_tokens), static_cast<long long>(store.rows()),
+-               store.cards(), gib.c_str());
++               store.cards(), gib.c_str(), static_cast<double>(store.host_budget()) / 1073741824.0, static_cast<long long>(store.max_request_tokens()));
+ }
+ 
+ std::string drafter_name(const std::string &block_dir, bool mtp) {
+diff --git a/src/server/server.cpp b/src/server/server.cpp
+index c05d6f2..75609fb 100644
+--- a/src/server/server.cpp
++++ b/src/server/server.cpp
+@@ -2017,7 +2017,10 @@ struct Server::Impl final : core::EventSink {
+            static_cast<double>(v.images));
+     metric("xenithium:vision_cache_hits_total", "counter", "Images found held already (same content): not encoded again.", static_cast<double>(v.hits));
+     metric("xenithium:vision_encoded_total", "counter", "Images and video frames run through the vision encoder.", static_cast<double>(v.encoded));
+-    metric("xenithium:vision_evicted_total", "counter", "Encoded images dropped to make room for new ones.", static_cast<double>(v.evicted));
++    metric("xenithium:vision_evicted_total", "counter", "Images whose card rows made room for others (a running request's go to host memory).", static_cast<double>(v.evicted));
++    metric("xenithium:vision_restored_total", "counter", "Images copied back to the card from host memory, not encoded again.",
++           static_cast<double>(v.restored));
++    metric("xenithium:vision_host_bytes", "gauge", "Host memory the images, video frames and clips count for.", static_cast<double>(v.host_bytes));
+     if (v.clips > 0) {
+       metric("xenithium:audio_clips_total", "counter", "Audio clips requests sent (repeats of one held already included).", static_cast<double>(v.clips));
+       metric("xenithium:audio_cache_hits_total", "counter", "Clips found held already (same sound): not encoded again.", static_cast<double>(v.clip_hits));
+@@ -2648,9 +2651,14 @@ struct Server::Impl final : core::EventSink {
+         long long media_tokens = 0;
+         const auto past_context = [&](long long more) {
+           media_tokens += more;
++          if (media_tokens > cfg.media->max_request_tokens()) return true;
+           return static_cast<long long>(prompt.size()) + media_tokens >= model.max_model_len;
+         };
+         const auto context_refusal = [&](const std::string& part) {
++          if (const long long most = cfg.media->max_request_tokens(); media_tokens > most)
++            return send_error({400, part + ": this request's images, video frames and audio need more than the " + std::to_string(most) +
++                                        " tokens of them one request can carry here (XEN_VISION_RAM_GIB); send fewer or smaller ones",
++                               "BadRequestError", "messages"});
+           return send_error({400, part + ": the prompt with its images, video frames and audio needs more than this model's maximum context length (" +
+                                       std::to_string(model.max_model_len) + " tokens); send fewer or smaller images",
+                              "BadRequestError", "messages"});
+diff --git a/src/settings/catalog/model_network.cpp b/src/settings/catalog/model_network.cpp
+index d8f56ed..848f17d 100644
+--- a/src/settings/catalog/model_network.cpp
++++ b/src/settings/catalog/model_network.cpp
+@@ -12,6 +12,7 @@ constexpr Choice kChatTemplateChoices[] = {{"auto", "auto (checkpoint template)"
+ constexpr Choice kHostChoices[] = {{"0.0.0.0", "0.0.0.0 (LAN)"}, {"127.0.0.1", "127.0.0.1 (this host)"}};
+ constexpr Choice kVisionMaxPixelsChoices[] = {{"262144"}, {"1048576"}, {"4194304"}};
+ constexpr Choice kVisionImagesChoices[] = {{"4"}, {"16"}, {"64"}};
++constexpr Choice kVisionRamChoices[] = {{"2"}, {"4"}, {"8"}};
+ constexpr Choice kMediaDomainsNames[] = {{"", "any host"}};
+ constexpr Choice kVisionFfmpegNames[] = {{"", "off (no video)"}};
+ constexpr Choice kVideoMaxPixelsChoices[] = {{"6291456"}, {"25165824"}, {"50331648"}};
+@@ -88,10 +89,23 @@ constexpr Setting kEntries[] = {
+     {.key = "XEN_VISION_IMAGES", .flag = "--vision-images", .label = "Images kept encoded", .group = Group::model_network, .kind = Kind::integer,
+      .bounds = {.lo = 1, .hi = 256, .choices = kVisionImagesChoices}, .bind = bind<&serve::Options::vision_images>(), .value_hint = "N",
+      .needs = {Capability::vision}, .moves_memory = true, .file = FileScope::model,
+-     .brief = "How many images of the largest size stay encoded on the cards at once. A repeated image is not encoded again.\n"
++     .brief = "How many images of the largest size stay encoded on the cards at once. It does not bound a request: the images of a longer chat "
++         "wait in host memory (`XEN_VISION_RAM_GIB`) and come back when they are read. A repeated image is not encoded again.\n"
+          "\n"
+          "Gives (more): + time to first token when images repeat across requests.\n"
+-         "Takes (more): - VRAM: each takes ~5 MiB (qwen38) or ~10 MiB (27B) per card at the default size."},
++         "Takes (more): - VRAM: each takes ~5 MiB (qwen38) or ~10 MiB (27B) per card at the default size.\n"
++         "Note: the server takes more where one prompt call needs it: XEN_PREFILL_CHUNK tokens and two images (or audio clips) of the largest size."},
++    {.key = "XEN_VISION_RAM_GIB", .flag = "--vision-ram-gib", .label = "Image memory (RAM)", .group = Group::model_network, .kind = Kind::real,
++     .bounds = {.lo = 0.25, .hi = 256, .choices = kVisionRamChoices}, .bind = bind<&serve::Options::vision_ram_gib>(), .unit = "GiB",
++     .value_hint = "GIB", .needs = {Capability::vision}, .file = FileScope::model,
++     .brief = "The most host memory the images, video frames and audio clips of the running requests take, kept encoded ones included. Taken as "
++         "they come, not at the start.\n"
++         "\n"
++         "`4`  about 320,000 image tokens in one request (300 images of the default size)\n"
++         "\n"
++         "Gives (more): + longer chats with many images, + images kept encoded between requests.\n"
++         "Takes (more): - host RAM: up to ~14 MiB per image until it is encoded, ~4 MiB after (qwen38, default size).\n"
++         "Note: a request past it is refused (400); one that would fit alone gets a 503 while others hold the memory."},
+     {.key = "XEN_MEDIA_URLS", .flag = "--media-urls", .label = "Images by http(s) link", .group = Group::model_network, .kind = Kind::toggle,
+      .bind = bind<&serve::Options::media_urls>(), .value_hint = "0|1", .needs = {Capability::vision}, .file = FileScope::model,
+      .brief = "With image input on: requests may link images by `http://` or `https://` URL, and the server downloads them.\n"
+diff --git a/src/settings/rules.cpp b/src/settings/rules.cpp
+index d915672..61e71a4 100644
+--- a/src/settings/rules.cpp
++++ b/src/settings/rules.cpp
+@@ -189,7 +189,7 @@ std::vector<Rule> make_generic_rules() {
+        .when = is("XEN_PREFIX_CACHE", "1"),
+        .why = "needs the prefix cache on"},
+       {.id = "vision.needs-image-input",
+-       .keys = {"XEN_VISION_MAX_PIXELS", "XEN_VISION_IMAGES", "XEN_VISION_FFMPEG", "XEN_MEDIA_URLS", "XEN_MEDIA_DOMAINS", "XEN_MEDIA_TIMEOUT",
++       .keys = {"XEN_VISION_MAX_PIXELS", "XEN_VISION_IMAGES", "XEN_VISION_RAM_GIB", "XEN_VISION_FFMPEG", "XEN_MEDIA_URLS", "XEN_MEDIA_DOMAINS", "XEN_MEDIA_TIMEOUT",
+                 "XEN_VIDEO_MAX_PIXELS", "XEN_VIDEO_FPS", "XEN_VISION_PROFILE", "XEN_AUDIO"},
+        .when = is("XEN_VISION", "1"),
+        .why = "needs image input on"},
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 210384c..c764819 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -66,6 +66,7 @@ target_compile_definitions(xenithium-test-fetch PRIVATE XENITHIUM_SOURCE_DIR="${
+ xenithium_test(video-host LIBS xenithium_model xenithium_text)  # video sampling / sizing / pixels / tokens vs the reference, the ffmpeg frame source
+ target_compile_definitions(xenithium-test-video-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+ xenithium_test(audio-host LIBS xenithium_model)  # Whisper log-mel features, token counts, the content key; vs the reference with XEN_AUDIO_REF
++xenithium_test(media-ledger LIBS xenithium_util)  # the media store's books: a request larger than the row pool, ids that outlive rows, the host budget, random traffic
+ xenithium_test(vision-host LIBS xenithium_model)  # the image processor (resize, patches, tables) vs the reference; one thread == several
+ target_compile_definitions(xenithium-test-vision-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+ 
+diff --git a/tests/data/settings_catalog.json b/tests/data/settings_catalog.json
+index 63c2152..2a1ec5e 100644
+--- a/tests/data/settings_catalog.json
++++ b/tests/data/settings_catalog.json
+@@ -8,6 +8,7 @@
+ {"key":"XEN_VISION","flag":"--vision","group":"model_network","kind":"toggle","default":"0","bounds":{},"delivery":"flag","needs":["vision"],"output":"same","moves_memory":true,"hidden":false,"file":"model"},
+ {"key":"XEN_VISION_MAX_PIXELS","flag":"--vision-max-pixels","group":"model_network","kind":"integer","default":"1048576","bounds":{"lo":65536,"hi":16777216,"choices":["262144","1048576","4194304"]},"delivery":"flag","needs":["vision"],"output":"same","moves_memory":true,"hidden":false,"file":"model"},
+ {"key":"XEN_VISION_IMAGES","flag":"--vision-images","group":"model_network","kind":"integer","default":"16","bounds":{"lo":1,"hi":256,"choices":["4","16","64"]},"delivery":"flag","needs":["vision"],"output":"same","moves_memory":true,"hidden":false,"file":"model"},
++{"key":"XEN_VISION_RAM_GIB","flag":"--vision-ram-gib","group":"model_network","kind":"real","default":"4","bounds":{"lo":0.25,"hi":256,"choices":["2","4","8"]},"delivery":"flag","needs":["vision"],"output":"same","hidden":false,"file":"model"},
+ {"key":"XEN_MEDIA_URLS","flag":"--media-urls","group":"model_network","kind":"toggle","default":"1","bounds":{},"delivery":"flag","needs":["vision"],"output":"same","hidden":false,"file":"model"},
+ {"key":"XEN_MEDIA_DOMAINS","flag":"--media-domains","group":"model_network","kind":"text","default":"","bounds":{"empty_ok":true},"delivery":"flag","needs":["vision"],"output":"same","hidden":false,"file":"model"},
+ {"key":"XEN_VISION_FFMPEG","flag":"--vision-ffmpeg","group":"model_network","kind":"path","default":"ffmpeg","bounds":{"empty_ok":true},"delivery":"flag","needs":["vision"],"output":"same","hidden":false,"file":"model","path":"program"},
+@@ -202,8 +203,8 @@
+ {"key":"XEN_STEERING","flag":"--steering","group":"adapters","kind":"path","default":"","bounds":{"empty_ok":true},"delivery":"flag","needs":["arch_listed"],"output":"numerics","hidden":false,"path":"file"}
+ ],
+ "applies": {
+-"qwen38": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_VISION","XEN_VISION_MAX_PIXELS","XEN_VISION_IMAGES","XEN_MEDIA_URLS","XEN_MEDIA_DOMAINS","XEN_VISION_FFMPEG","XEN_AUDIO","XEN_VIDEO_MAX_PIXELS","XEN_VIDEO_FPS","XEN_MEDIA_TIMEOUT","XEN_SLOTS","XEN_CONTEXT","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_Q38_TP","XEN_Q38_CARD","XEN_KV_POOL_TOKENS","XEN_KV","XEN_KV_V4_CENTRE","XEN_KV_SPLIT","XEN_HOT","XEN_RESERVE","XEN_HOT_RANK","XEN_MOE_CPU","XEN_MOE_CPU_THREADS","XEN_MOE_CPU_CORES","XEN_MOE_CPU_PCT","XEN_MOE_CPU_MIN_ROWS","XEN_MOE_CPU_MIN_COLD","XEN_MOE_CPU_TIMEOUT_MS","XEN_KV_LEND","XEN_KV_LEND_KEEP","XEN_KV_LEND_PARK_S","XEN_KV_LEND_PRESSURE","XEN_KV_LEND_GRACE_S","XEN_EXPERT_EXCHANGE","XEN_EXPERT_CACHE","XEN_EXPERT_CACHE_KEEP","XEN_MTP","XEN_DRAFTER_MODEL","XEN_DRAFTER_FEATURE","XEN_DRAFTER_MTP_FROM","XEN_DRAFTER_DEFER","XEN_DRAFTER_CUT","XEN_DRAFTER_TREE","XEN_DRAFTER_TREE_SEQS","XEN_STEP_ROWS","XEN_DRAFTER_INT4","XEN_DRAFT_VOCAB","XEN_ADAPTIVE_DEPTH","XEN_UNEQUAL_SEGMENTS","XEN_LOOKUP","XEN_LOOKUP_DEEP","XEN_JUMP_FORWARD","XEN_GRAMMAR_DRAFT_PICK","XEN_CONF_ROWS","XEN_MTP_DEPTH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFILL_COLD_STAGE","XEN_PREFILL_FETCH","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_PREFILL_MOE","XEN_PREFILL_DENSE","XEN_DECODE_MOE","XEN_GDN_W4","XEN_PREFILL_WIRE","XEN_TP_SPLIT","XEN_YARN_TIERS","XEN_PREFILL_W4","XEN_PREFILL_GEMM","XEN_LM_HEAD","XEN_GRAPHS","XEN_PREFILL_GRAPHS","XEN_PREFILL_OWNER_ROWS","XEN_PLE_READ_AHEAD","XEN_PLE_DIR","XEN_PLE_RAM","XEN_QSA_PREFILL","XEN_QSA_PREFILL_ROWS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_VISION_PROFILE","XEN_PF_PROFILE","XEN_QSA_PF_TILES","XEN_DEC_PROFILE","XEN_MOE_DEC_KS","XEN_HC_DEC_KS","XEN_GDN_DEC_KS","XEN_EXPERT_STATS","XEN_GRAMMAR_DRAFT_LOG","XEN_DRAFT_GRAPHS","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_SWAP_RAM_GIB","XEN_SWAP_DIR","XEN_SWAP_DISK_GIB","XEN_SWAP_TURN_S","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_DENSE_ONEDNN_LOG","XEN_PF_DENSE_ONEDNN_SLOTS","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_PF_DENSE_ONEDNN","XEN_LAUNCH_FORMS","XEN_STEERING"],
+-"qwen35": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_VISION","XEN_VISION_MAX_PIXELS","XEN_VISION_IMAGES","XEN_MEDIA_URLS","XEN_MEDIA_DOMAINS","XEN_VISION_FFMPEG","XEN_AUDIO","XEN_VIDEO_MAX_PIXELS","XEN_VIDEO_FPS","XEN_MEDIA_TIMEOUT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_KV_LEND","XEN_KV_LEND_KEEP","XEN_DRAFTER","XEN_DRAFTER_MODEL","XEN_DRAFTER_MTP_FROM","XEN_DRAFTER_DEFER","XEN_DRAFTER_CUT","XEN_DRAFTER_TREE","XEN_DRAFTER_TREE_SEQS","XEN_DRAFTER_TREE_NOISE","XEN_STEP_ROWS","XEN_SEG_ROWS","XEN_DRAFT_DEPTHS","XEN_DRAFTER_WIDE","XEN_DRAFTER_INT4","XEN_DRAFTER_TREE_WIDE","XEN_DRAFT_VOCAB","XEN_DRAFT_HEAD","XEN_ADAPTIVE_DEPTH","XEN_UNEQUAL_SEGMENTS","XEN_LOOKUP","XEN_LOOKUP_DEEP","XEN_JUMP_FORWARD","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFILL_MERGE","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_TP_SPLIT","XEN_YARN_TIERS","XEN_W4_ITEMS","XEN_ATTN_SELECT","XEN_SELECT_HEADS","XEN_PREFILL_SELECT","XEN_DECODE_W4","XEN_DECODE_ATTN","XEN_PREFILL_ATTN","XEN_PREFILL_W4","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_PREFILL_SHORT","XEN_PREFILL_GEMM","XEN_PREFILL_GEMM_ROWS","XEN_PREFILL_A8_BODY","XEN_PREFILL_A8_KEEP","XEN_LM_HEAD","XEN_LM_HEAD_TILES","XEN_STEP_GRAPHS","XEN_TRAINED_QSA_DELTA_DIR","XEN_TRAINED_QSA_TILED_SCORE","XEN_TRAINED_QSA_POOL_FP16","XEN_TRAINED_QSA_TREE","XEN_QSA_XMX_SCORE","XEN_QSA_GATHER","XEN_QSA_RESIDENT_SNAPSHOTS","XEN_QSA_RESIDENT_FORK_COPY","XEN_QSA_RESIDENT_KEEP","XEN_QSA_TRACK_SHORT","XEN_TRAINED_QSA_DECODE_MIN_POS","XEN_TRAINED_QSA_PREFILL_XMX","XEN_TRAINED_QSA_PREFILL_MIN_POS","XEN_TRAINED_QSA_PREFILL_4SLOT_SINGLE_SEG","XEN_TRAINED_QSA_PREFILL_MERGED","XEN_PF_SUBTILE_SKIP","XEN_TRAINED_QSA_SHARE_SCRATCH","XEN_TRAINED_QSA_STREAM_PROJECTION","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_VISION_PROFILE","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_QSA_TRIAL_ROUTE_LOG","XEN_QSA_PACK_CHECK","XEN_QSA_SCORE_CHECK","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS","XEN_LORA_ADAPTER"],
++"qwen38": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_VISION","XEN_VISION_MAX_PIXELS","XEN_VISION_IMAGES","XEN_VISION_RAM_GIB","XEN_MEDIA_URLS","XEN_MEDIA_DOMAINS","XEN_VISION_FFMPEG","XEN_AUDIO","XEN_VIDEO_MAX_PIXELS","XEN_VIDEO_FPS","XEN_MEDIA_TIMEOUT","XEN_SLOTS","XEN_CONTEXT","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_Q38_TP","XEN_Q38_CARD","XEN_KV_POOL_TOKENS","XEN_KV","XEN_KV_V4_CENTRE","XEN_KV_SPLIT","XEN_HOT","XEN_RESERVE","XEN_HOT_RANK","XEN_MOE_CPU","XEN_MOE_CPU_THREADS","XEN_MOE_CPU_CORES","XEN_MOE_CPU_PCT","XEN_MOE_CPU_MIN_ROWS","XEN_MOE_CPU_MIN_COLD","XEN_MOE_CPU_TIMEOUT_MS","XEN_KV_LEND","XEN_KV_LEND_KEEP","XEN_KV_LEND_PARK_S","XEN_KV_LEND_PRESSURE","XEN_KV_LEND_GRACE_S","XEN_EXPERT_EXCHANGE","XEN_EXPERT_CACHE","XEN_EXPERT_CACHE_KEEP","XEN_MTP","XEN_DRAFTER_MODEL","XEN_DRAFTER_FEATURE","XEN_DRAFTER_MTP_FROM","XEN_DRAFTER_DEFER","XEN_DRAFTER_CUT","XEN_DRAFTER_TREE","XEN_DRAFTER_TREE_SEQS","XEN_STEP_ROWS","XEN_DRAFTER_INT4","XEN_DRAFT_VOCAB","XEN_ADAPTIVE_DEPTH","XEN_UNEQUAL_SEGMENTS","XEN_LOOKUP","XEN_LOOKUP_DEEP","XEN_JUMP_FORWARD","XEN_GRAMMAR_DRAFT_PICK","XEN_CONF_ROWS","XEN_MTP_DEPTH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFILL_COLD_STAGE","XEN_PREFILL_FETCH","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_PREFILL_MOE","XEN_PREFILL_DENSE","XEN_DECODE_MOE","XEN_GDN_W4","XEN_PREFILL_WIRE","XEN_TP_SPLIT","XEN_YARN_TIERS","XEN_PREFILL_W4","XEN_PREFILL_GEMM","XEN_LM_HEAD","XEN_GRAPHS","XEN_PREFILL_GRAPHS","XEN_PREFILL_OWNER_ROWS","XEN_PLE_READ_AHEAD","XEN_PLE_DIR","XEN_PLE_RAM","XEN_QSA_PREFILL","XEN_QSA_PREFILL_ROWS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_VISION_PROFILE","XEN_PF_PROFILE","XEN_QSA_PF_TILES","XEN_DEC_PROFILE","XEN_MOE_DEC_KS","XEN_HC_DEC_KS","XEN_GDN_DEC_KS","XEN_EXPERT_STATS","XEN_GRAMMAR_DRAFT_LOG","XEN_DRAFT_GRAPHS","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_SWAP_RAM_GIB","XEN_SWAP_DIR","XEN_SWAP_DISK_GIB","XEN_SWAP_TURN_S","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_DENSE_ONEDNN_LOG","XEN_PF_DENSE_ONEDNN_SLOTS","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_PF_DENSE_ONEDNN","XEN_LAUNCH_FORMS","XEN_STEERING"],
++"qwen35": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_VISION","XEN_VISION_MAX_PIXELS","XEN_VISION_IMAGES","XEN_VISION_RAM_GIB","XEN_MEDIA_URLS","XEN_MEDIA_DOMAINS","XEN_VISION_FFMPEG","XEN_AUDIO","XEN_VIDEO_MAX_PIXELS","XEN_VIDEO_FPS","XEN_MEDIA_TIMEOUT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_KV_LEND","XEN_KV_LEND_KEEP","XEN_DRAFTER","XEN_DRAFTER_MODEL","XEN_DRAFTER_MTP_FROM","XEN_DRAFTER_DEFER","XEN_DRAFTER_CUT","XEN_DRAFTER_TREE","XEN_DRAFTER_TREE_SEQS","XEN_DRAFTER_TREE_NOISE","XEN_STEP_ROWS","XEN_SEG_ROWS","XEN_DRAFT_DEPTHS","XEN_DRAFTER_WIDE","XEN_DRAFTER_INT4","XEN_DRAFTER_TREE_WIDE","XEN_DRAFT_VOCAB","XEN_DRAFT_HEAD","XEN_ADAPTIVE_DEPTH","XEN_UNEQUAL_SEGMENTS","XEN_LOOKUP","XEN_LOOKUP_DEEP","XEN_JUMP_FORWARD","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFILL_MERGE","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_TP_SPLIT","XEN_YARN_TIERS","XEN_W4_ITEMS","XEN_ATTN_SELECT","XEN_SELECT_HEADS","XEN_PREFILL_SELECT","XEN_DECODE_W4","XEN_DECODE_ATTN","XEN_PREFILL_ATTN","XEN_PREFILL_W4","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_PREFILL_SHORT","XEN_PREFILL_GEMM","XEN_PREFILL_GEMM_ROWS","XEN_PREFILL_A8_BODY","XEN_PREFILL_A8_KEEP","XEN_LM_HEAD","XEN_LM_HEAD_TILES","XEN_STEP_GRAPHS","XEN_TRAINED_QSA_DELTA_DIR","XEN_TRAINED_QSA_TILED_SCORE","XEN_TRAINED_QSA_POOL_FP16","XEN_TRAINED_QSA_TREE","XEN_QSA_XMX_SCORE","XEN_QSA_GATHER","XEN_QSA_RESIDENT_SNAPSHOTS","XEN_QSA_RESIDENT_FORK_COPY","XEN_QSA_RESIDENT_KEEP","XEN_QSA_TRACK_SHORT","XEN_TRAINED_QSA_DECODE_MIN_POS","XEN_TRAINED_QSA_PREFILL_XMX","XEN_TRAINED_QSA_PREFILL_MIN_POS","XEN_TRAINED_QSA_PREFILL_4SLOT_SINGLE_SEG","XEN_TRAINED_QSA_PREFILL_MERGED","XEN_PF_SUBTILE_SKIP","XEN_TRAINED_QSA_SHARE_SCRATCH","XEN_TRAINED_QSA_STREAM_PROJECTION","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_VISION_PROFILE","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_QSA_TRIAL_ROUTE_LOG","XEN_QSA_PACK_CHECK","XEN_QSA_SCORE_CHECK","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS","XEN_LORA_ADAPTER"],
+ "llama": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_STEP_ROWS","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_YARN_TIERS","XEN_W4_ITEMS","XEN_PREFILL_ATTN","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_LM_HEAD","XEN_STEP_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS","XEN_LORA_ADAPTER"],
+ "flint": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_DRAFTER","XEN_DRAFTER_MODEL","XEN_DRAFTER_DEFER","XEN_DRAFTER_CUT","XEN_STEP_ROWS","XEN_DRAFT_DEPTHS","XEN_ADAPTIVE_DEPTH","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_W4_ITEMS","XEN_PREFILL_ATTN","XEN_PREFILL_W4","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_GRAPHS","XEN_STEP_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS"],
+ "nemochonk": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_HOT","XEN_RESERVE","XEN_DRAFTER","XEN_STEP_ROWS","XEN_DRAFT_DEPTHS","XEN_DRAFT_HEAD","XEN_MTP_DEPTH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_GDN_W4","XEN_WIRE","XEN_PREFILL_WIRE","XEN_LM_HEAD","XEN_LM_HEAD_TILES","XEN_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_DRAFT_GRAPHS","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS"]
+diff --git a/tests/test_media_ledger.cpp b/tests/test_media_ledger.cpp
+new file mode 100644
+index 0000000..7d40251
+--- /dev/null
++++ b/tests/test_media_ledger.cpp
+@@ -0,0 +1,230 @@
++// Gate for the media store's books (xenithium/arch/common/media_ledger.hpp), no card: one request with more images than
++// the row pool holds, ids that outlive the rows, the host budget, pins, and random traffic against the invariants.
++#include <cstdio>
++#include <memory>
++#include <random>
++#include <set>
++#include <vector>
++
++#include "xenithium/arch/common/media_ledger.hpp"
++
++namespace {
++int g_checks = 0, g_failures = 0;
++#define CHECK(cond, ...)                                \
++  do {                                                  \
++    ++g_checks;                                         \
++    if (!(cond)) {                                      \
++      ++g_failures;                                     \
++      std::printf("[FAIL] %s:%d ", __FILE__, __LINE__); \
++      std::printf(__VA_ARGS__);                         \
++      std::printf("\n");                                \
++    }                                                   \
++  } while (0)
++
++// The bytes an entry has, played by its key: rows, copy and input must always give the entry's own back.
++struct Fake {
++  uint64_t input = 0, copy = 0;
++  void drop_host() { input = copy = 0; }
++};
++using Ledger = xenithium::arch::MediaLedger<Fake>;
++constexpr size_t kRowBytes = 4096, kInputPerToken = 13400, kGiB = size_t{1} << 30;
++constexpr int64_t kVocab = 1000;
++
++// The store's moves over a pool that is a plain array.
++struct Store {
++  Ledger l;
++  std::vector<uint64_t> pool;
++  int copies = 0, restores = 0, encodes = 0;
++  Store(int64_t rows, size_t budget, size_t names = 4096) : l(kVocab, rows, kRowBytes, budget, names), pool(static_cast<size_t>(rows), 0) {}
++
++  Ledger::Hold add(uint64_t key, int tokens) {
++    const auto h = l.hold(key, tokens, static_cast<size_t>(tokens) * kInputPerToken);
++    if (h.entry && h.take_input) h.entry->data.input = key;
++    return h;
++  }
++  bool make_rows(uint64_t key, std::span<const uint64_t> pinned) {
++    Ledger::Entry &e = l.at(key);
++    while (!l.place(e)) {
++      Ledger::Entry *v = l.give_way(pinned);
++      if (!v) return false;
++      if (l.wants_copy(*v)) {
++        v->data.copy = pool[static_cast<size_t>(v->row)];
++        l.copied(*v);
++        ++copies;
++      }
++      l.drop_rows(*v);
++    }
++    return true;
++  }
++  // As VisionStore::prepare: the entries one prompt call names, encoded or copied back, resident together.
++  bool map(const std::vector<uint64_t> &keys) {
++    for (const uint64_t k : keys) {
++      Ledger::Entry &e = l.at(k);
++      l.touch(e);
++      if (e.resident() || e.copy) continue;
++      if (!e.data.input || !make_rows(k, {})) return false;
++      fill(e, e.data.input);
++      e.data.input = 0;
++      ++encodes;
++    }
++    for (const bool compact : {false, true}) {
++      if (compact)
++        for (const uint64_t k : keys)
++          if (Ledger::Entry &e = l.at(k); e.resident()) {
++            if (l.wants_copy(e)) e.data.copy = pool[static_cast<size_t>(e.row)], l.copied(e);
++            l.drop_rows(e);
++          }
++      bool all = true;
++      for (const uint64_t k : keys) {
++        Ledger::Entry &e = l.at(k);
++        if (e.resident()) continue;
++        if (!make_rows(k, keys)) {
++          all = false;
++          break;
++        }
++        fill(e, e.data.copy);
++        ++restores;
++      }
++      if (all) return true;
++    }
++    return false;
++  }
++  void fill(Ledger::Entry &e, uint64_t v) {
++    for (int i = 0; i < e.tokens; ++i) pool[static_cast<size_t>(e.row + i)] = v;
++    l.filled(e);
++  }
++  bool reads(uint64_t key) {
++    const Ledger::Entry &e = l.at(key);
++    if (!e.resident()) return false;
++    for (int i = 0; i < e.tokens; ++i)
++      if (pool[static_cast<size_t>(e.row + i)] != key) return false;
++    return true;
++  }
++};
++
++// The chat of 2026-12-22: 8 stills of 880 tokens and a clip of 12 frames of 880 in a pool of 16,384 rows.
++void one_large_request() {
++  Store s(16384, 4 * kGiB);
++  std::vector<uint64_t> keys;
++  for (uint64_t k = 1; k <= 20; ++k) {
++    CHECK(s.add(k, 880).entry, "part %d of a request larger than the pool is taken", static_cast<int>(k));
++    keys.push_back(k);
++  }
++  bool ok = true;
++  for (const uint64_t k : keys) ok = ok && s.map({k});
++  CHECK(ok && s.encodes == 20, "every one is encoded in turn (%d)", s.encodes);
++  for (const uint64_t k : keys) CHECK(s.map({k}) && s.reads(k), "part %d reads its own tokens again", static_cast<int>(k));
++  CHECK(s.encodes == 20 && s.restores > 0, "read again from the copies: %d encodes, %d copied back", s.encodes, s.restores);
++}
++
++void ids_outlive_the_rows() {
++  Store s(1000, 0 + 880 * kInputPerToken);  // room for one input, so unheld copies are dropped
++  const int64_t base = s.add(1, 880).entry->base;
++  CHECK(s.map({1}), "encoded");
++  s.l.release(1);
++  CHECK(s.add(2, 880).entry && s.map({2}), "another image takes the pool");
++  s.l.release(2);
++  CHECK(s.add(3, 880).entry && s.map({3}), "and another");
++  s.l.release(3);
++  CHECK(!s.l.at(1).readable(), "the first has nothing left");
++  const auto h = s.add(1, 880);
++  CHECK(h.entry && h.take_input && h.entry->base == base, "sent again it keeps its ids and its pixels are taken");
++  CHECK(s.map({1}) && s.reads(1), "and reads");
++  CHECK(s.l.key_of(base) && *s.l.key_of(base + 879) == 1 && !s.l.key_of(kVocab - 1), "ids name their entry");
++}
++
++void host_budget() {
++  Store s(1000, 3 * 100 * kInputPerToken);
++  CHECK(s.add(1, 100).entry && s.add(2, 100).entry && s.add(3, 100).entry, "three inputs fill the budget");
++  const auto h = s.add(4, 100);
++  CHECK(!h.entry && h.refusal == Ledger::Refusal::host_memory && !s.l.find(4), "a fourth is refused while all are held, and leaves nothing");
++  CHECK(s.add(1, 100).entry && s.l.counted() == s.l.budget(), "one held already costs nothing more");
++  s.l.release(1);
++  CHECK(!s.add(4, 100).entry, "still held once");
++  s.l.release(1);
++  CHECK(s.add(4, 100).entry && !s.l.at(1).readable(), "released, it makes room");
++  CHECK(s.map({2}) && s.map({3}) && s.map({4}) && s.l.counted() == 300 * kRowBytes, "an encoded image counts for its tokens alone");
++}
++
++void names_are_bounded() {
++  Store s(64, kGiB, 32);
++  for (uint64_t k = 1; k <= 500; ++k) {
++    CHECK(s.add(k, 64).entry && s.map({k}), "image %d", static_cast<int>(k));
++    s.l.release(k);
++    s.l.each([](uint64_t, const Ledger::Entry &) {});
++  }
++  // the copies keep their names; with no budget for copies the names alone are trimmed
++  Store t(64, 64 * kInputPerToken, 32);
++  for (uint64_t k = 1; k <= 500; ++k) {
++    CHECK(t.add(k, 64).entry && t.map({k}), "image %d", static_cast<int>(k));
++    t.l.release(k);
++  }
++  CHECK(t.l.size() <= 40, "%zu names kept", t.l.size());
++}
++
++// Pinned entries leave gaps no other one fits in: the call's set is laid out again.
++void fragments() {
++  Store s(100, kGiB);
++  for (const auto &[k, n] : std::vector<std::pair<uint64_t, int>>{{1, 30}, {2, 20}, {3, 30}, {4, 20}, {5, 40}}) CHECK(s.add(k, n).entry, "add");
++  for (uint64_t k = 1; k <= 5; ++k) CHECK(s.map({k}), "encode");
++  CHECK(s.map({2}) && s.map({3}) && s.map({2, 3, 5}) && s.reads(2) && s.reads(3) && s.reads(5), "90 of 100 rows named by one call");
++  CHECK(!s.map({1, 2, 3, 5}), "a call that names more than the pool is not mapped");
++}
++
++void random_traffic() {
++  std::mt19937_64 rng(7);
++  for (int round = 0; round < 40; ++round) {
++    const int64_t rows = 600 + static_cast<int64_t>(rng() % 1500);
++    Store s(rows, (400 + rng() % 4000) * kInputPerToken, 64);
++    std::vector<std::vector<uint64_t>> requests;
++    std::set<uint64_t> had;
++    bool ok = true;
++    for (int step = 0; step < 1500 && ok; ++step) {
++      const auto roll = rng() % 10;
++      if (roll < 3) {
++        std::vector<uint64_t> r;
++        for (uint64_t n = 1 + rng() % 12; n > 0; --n) {
++          const uint64_t k = 1 + rng() % 90;
++          if (!s.add(k, 20 + static_cast<int>(k * 37 % 180)).entry) break;
++          r.push_back(k);
++        }
++        if (!r.empty()) requests.push_back(r);
++      } else if (roll < 5 && !requests.empty()) {
++        const size_t at = rng() % requests.size();
++        for (const uint64_t k : requests[at]) s.l.release(k);
++        requests.erase(requests.begin() + static_cast<std::ptrdiff_t>(at));
++      } else if (!requests.empty()) {
++        const auto &r = requests[rng() % requests.size()];
++        std::vector<uint64_t> call;
++        int64_t n = 0;
++        for (size_t i = rng() % r.size(); i < r.size(); ++i)
++          if (std::ranges::find(call, r[i]) == call.end() && n + s.l.at(r[i]).tokens <= rows) call.push_back(r[i]), n += s.l.at(r[i]).tokens;
++        ok = s.map(call);
++        for (const uint64_t k : call) ok = ok && s.reads(k);
++      }
++      size_t counted = 0;
++      std::vector<std::pair<int64_t, int64_t>> spans;
++      s.l.each([&](uint64_t, const Ledger::Entry &e) {
++        counted += s.l.count_of(e);
++        ok = ok && (e.refs == 0 || e.readable());
++        if (e.row >= 0) spans.emplace_back(e.row, e.row + e.tokens);
++      });
++      std::ranges::sort(spans);
++      for (size_t i = 0; i < spans.size(); ++i) ok = ok && spans[i].second <= rows && (i == 0 || spans[i - 1].second <= spans[i].first);
++      ok = ok && counted == s.l.counted() && counted <= s.l.budget();
++    }
++    CHECK(ok, "round %d: every held entry readable, rows apart, the count right and inside the budget", round);
++  }
++}
++}  // namespace
++
++int main() {
++  one_large_request();
++  ids_outlive_the_rows();
++  host_budget();
++  names_are_bounded();
++  fragments();
++  random_traffic();
++  std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
++  return g_failures ? 1 : 0;
++}
+diff --git a/tests/test_server.cpp b/tests/test_server.cpp
+index d0876ce..b08f63d 100644
+--- a/tests/test_server.cpp
++++ b/tests/test_server.cpp
+@@ -5018,6 +5018,8 @@ struct FakeEars final : xenithium::server::MediaHook {
+   int32_t audio_token() const override { return apad; }
+   int32_t image_token() const override { return images.pad; }
+   int64_t max_pixels() const override { return images.max_pixels(); }
++  int64_t most = INT64_MAX;  // the media tokens one request can carry
++  int64_t max_request_tokens() const override { return most; }
+ };
+ 
+ void test_audio_parts(const std::string &tokdir) {
+@@ -5060,6 +5062,16 @@ void test_audio_parts(const std::string &tokdir) {
+     png << f.rdbuf();
+     const std::string image = "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64," + xenithium::util::base64_encode(png.str()) + "\"}}";
+     const std::string url = "{\"type\":\"audio_url\",\"audio_url\":{\"url\":\"data:audio/wav;base64," + xenithium::util::base64_encode("two") + "\"}}";
++    ears.most = 6;  // two clips of 3 tokens fit, a third does not: a 400 that says so, not a 503 (waiting cannot help)
++    expect(status_of(r.base, body(part("one") + "," + part("two"))) == 200, "server: a request at its most media tokens runs");
++    {
++      int st = 0;
++      const std::string refused = json::dump(post(r.base + "/v1/chat/completions", body(part("one") + "," + part("two") + "," + part("three")), &st));
++      expect(st == 400 && refused.find("audio 3: this request's images, video frames and audio need more than the 6 tokens") != std::string::npos,
++             "server: a request past its most media tokens is refused with the reason");
++    }
++    ears.most = INT64_MAX;
++    ears.heard.clear();
+     const int st = status_of(r.base, body(part("one") + "," + image + ",{\"type\":\"text\",\"text\":\"quoted <|audio_pad|>\"}," + url));
+     std::vector<int32_t> got;
+     {
+diff --git a/tests/test_vision.cpp b/tests/test_vision.cpp
+index 37ede6b..773c739 100644
+--- a/tests/test_vision.cpp
++++ b/tests/test_vision.cpp
+@@ -919,6 +919,117 @@ xenithium::util::Image gradient_image(int w, int h, int seed) {
+   return im;
+ }
+ 
++// One request whose images need several times the store's rows (the pool holds what one call can name): every image is
++// encoded once, its rows move to host memory for the others and come back the same bits, through prepare() and through an
++// encode ahead of all of them, whole and dropped halfway; calls cut images at both ends as prefill chunks do. Its ids stay
++// after the request, and a request past the host budget is told whether waiting helps.
++void overflow_cases(const std::string &model_dir) {
++  const auto cfg = m::ModelConfig::load(model_dir);
++  const m::VisionConfig vc = m::VisionConfig::parse(cfg);
++  if (!vc.present) return;
++  const auto ck = m::Checkpoint::open(model_dir);
++  const xenithium::l0::Loader loader = xenithium::l0::Loader::open();
++  xenithium::Fabric fab(loader, {0}, false);
++  using Store = xenithium::arch::VisionStore;
++  constexpr int kImages = 14, kChunk = 200, kMaxPatches = 1024;
++  constexpr double kOneUnitMs = 1e-3;
++  const int32_t vocab = static_cast<int32_t>(m::ModelConfig::need_int(cfg.text(), "vocab_size"));
++  std::string err;
++  std::vector<m::VisionInput> ins;
++  int64_t largest = 0, total = 0;
++  for (int i = 0; i < kImages; ++i) {
++    m::VisionInput in;
++    CHECK(m::preprocess(vc, gradient_image(256 + 64 * (i % 3), 192 + 32 * (i % 2), i), int64_t{1} << 24, in, err), "%s", err.c_str());
++    largest = std::max<int64_t>(largest, in.tokens(vc.merge)), total += in.tokens(vc.merge);
++    ins.push_back(std::move(in));
++  }
++  auto tower = [&] { return std::make_unique<xenithium::arch::VisionTower>(fab, ck, vc, kMaxPatches); };
++  const size_t row_words = static_cast<size_t>(vc.out_hidden);
++  std::vector<std::vector<uint16_t>> alone;  // each image's rows from a tower of its own
++  {
++    auto one = tower();
++    for (const auto &in : ins) {
++      const size_t words = static_cast<size_t>(in.tokens(vc.merge)) * row_words;
++      void *p = fab.alloc(0, words * 2 + 4096);
++      one->encode(in, {p});
++      alone.emplace_back(words);
++      fab.compute(0).memcpy(alone.back().data(), p, words * 2).wait();
++      fab.release(p);
++    }
++  }
++  const int64_t pool_rows = Store::min_rows(kChunk, largest);
++  CHECK(total > 2 * pool_rows, "the request needs %lld rows, the pool has %lld", static_cast<long long>(total), static_cast<long long>(pool_rows));
++  for (const int mode : {0, 1, 2}) {  // prepare() alone, encoded ahead in parts, an encode ahead dropped halfway
++    Store store(fab, tower(), vc, vocab, pool_rows);
++    std::vector<std::shared_ptr<Store::Lease>> leases;
++    std::vector<int32_t> prompt;
++    std::vector<std::pair<size_t, size_t>> at;  // each prompt token's (image, row)
++    for (size_t i = 0; i < ins.size(); ++i) {
++      m::VisionInput copy = ins[i];
++      bool busy = false;
++      leases.push_back(store.add(std::move(copy), err, {}, &busy));
++      CHECK(leases.back() != nullptr, "image %zu of a request larger than the pool: %s", i, err.c_str());
++      if (!leases.back()) return;
++      for (int k = 0; k < leases.back()->tokens; ++k) prompt.push_back(static_cast<int32_t>(leases.back()->base + k)), at.emplace_back(i, k);
++      prompt.push_back(5), at.emplace_back(SIZE_MAX, 0);  // text between them
++    }
++    const int n = static_cast<int>(prompt.size());
++    if (mode > 0) {
++      CHECK(store.encode_ahead(prompt.data(), n), "the images are taken for the encode ahead");
++      int parts = 0;
++      while (!store.encode_advance(kOneUnitMs))
++        if (++parts == 60 && mode == 2) break;
++      if (mode == 2) store.encode_drop();
++    }
++    for (const int pass : {0, 1}) {  // the second pass: a preempted prompt read again
++      size_t same = 0, rows = 0;
++      for (int r0 = 0; r0 < n; r0 += kChunk) {
++        const int m = std::min(kChunk, n - r0);
++        std::vector<int32_t> out(static_cast<size_t>(m));
++        store.prepare(prompt.data() + r0, m, out.data());
++        std::vector<uint16_t> pool(static_cast<size_t>(pool_rows) * row_words);
++        fab.compute(0).memcpy(pool.data(), store.pool(0), pool.size() * 2).wait();
++        for (int r = 0; r < m; ++r) {
++          const auto [img, row] = at[static_cast<size_t>(r0 + r)];
++          if (img == SIZE_MAX) {
++            CHECK(out[static_cast<size_t>(r)] == 5, "a text token stays");
++            continue;
++          }
++          ++rows;
++          same += out[static_cast<size_t>(r)] >= vocab &&
++                  std::equal(alone[img].begin() + static_cast<std::ptrdiff_t>(row * row_words), alone[img].begin() + static_cast<std::ptrdiff_t>((row + 1) * row_words),
++                             pool.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(out[static_cast<size_t>(r)] - vocab) * row_words));
++        }
++      }
++      CHECK(same == rows && rows == static_cast<size_t>(total), "mode %d, pass %d: %zu of %zu image rows are the image's own, bit for bit", mode, pass, same, rows);
++    }
++    const auto s = store.stats();
++    CHECK(s.encoded == static_cast<uint64_t>(kImages) && s.restored > 0 && s.evicted > 0, "mode %d: %llu encodes of %d images, %llu copied back", mode,
++          static_cast<unsigned long long>(s.encoded), kImages, static_cast<unsigned long long>(s.restored));
++    const int64_t base = leases[0]->base;
++    leases.clear();
++    m::VisionInput again = ins[0];
++    const auto l = store.add(std::move(again), err);
++    CHECK(l && l->base == base && store.stats().hits == 1, "the same image in the next request keeps its ids and its rows");
++    if (mode == 0) std::printf("    a request of %lld image tokens over %lld rows: %llu moved out, %llu back\n", static_cast<long long>(total),
++                               static_cast<long long>(pool_rows), static_cast<unsigned long long>(s.evicted), static_cast<unsigned long long>(s.restored));
++  }
++  {  // the host budget: room for the two first images
++    const size_t two = static_cast<size_t>(ins[0].tokens(vc.merge) + ins[1].tokens(vc.merge)) * Store::input_bytes_per_token(vc);
++    Store store(fab, tower(), vc, vocab, pool_rows, two);
++    auto add = [&](size_t i, bool &busy) {
++      m::VisionInput copy = ins[i];
++      return store.add(std::move(copy), err, {}, &busy);
++    };
++    bool busy = false;
++    auto a = add(0, busy), b = add(1, busy);
++    CHECK(a && b && !add(2, busy) && busy, "a third image waits for the running requests (%s)", err.c_str());
++    a.reset(), b.reset();
++    CHECK(add(2, busy) != nullptr, "and is taken once they ended");
++    CHECK(store.max_request_tokens() == ins[0].tokens(vc.merge) + ins[1].tokens(vc.merge), "one request's most tokens: %lld", static_cast<long long>(store.max_request_tokens()));
++  }
++}
++
+ // Several images at once over the cards: small images (one card each, the default split) run side by side, a split
+ // image takes the cards it needs while small ones run on the others. Every image's rows on every card equal its encode
+ // alone (card 0), bit for bit: through the tower whole and in parts, through the store's prepare() and encode ahead.
+@@ -1057,6 +1168,7 @@ int main(int argc, char **argv) {
+   if (std::filesystem::exists(model_dir + "/config.json")) {
+     tower_cases(gold, model_dir, tag);
+     store_cases(model_dir);
++    overflow_cases(model_dir);
+     concurrent_cases(model_dir);
+     video_cases(argc > 4 ? argv[4] : XENITHIUM_SOURCE_DIR "/.spike/r168/golden/out", model_dir, tag);
+   } else {

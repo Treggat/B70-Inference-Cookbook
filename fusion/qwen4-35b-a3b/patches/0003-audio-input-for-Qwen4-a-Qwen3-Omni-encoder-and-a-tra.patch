@@ -1,0 +1,2497 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Treggat <taggert2222@gmail.com>
+Date: Tue, 22 Dec 2026 16:36:45 -0700
+Subject: [PATCH 3/8] audio input for Qwen4: a Qwen3-Omni encoder and a trained
+ projector
+
+XEN_AUDIO / --audio ADAPTER_DIR, off by default, needs XEN_VISION=1.
+Audio parts of a message are decoded with ffmpeg, turned into a mel
+spectrogram, encoded on the card and placed in the prompt like a
+picture's rows. The adapter folder holds the encoder and the projector;
+it is not part of this patch. The mel, encoder and projector were
+checked against a Python reference (tools/audio/ears_reference.py).
+
+Co-Authored-By: Claude <claude@treggat.us>
+---
+ docs/server-env.md                          |   1 +
+ include/xenithium/arch/common/audio.hpp     |  69 ++++
+ include/xenithium/arch/common/vision.hpp    |  27 +-
+ include/xenithium/audio/audio.hpp           |  60 +++
+ include/xenithium/kernels/encoder/audio.hpp |  65 ++++
+ include/xenithium/serve/backend.hpp         |   2 +
+ include/xenithium/serve/options.hpp         |   1 +
+ include/xenithium/server/server.hpp         |  11 +
+ include/xenithium/text/chat.hpp             |   4 +
+ include/xenithium/util/video.hpp            |   5 +
+ src/CMakeLists.txt                          |   1 +
+ src/arch/common/audio.cpp                   | 385 ++++++++++++++++++++
+ src/arch/common/sources.cmake               |   2 +-
+ src/arch/common/vision.cpp                  | 170 ++++++---
+ src/audio/audio.cpp                         | 181 +++++++++
+ src/kernels/CMakeLists.txt                  |   4 +-
+ src/kernels/encoder/audio.cpp               | 123 +++++++
+ src/kernels/encoder/audio_onednn.cpp        | 156 ++++++++
+ src/serve/backend.cpp                       |  39 +-
+ src/server/placeholder_literals.cpp         |   2 +-
+ src/server/server.cpp                       |  66 +++-
+ src/settings/catalog/model_network.cpp      |  11 +
+ src/settings/rules.cpp                      |   2 +-
+ src/text/chat/chat_internal.hpp             |   7 +-
+ src/text/chat/formats.cpp                   |   3 +-
+ src/text/chat/request.cpp                   |  22 +-
+ src/text/chat/template_qwen4.cpp            |   2 +-
+ src/util/video.cpp                          |  37 +-
+ tests/CMakeLists.txt                        |   2 +
+ tests/data/settings_catalog.json            |   5 +-
+ tests/test_audio.cpp                        | 104 ++++++
+ tests/test_audio_host.cpp                   |  88 +++++
+ tests/test_server.cpp                       |  95 ++++-
+ tools/audio/ears_reference.py               |  64 ++++
+ 34 files changed, 1741 insertions(+), 75 deletions(-)
+ create mode 100644 include/xenithium/arch/common/audio.hpp
+ create mode 100644 include/xenithium/audio/audio.hpp
+ create mode 100644 include/xenithium/kernels/encoder/audio.hpp
+ create mode 100644 src/arch/common/audio.cpp
+ create mode 100644 src/audio/audio.cpp
+ create mode 100644 src/kernels/encoder/audio.cpp
+ create mode 100644 src/kernels/encoder/audio_onednn.cpp
+ create mode 100644 tests/test_audio.cpp
+ create mode 100644 tests/test_audio_host.cpp
+ create mode 100644 tools/audio/ears_reference.py
+
+diff --git a/docs/server-env.md b/docs/server-env.md
+index 1ded08d..913f71e 100644
+--- a/docs/server-env.md
++++ b/docs/server-env.md
+@@ -209,6 +209,7 @@ gets what differs from the model's file and the defaults; keys it already lists
+ | `XEN_MEDIA_URLS` | `1` | `--media-urls` | With image input on: requests may link images by `http://` or `https://` URL, and the server downloads them.<br><br>`on`  links allowed<br>`off`  only `data:` URLs (the image inside the request)<br><br>Needs: https goes through the system's OpenSSL 3. Without it https links are off. |
+ | `XEN_MEDIA_DOMAINS` | empty | `--media-domains` | Host names the server may download images from, comma-separated: `upload.wikimedia.org,example.com`. Checked on every redirect too. A listed host may be on this machine or the private network (`192.168.0.5`, `camera.lan`).<br><br>`empty`  any host on the public internet: addresses of this machine, the private network, link-local and multicast are refused<br><br>Careful: with any host, anyone who can reach the server can make it fetch any public URL. |
+ | `XEN_VISION_FFMPEG` | `ffmpeg` | `--vision-ffmpeg` | With image input on: requests may also include videos (`video_url` parts: mp4, webm, mov, ... as `data:` or http(s) URLs). This ffmpeg program decodes them.<br><br>`ffmpeg`  the one on PATH, else the first of /usr/bin, /usr/local/bin, /opt/ffmpeg/bin, /snap/bin, ~/bin, ~/.local/bin, ~/.hermes/tools/*/bin<br>`empty`  videos are refused; so is a program that is not found (the log says why)<br><br>Needs: `ffprobe` beside it or on PATH.<br>Note: a video is read only from mp4 / mov, webm / mkv, avi, MPEG-TS / PS, flv and ogg files with common codecs. ffmpeg gets only PATH and LD_LIBRARY_PATH of the server's environment, at most 4 GiB of data and 600 s of CPU per run, and no network where `unshare --map-root-user --net` runs (else the start log says so). A request's images and videos get five minutes together; past that the next one is refused (400). |
++| `XEN_AUDIO` | empty | `--audio` | With image input on: lets requests include sound (`input_audio` parts with base64 data, or `audio_url` parts). The folder holds the Qwen3-Omni audio encoder and a projector trained for this model (model.safetensors, config.json). qwen38 with the Qwen4 chat format.<br><br>`empty`  audio off: audio parts are refused<br><br>Gives: + audio input, 13 prompt tokens per second of sound.<br>Takes: - VRAM: about 1.4 GiB on the first card.<br>Needs: ffmpeg (`XEN_VISION_FFMPEG`), which decodes the files. Clips are read in full or refused, never cut. |
+ | `XEN_VIDEO_MAX_PIXELS` | `25165824` | `--video-max-pixels` | Pixel budget of one video over all its sampled frames. Longer videos get smaller frames.<br><br>`25165824`  the model's default: at most ~12,300 prompt tokens per video<br><br>Note: each frame also stays under the image size cap. |
+ | `XEN_VIDEO_FPS` | `2` | `--video-fps` | Frames taken per second of video: at least 4 and at most 768 per video. Two frames become one picture of tokens.<br><br>`2`  the model's default<br><br>Tip: lower = fewer tokens and a faster first token. |
+ | `XEN_MEDIA_TIMEOUT` | `30` | `--media-timeout` | Seconds all of a request's downloads may take together: connect, redirects and bodies. A slower link gets HTTP 400.<br><br>Note: a request's downloads also share one size cap of 256 MiB. |
+diff --git a/include/xenithium/arch/common/audio.hpp b/include/xenithium/arch/common/audio.hpp
+new file mode 100644
+index 0000000..723440b
+--- /dev/null
++++ b/include/xenithium/arch/common/audio.hpp
+@@ -0,0 +1,69 @@
++// Xenithium hybrid · the audio tower on the cards: Qwen3-Omni's audio encoder + our projector (audio::AudioConfig,
++// kernels/encoder/audio.hpp), from the adapter folder of XEN_AUDIO.
++//
++// The encoder attends only within windows of 8 s (104 tokens) and everything else in it works per second of audio or per
++// token, so a clip runs in batches of kBatchWindows windows, one after another: the scratch and the shapes are the same
++// for a 1 s clip and a 10 min one, and a clip's encode can stop between units while other requests decode. A batch's
++// rows are whole windows (the last one's missing tokens are computed and left out), so every linear runs at one of
++// kBatchWindows row counts, whose kernels are made at load.
++// The tower runs on the fabric's first card; the finished rows are copied to every card.
++#pragma once
++
++#include <cstdint>
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "xenithium/audio/audio.hpp"
++#include "xenithium/rt/fabric.hpp"
++
++namespace xenithium::arch {
++
++// Test taps: the encoder's stages of the clip's tokens as fp32, appended batch by batch (nullptr members: not read).
++struct AudioTaps {
++  std::vector<float> embed;   // [tokens][hidden] after the convolutions and the positions
++  std::vector<float> layer0;  // [tokens][hidden] after the first block
++  std::vector<float> enc;     // [tokens][tower_out] the encoder's output
++};
++
++class AudioTower {
++ public:
++  static constexpr int kBatchWindows = 8;
++
++  AudioTower(Fabric &fab, const audio::AudioConfig &ac, const std::string &dir);
++  ~AudioTower();
++  AudioTower(const AudioTower &) = delete;
++  AudioTower &operator=(const AudioTower &) = delete;
++
++  // Device bytes the tower holds on card c (0 past the first).
++  [[nodiscard]] static size_t bytes_on(const audio::AudioConfig &ac, int c);
++
++  // One clip at a time -> dst[c]: device rows [tokens][out] bf16 on every card. `in` lives until it ends.
++  void begin(const audio::AudioInput &in, std::vector<void *> dst, AudioTaps *taps = nullptr);
++  // Runs whole units (the convolutions; the blocks, a few at a time; the projector) for about budget_ms, at least one
++  // (<= 0: the rest of the clip); true once the clip is done. The card is idle when it returns.
++  [[nodiscard]] bool advance(double budget_ms);
++  void drop();
++  [[nodiscard]] bool encoding() const { return job_ != nullptr; }
++  // The clip that ended last.
++  [[nodiscard]] double last_ms() const { return last_ms_; }
++  [[nodiscard]] int last_parts() const { return last_parts_; }
++  [[nodiscard]] const audio::AudioConfig &config() const { return ac_; }
++
++ private:
++  struct State;  // weights and scratch
++  struct Job;
++  void run_unit(Job &j);
++  void front(Job &j);
++  void blocks(Job &j, int first, int last);
++  void tail(Job &j);
++
++  Fabric &fab_;
++  audio::AudioConfig ac_;
++  std::unique_ptr<State> s_;
++  std::unique_ptr<Job> job_;
++  double last_ms_ = 0;
++  int last_parts_ = 0;
++};
++
++}  // namespace xenithium::arch
+diff --git a/include/xenithium/arch/common/vision.hpp b/include/xenithium/arch/common/vision.hpp
+index 618de27..873b4b6 100644
+--- a/include/xenithium/arch/common/vision.hpp
++++ b/include/xenithium/arch/common/vision.hpp
+@@ -41,6 +41,7 @@
+ #include <unordered_map>
+ #include <vector>
+ 
++#include "xenithium/arch/common/audio.hpp"
+ #include "xenithium/model/vision.hpp"
+ #include "xenithium/rt/fabric.hpp"
+ #include "xenithium/util/image.hpp"
+@@ -205,6 +206,13 @@ class VisionStore {
+   // encode's log line and stats().
+   std::shared_ptr<Lease> add(model::VisionInput &&in, std::string &err, const util::ImageHostMs &host = {});
+ 
++  // Audio input (XEN_AUDIO): clips are entries like images, their rows in the same pool under ids of the same kind; the
++  // audio tower encodes them in the same queue. Set at load, before any request.
++  void set_audio(std::unique_ptr<AudioTower> tower);
++  const AudioTower *audio() const { return audio_.get(); }
++  // Any thread. As add(), for a clip's features. host_ms: the time its fetch, decode and features took (the log line).
++  std::shared_ptr<Lease> add_audio(audio::AudioInput &&in, std::string &err, double host_ms = 0);
++
+   // Engine thread: maps tokens[0, m) for the device (ids >= vocab -> vocab + pool row), encoding the images they name
+   // first (one log line per call that encodes: the images' sizes, the tower's parts, their host time before it).
+   // out may equal tokens. An id of no held image maps to the image token (logged once). An encode ahead still under
+@@ -217,11 +225,12 @@ class VisionStore {
+   bool encode_ahead(const int32_t *tokens, int m);
+   [[nodiscard]] bool encode_advance(double budget_ms);
+   void encode_drop();
+-  // Any thread: the image a virtual id names (its first id, tokens and merged grid: the M-RoPE geometry); false = none.
++  // Any thread: the image a virtual id names (its first id, tokens and merged grid: the M-RoPE geometry); false = none
++  // (an audio clip's ids too: its rows take plain text positions).
+   bool image(int64_t id, model::MropeImage &out) const;
+   // The token every id-based input (PLE n-grams, penalties) reads at an image position.
+   int32_t image_token() const { return vc_.image_token; }
+-  // That token for a virtual id: the video token at a video frame's ids, else the image token.
++  // That token for a virtual id: the video token at a video frame's ids, the audio token at a clip's, else the image token.
+   int32_t pad_token(int64_t id) const;
+   int64_t vocab() const { return vocab_; }
+   // Card c's image rows; throws std::out_of_range for a card the store does not cover (a device kernel handed a
+@@ -237,6 +246,8 @@ class VisionStore {
+     double encode_ms = 0;  // the tower's wall time over every encode
+     double build_ms = 0;   // of which oneDNN building kernels for new image sizes
+     util::ImageHostMs host{};  // the host time of every add() before the tower (hits too: the hash finds them last)
++    uint64_t clips = 0, clip_hits = 0;  // add_audio() calls, and those that found the clip held (not in images / hits)
++    double clip_ms = 0;                 // the audio tower's wall time
+   };
+   Stats stats() const;
+ 
+@@ -251,9 +262,15 @@ class VisionStore {
+     bool encoded = false;
+     uint64_t used = 0;  // LRU tick
+     std::unique_ptr<model::VisionInput> input;  // until encoded
++    bool audio = false;                          // a clip: clip instead of input, no grid
++    std::unique_ptr<audio::AudioInput> clip;     // until encoded
++    double clip_host_ms = 0;
+     util::ImageHostMs host{};  // its host time before the tower (the encode's log line)
+   };
+   int64_t alloc_rows(int tokens);  // -1 = no room (caller evicts)
++  // Under mu_: a new entry of `tokens` rows and ids (what: "image" or "audio" in the refusals); nullptr + err.
++  Entry *place(uint64_t key, int tokens, const char *what, std::string &err);
++  std::shared_ptr<Lease> lease_of(uint64_t key, Entry &e);  // under mu_: one more reference
+   void release(uint64_t key);
+   struct EncodeLog;
+   // The images tokens[0, m) name that are not encoded, not in `held` and not in the tower yet, appended to `held`; each
+@@ -264,6 +281,10 @@ class VisionStore {
+   void begin_encode(uint64_t key);
+   // The tower's encode of `key` ended: the entry is encoded, its reference dropped, its times into the log
+   void encoded(uint64_t key, const EncodeTimes &times, EncodeLog &log);
++  // The audio tower's clip ended: as encoded(), with its own log line
++  void clip_encoded();
++  // Whether a tower has an encode under way
++  [[nodiscard]] bool encoding() const { return tower_->encoding() || (audio_ && audio_->encoding()); }
+   // Starts the queue's images on the tower, in order, while its free cards can take the next one.
+   void start_queued(std::vector<uint64_t> &queue, EncodeLog &log);
+   // About budget_ms of the queue's encodes (<= 0: all of them), the ended ones logged; the time into the log and the
+@@ -272,6 +293,8 @@ class VisionStore {
+ 
+   Fabric &fab_;
+   std::unique_ptr<VisionTower> tower_;
++  std::unique_ptr<AudioTower> audio_;  // null: no audio input
++  uint64_t clip_key_ = 0;              // the clip in the audio tower
+   model::VisionConfig vc_;
+   int64_t vocab_ = 0, rows_ = 0;
+   std::vector<void *> pool_;
+diff --git a/include/xenithium/audio/audio.hpp b/include/xenithium/audio/audio.hpp
+new file mode 100644
+index 0000000..938e57f
+--- /dev/null
++++ b/include/xenithium/audio/audio.hpp
+@@ -0,0 +1,60 @@
++// Xenithium hybrid · audio input, the host side: the adapter's config, Whisper's log-mel features and the token count.
++//
++// The adapter folder (XEN_AUDIO) holds the Qwen3-Omni audio encoder (audio_tower.*, bf16) and the projector trained for
++// the served model (audio_projector.*, fp32) with their config.json. The reference is the Python version
++// (tools/audio/ears_reference.py writes its tensors): WhisperFeatureExtractor with 128 bins, no padding, no truncation.
++#pragma once
++
++#include <cstdint>
++#include <span>
++#include <string>
++#include <vector>
++
++#include "xenithium/util/image.hpp"
++#include "xenithium/util/workers.hpp"
++
++namespace xenithium::audio {
++
++inline constexpr int kSampleRate = 16000;
++inline constexpr int kMelBins = 128;
++inline constexpr int kHop = 160;    // samples per mel frame
++inline constexpr int kFft = 400;    // samples per transform
++// The fewest samples a clip may have: the centred transform mirrors kFft / 2 samples at each end.
++inline constexpr int kMinSamples = kFft / 2 + 1;
++
++struct AudioConfig {
++  bool present = false;
++  int layers = 0, hidden = 0, heads = 0, inter = 0, channels = 0, tower_out = 0;  // the encoder; channels: its convolutions'
++  int chunk_frames = 0;   // mel frames per convolution chunk (2 n_window: 1 s)
++  int window_chunks = 0;  // chunks per attention window (n_window_infer / chunk_frames: 8 s)
++  int proj_hidden = 0, out = 0;  // the projector
++  int32_t pad_token = -1, start_token = -1, end_token = -1;
++  int max_seconds = 0;
++
++  int head_dim() const { return hidden / heads; }
++  int chunk_tokens() const { return (chunk_frames + 7) / 8; }
++  int window_tokens() const { return chunk_tokens() * window_chunks; }
++  // DIR/config.json. Throws std::runtime_error on an adapter this engine does not run.
++  static AudioConfig parse(const std::string &dir);
++};
++
++// One clip's features.
++struct AudioInput {
++  int frames = 0;
++  int64_t samples = 0;
++  std::vector<float> mel;  // [kMelBins][frames]
++};
++
++// Encoder tokens of a clip of `frames` mel frames: 13 per whole second, then one per 8 frames begun.
++[[nodiscard]] constexpr int audio_tokens(int frames) { return frames / 100 * 13 + (frames % 100 + 7) / 8; }
++
++// 16 kHz mono samples in [-1, 1] -> Whisper's log-mel: a 400-sample periodic Hann window every 160 samples over the clip
++// mirrored at both ends, the power spectrum through 128 Slaney mel filters, log10 floored at 1e-10 and at the clip's
++// maximum - 8, then (x + 4) / 4. The last frame is dropped, as Whisper does. false + err for a clip too short.
++bool log_mel(std::span<const float> pcm, AudioInput &out, std::string &err, util::Workers &workers = util::media_workers());
++
++// A key of the clip's features (the media store finds a repeated clip by it). Never equal to an image's by construction
++// of its seed only: 64 bits, not a defence against crafted collisions.
++[[nodiscard]] uint64_t content_hash(const AudioInput &in);
++
++}  // namespace xenithium::audio
+diff --git a/include/xenithium/kernels/encoder/audio.hpp b/include/xenithium/kernels/encoder/audio.hpp
+new file mode 100644
+index 0000000..86bdd3d
+--- /dev/null
++++ b/include/xenithium/kernels/encoder/audio.hpp
+@@ -0,0 +1,65 @@
++// Xenithium hybrid · the audio encoder's ops (Qwen3-Omni's: a convolution front end, 32 pre-norm blocks of attention
++// within 8-second windows + gelu MLP, then our fp32 projector). Its bf16 linears and layer norms are the vision
++// encoder's (vit.hpp: vit_linear, vit_layer_norm).
++//
++// Own kernels (audio.cpp):
++//   audio_flatten:    the last convolution's [chunks][freq][time][channels] -> rows [chunks x time][channels x freq]
++//                     (channel major, as the reference permutes)
++//   audio_pos_add:    x[r] = bf16(x[r] + pos[r % period])
++//   audio_attention:  o = softmax(q . k^T x hd^-0.5) . v per head, each row over the rows of its own window; sums, exp and
++//                     the softmax in fp32, one rounding to bf16 (the largest score is found first, then the weights)
++//   audio_layer_norm_f32: vit_layer_norm's arithmetic with an fp32 result (the projector's norm)
++// oneDNN (audio_onednn.cpp, the XL library):
++//   AudioConv:        three 3 x 3 convolutions, stride 2, padding 1, each with bias and gelu(erf); bf16 in and out
++//   audio_linear_f32: out = act(a . w^T + bias) in fp32, stored as fp32 or bf16
++#pragma once
++
++#include <array>
++#include <memory>
++
++#include <sycl/sycl.hpp>
++
++#include "xenithium/kernels/encoder/vit.hpp"
++
++namespace xenithium::kernels {
++
++sycl::event audio_flatten(sycl::queue &q, int chunks, int freq, int time, int channels, const vit_bf16 *in, vit_bf16 *out);
++sycl::event audio_pos_add(sycl::queue &q, int rows, int hidden, int period, const vit_bf16 *pos, vit_bf16 *x);
++// qkv [rows][3][heads][64], o [rows][heads][64], both 16-byte aligned; heads 64 wide only (audio_attention_takes).
++[[nodiscard]] bool audio_attention_takes(int hd);
++sycl::event audio_attention(sycl::queue &q, int rows, int window, int heads, int hd, const vit_bf16 *qkv, vit_bf16 *o);
++sycl::event audio_layer_norm_f32(sycl::queue &q, int m, int n, const vit_bf16 *x, const float *gamma, const float *beta, float eps, float *y);
++
++// The convolution front end over a fixed number of chunks. The weights (bf16 [out][in][3][3], bias [out], device) are
++// read at construction and may be freed after it.
++class AudioConv {
++ public:
++  struct Weights {
++    const vit_bf16 *w = nullptr, *b = nullptr;
++  };
++  AudioConv(sycl::queue &q, int chunks, int mel_bins, int channels, const std::array<Weights, 3> &w);
++  ~AudioConv();
++  AudioConv(const AudioConv &) = delete;
++  AudioConv &operator=(const AudioConv &) = delete;
++  // The sizes after the three convolutions.
++  [[nodiscard]] static constexpr int out_size(int n) { return (((n + 1) / 2 + 1) / 2 + 1) / 2; }
++  // Device bytes the object holds itself / of each scratch buffer the caller passes, for up to `time` frames.
++  [[nodiscard]] static size_t weight_bytes(int channels);
++  [[nodiscard]] static size_t scratch1_bytes(int chunks, int mel_bins, int channels, int time);
++  [[nodiscard]] static size_t scratch2_bytes(int chunks, int mel_bins, int channels, int time);
++  // mel [chunks][mel_bins][time] -> out [chunks][out_size(mel_bins)][out_size(time)][channels]. A `time` not seen before
++  // builds its primitives.
++  sycl::event run(int time, const vit_bf16 *mel, vit_bf16 *scratch1, vit_bf16 *scratch2, vit_bf16 *out);
++
++ private:
++  struct Impl;
++  std::unique_ptr<Impl> impl_;
++};
++
++struct AudioLinearShape {
++  int n = 0, k = 0;
++  bool gelu = false, out_bf16 = false;
++};
++sycl::event audio_linear_f32(sycl::queue &q, int m, const AudioLinearShape &s, const float *a, const float *w, const float *bias, void *out);
++
++}  // namespace xenithium::kernels
+diff --git a/include/xenithium/serve/backend.hpp b/include/xenithium/serve/backend.hpp
+index 205f04f..b11367f 100644
+--- a/include/xenithium/serve/backend.hpp
++++ b/include/xenithium/serve/backend.hpp
+@@ -20,6 +20,7 @@
+ #include "xenithium/memory/plan.hpp"
+ #include "xenithium/model/config.hpp"
+ #include "xenithium/model/route_record.hpp"
++#include "xenithium/audio/audio.hpp"
+ #include "xenithium/model/vision.hpp"
+ #include "xenithium/serve/options.hpp"
+ #include "xenithium/settings/finding.hpp"
+@@ -97,6 +98,7 @@ memory::Plan plan_backend(const Options &opt, const model::ModelConfig &cfg, std
+ struct VisionPlan {
+   bool on = false;
+   model::VisionConfig vc;
++  audio::AudioConfig ac;  // present with XEN_AUDIO: its tower is in the bytes too
+   int max_patches = 0;
+   int64_t rows = 0;
+   std::vector<double> gib;     // per card
+diff --git a/include/xenithium/serve/options.hpp b/include/xenithium/serve/options.hpp
+index 0b663dc..d6fcbad 100644
+--- a/include/xenithium/serve/options.hpp
++++ b/include/xenithium/serve/options.hpp
+@@ -194,6 +194,7 @@ struct Options {
+   std::string media_domains;  // comma-separated host names a URL may name (empty = any)
+   double media_timeout_s = 30;  // one fetch (connect, redirects, body)
+   // video input (video_url parts) through an ffmpeg subprocess
++  std::string audio;  // the audio adapter's folder (encoder + projector, xenithium/audio/audio.hpp); empty = audio off
+   std::string vision_ffmpeg = "ffmpeg";  // ffmpeg executable (path or name on PATH; ffprobe beside it); empty = video off
+   long long video_max_pixels = 25165824;  // pixels over all sampled frames of one video (the checkpoints' video processor)
+   double video_fps = 2;  // frames sampled per second of video (at most 30)
+diff --git a/include/xenithium/server/server.hpp b/include/xenithium/server/server.hpp
+index 509392b..7d973df 100644
+--- a/include/xenithium/server/server.hpp
++++ b/include/xenithium/server/server.hpp
+@@ -74,6 +74,15 @@ class MediaHook {
+     return false;
+   }
+   virtual int32_t video_token() const { return -1; }
++  // Audio input. A sound file's bytes -> one Tokens; the template prints one audio placeholder token (audio_token; -1 =
++  // no audio input) per clip, which the server replaces by its ids. deadline, false + err: as add_video.
++  virtual bool add_audio(const std::string &bytes, std::chrono::steady_clock::time_point deadline, Tokens &out, int &status, std::string &err) {
++    (void)bytes, (void)deadline, (void)out;
++    status = 400;
++    err = "audio input is not supported by this server";
++    return false;
++  }
++  virtual int32_t audio_token() const { return -1; }
+   virtual int32_t vision_start() const { return -1; }
+   virtual int32_t vision_end() const { return -1; }
+   // The pad token shown at a virtual id (image or video): prompt logprobs, penalties.
+@@ -83,6 +92,8 @@ class MediaHook {
+     uint64_t images = 0, hits = 0, encoded = 0, evicted = 0;  // images: every image and video frame added, hits too
+     double encode_ms = 0, build_ms = 0;  // the encoder's wall time; of it, building kernels for new image sizes
+     util::ImageHostMs host{};  // host time before the encoder, by part, over every image added
++    uint64_t clips = 0, clip_hits = 0;  // audio clips added, and those held already
++    double clip_ms = 0;                 // the audio encoder's wall time
+   };
+   virtual std::optional<Stats> stats() const { return std::nullopt; }
+ };
+diff --git a/include/xenithium/text/chat.hpp b/include/xenithium/text/chat.hpp
+index 74c312b..d042643 100644
+--- a/include/xenithium/text/chat.hpp
++++ b/include/xenithium/text/chat.hpp
+@@ -31,6 +31,8 @@ struct ChatOptions {
+   // The server has image input: image_url content parts render as the template's image placeholder (one per
+   // image, in message order); false = they are refused (400).
+   bool images = false;
++  // The server has audio input: input_audio and audio_url parts render as the audio placeholder (Qwen4 only).
++  bool audio = false;
+ };
+ 
+ // A piece of a rendered prompt. special: template scaffolding, tokenized with special / added-token matching
+@@ -137,6 +139,8 @@ class ChatFormat {
+   virtual bool system_turns_anywhere() const { return false; }
+   // Whether reasoning_effort sets a reasoning level (qwen4: low, high, xhigh), beyond turning thinking on or off.
+   virtual bool effort_levels() const { return false; }
++  // Whether it renders audio parts (ChatOptions::audio); a format that does not refuses them.
++  virtual bool audio_parts() const { return false; }
+   // The xgrammar structural tag that constrains a tool call the model starts (XEN_TOOL_GRAMMAR); text outside a call
+   // stays free. strict: one of `tools` (an OpenAI tools array) with its parameters' names and types; else the call's
+   // markup only (any name, any values). Null: the format has none.
+diff --git a/include/xenithium/util/video.hpp b/include/xenithium/util/video.hpp
+index 4131520..e46fd0e 100644
+--- a/include/xenithium/util/video.hpp
++++ b/include/xenithium/util/video.hpp
+@@ -52,6 +52,11 @@ bool probe_video(const std::string &bytes, const VideoTools &tools, double timeo
+ bool decode_video_frames(const std::string &bytes, const VideoTools &tools, const std::vector<int64_t> &indices, double timeout_s,
+                          const std::function<bool(size_t, Image &&)> &on_frame, size_t &delivered, std::string &err);
+ 
++// The first audio stream of the bytes as 16 kHz mono fp32 samples in [-1, 1] (ffmpeg's resampler and downmix), at most
++// max_seconds of it: a longer one is refused, not cut. The same sandbox, limits and allow-lists as video, with the audio
++// containers and decoders. false + err.
++bool decode_audio(const std::string &bytes, const VideoTools &tools, int max_seconds, double timeout_s, std::vector<float> &pcm, std::string &err);
++
+ // The media type of a data: URL ("video/mp4" from "data:video/mp4;base64..."); empty when not a data: URL.
+ std::string data_url_type(const std::string &url);
+ 
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 8e4c82a..7577aba 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -83,6 +83,7 @@ add_library(xenithium_model STATIC
+   model/ocast.cpp  # activation-steering bundles (--steering)
+   model/weights_id.cpp  # GET /v1/models/{id} weights_id
+   load/dense_layout.cpp
++  audio/audio.cpp  # audio input's host side (XEN_AUDIO)
+   ${XENITHIUM_ARCH_HOST})
+ xenithium_host(xenithium_model)
+ target_link_libraries(xenithium_model PUBLIC xenithium_util xenithium_settings xenithium_pack Threads::Threads)
+diff --git a/src/arch/common/audio.cpp b/src/arch/common/audio.cpp
+new file mode 100644
+index 0000000..a248ae1
+--- /dev/null
++++ b/src/arch/common/audio.cpp
+@@ -0,0 +1,385 @@
++// Xenithium hybrid · the audio tower on the cards (xenithium/arch/common/audio.hpp).
++#include "xenithium/arch/common/audio.hpp"
++
++#include <fcntl.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cmath>
++#include <stdexcept>
++#include <utility>
++
++#include "xenithium/kernels/encoder/audio.hpp"
++#include "xenithium/model/checkpoint.hpp"
++
++namespace xenithium::arch {
++
++namespace k = xenithium::kernels;
++using bf16 = k::vit_bf16;
++using audio::AudioConfig;
++using audio::kMelBins;
++
++namespace {
++
++constexpr float kLnEps = 1e-5f;  // torch.nn.LayerNorm's default, the encoder's and the projector's
++constexpr int kLayersPerUnit = 8;
++constexpr size_t kSlackBytes = size_t{4} << 20;  // the allocations' alignment
++
++using Clock = std::chrono::steady_clock;
++double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
++
++int batch_rows(const AudioConfig &c) { return AudioTower::kBatchWindows * c.window_tokens(); }
++int conv_freq() { return k::AudioConv::out_size(kMelBins); }
++
++struct Linears {
++  k::VitLinearShape conv_out, qkv, proj, fc1, fc2, proj1, proj2;
++};
++Linears linears(const AudioConfig &c) {
++  const int H = c.hidden, F = c.channels * conv_freq();
++  return {.conv_out = {.n = H, .k = F, .lda = F, .ldo = H},
++          .qkv = {.n = 3 * H, .k = H, .lda = H, .ldo = 3 * H, .bias = true},
++          .proj = {.n = H, .k = H, .lda = H, .ldo = H, .bias = true, .residual = true},
++          .fc1 = {.n = c.inter, .k = H, .lda = H, .ldo = c.inter, .act = k::VitAct::gelu_erf, .bias = true},
++          .fc2 = {.n = H, .k = c.inter, .lda = c.inter, .ldo = H, .bias = true, .residual = true},
++          .proj1 = {.n = H, .k = H, .lda = H, .ldo = H, .act = k::VitAct::gelu_erf, .bias = true},
++          .proj2 = {.n = c.tower_out, .k = H, .lda = H, .ldo = c.tower_out, .bias = true}};
++}
++
++// The scratch buffers' bytes; alloc and bytes_on read the same ones.
++struct Scratch {
++  size_t mel, conv1, conv2, conv3, flat, rows, wide, enc, normed, hidden, out;
++  [[nodiscard]] size_t total() const { return mel + conv1 + conv2 + conv3 + flat + 4 * rows + wide + enc + normed + hidden + out; }
++};
++Scratch scratch(const AudioConfig &c) {
++  const size_t R = static_cast<size_t>(batch_rows(c)), H = static_cast<size_t>(c.hidden), W = static_cast<size_t>(c.window_chunks);
++  const size_t F = static_cast<size_t>(conv_freq()), C = static_cast<size_t>(c.channels), T = static_cast<size_t>(c.chunk_tokens());
++  return {.mel = W * kMelBins * static_cast<size_t>(c.chunk_frames) * 2,
++          .conv1 = k::AudioConv::scratch1_bytes(c.window_chunks, kMelBins, c.channels, c.chunk_frames),
++          .conv2 = k::AudioConv::scratch2_bytes(c.window_chunks, kMelBins, c.channels, c.chunk_frames),
++          .conv3 = W * F * T * C * 2,
++          .flat = R * C * F * 2,
++          .rows = R * H * 2,
++          .wide = R * static_cast<size_t>(std::max(c.inter, 3 * c.hidden)) * 2,
++          .enc = R * static_cast<size_t>(c.tower_out) * 2,
++          .normed = R * static_cast<size_t>(c.tower_out) * 4,
++          .hidden = R * static_cast<size_t>(c.proj_hidden) * 4,
++          .out = R * static_cast<size_t>(c.out) * 2};
++}
++
++size_t weight_bytes(const AudioConfig &c) {
++  const size_t H = static_cast<size_t>(c.hidden), I = static_cast<size_t>(c.inter), O = static_cast<size_t>(c.tower_out), P = static_cast<size_t>(c.proj_hidden);
++  const size_t block = (4 * H * H + 4 * H + 2 * H * I + I + H) * 2 + 4 * H * 4;
++  const size_t ends = (static_cast<size_t>(c.channels * conv_freq()) * H + H * H + H + O * H + O + static_cast<size_t>(c.chunk_tokens()) * H) * 2 + 2 * H * 4;
++  const size_t projector = (O * P + P + P * static_cast<size_t>(c.out) + static_cast<size_t>(c.out) + 2 * O) * 4;
++  return k::AudioConv::weight_bytes(c.channels) + static_cast<size_t>(c.layers) * block + ends + projector;
++}
++
++// The adapter's tensors, read by name with their type and size checked.
++class Reader {
++ public:
++  explicit Reader(const std::string &dir) : ck_(model::Checkpoint::open(dir)) {}
++  std::vector<char> read(const std::string &name, model::DType want, int64_t numel) const {
++    const model::TensorInfo &t = ck_.at(name);
++    if (t.dtype != want || t.numel() != numel)
++      throw std::runtime_error("audio adapter: " + name + " is " + t.dtype_str + " with " + std::to_string(t.numel()) + " values, not the " +
++                               std::to_string(numel) + " expected");
++    std::vector<char> out(t.bytes);
++    const std::string &path = ck_.shards()[t.shard].path;
++    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
++    if (fd < 0) throw std::runtime_error("audio adapter: cannot open " + path);
++    size_t done = 0;
++    while (done < out.size()) {
++      const ssize_t r = ::pread(fd, out.data() + done, out.size() - done, static_cast<off_t>(t.offset + done));
++      if (r <= 0) break;
++      done += static_cast<size_t>(r);
++    }
++    ::close(fd);
++    if (done < out.size()) throw std::runtime_error("audio adapter: read failed for " + name);
++    return out;
++  }
++
++ private:
++  model::Checkpoint ck_;
++};
++
++}  // namespace
++
++struct AudioTower::State {
++  struct Block {
++    bf16 *qkv_w, *qkv_b, *proj_w, *proj_b, *fc1_w, *fc1_b, *fc2_w, *fc2_b;
++    float *n1g, *n1b, *n2g, *n2b;
++  };
++  Fabric &fab;
++  std::vector<void *> owned;
++  std::unique_ptr<k::AudioConv> conv;
++  std::vector<Block> blocks;
++  bf16 *conv_out = nullptr, *pos = nullptr, *p1_w = nullptr, *p1_b = nullptr, *p2_w = nullptr, *p2_b = nullptr;
++  float *post_g = nullptr, *post_b = nullptr;
++  float *pn_g = nullptr, *pn_b = nullptr, *f1_w = nullptr, *f1_b = nullptr, *f2_w = nullptr, *f2_b = nullptr;  // the projector
++  // scratch (Scratch)
++  bf16 *mel = nullptr, *conv1 = nullptr, *conv2 = nullptr, *conv3 = nullptr, *flat = nullptr;
++  bf16 *x = nullptr, *y = nullptr, *xn = nullptr, *o = nullptr, *wide = nullptr, *enc = nullptr, *out = nullptr;
++  float *normed = nullptr, *hidden = nullptr;
++
++  explicit State(Fabric &f) : fab(f) {}
++  ~State() {
++    fab.compute(0).wait();
++    conv.reset();
++    for (void *p : owned) fab.release(p);
++  }
++  sycl::queue &q() { return fab.compute(0); }
++  template <class T>
++  T *alloc(size_t bytes) {
++    void *p = fab.alloc(0, std::max<size_t>(bytes, 4096));
++    if (!p) throw std::runtime_error("audio tower: out of device memory");
++    owned.push_back(p);
++    return static_cast<T *>(p);
++  }
++  template <class T>
++  T *upload(const std::vector<T> &v) {
++    T *p = alloc<T>(v.size() * sizeof(T));
++    q().memcpy(p, v.data(), v.size() * sizeof(T)).wait();
++    return p;
++  }
++};
++
++struct AudioTower::Job {
++  const audio::AudioInput *in = nullptr;
++  std::vector<void *> dst;
++  AudioTaps *taps = nullptr;
++  int tokens = 0;
++  int first = 0;  // the batch's first token
++  int unit = 0;   // 0: the convolutions; then the blocks, kLayersPerUnit at a time; then the projector
++  double ms = 0;
++  int parts = 0;
++  std::vector<bf16> staging;  // the batch's mel chunks
++};
++
++size_t AudioTower::bytes_on(const AudioConfig &c, int card) { return card == 0 ? weight_bytes(c) + scratch(c).total() + kSlackBytes : 0; }
++
++AudioTower::AudioTower(Fabric &fab, const AudioConfig &ac, const std::string &dir) : fab_(fab), ac_(ac), s_(std::make_unique<State>(fab)) {
++  if (!ac.present) throw std::invalid_argument("audio tower: no adapter config");
++  if (!k::audio_attention_takes(ac.head_dim())) throw std::runtime_error("audio tower: heads of " + std::to_string(ac.head_dim()));
++  const Reader rd(dir);
++  State &S = *s_;
++  const int64_t H = ac.hidden, I = ac.inter, O = ac.tower_out, C = ac.channels, P = ac.proj_hidden;
++  const auto host_bf16 = [&](const std::string &name, int64_t n) {
++    const auto raw = rd.read("audio_tower." + name, model::DType::bf16, n);
++    std::vector<bf16> v(static_cast<size_t>(n));
++    std::copy(raw.begin(), raw.end(), reinterpret_cast<char *>(v.data()));
++    return v;
++  };
++  const auto up = [&](const std::string &name, int64_t n) { return S.upload(host_bf16(name, n)); };
++  const auto up_wide = [&](const std::string &name, int64_t n) {  // the norms' gamma and beta, as the kernel reads them
++    const auto v = host_bf16(name, n);
++    return S.upload(std::vector<float>(v.begin(), v.end()));
++  };
++  const auto up_f32 = [&](const std::string &name, int64_t n) {
++    const auto raw = rd.read("audio_projector." + name, model::DType::f32, n);
++    std::vector<float> v(static_cast<size_t>(n));
++    std::copy(raw.begin(), raw.end(), reinterpret_cast<char *>(v.data()));
++    return S.upload(v);
++  };
++  {
++    std::array<k::AudioConv::Weights, 3> w;
++    std::vector<void *> plain;  // the convolutions keep copies of their own
++    for (int i = 0; i < 3; ++i) {
++      const std::string n = "conv2d" + std::to_string(i + 1);
++      w[static_cast<size_t>(i)] = {.w = up(n + ".weight", C * (i == 0 ? 1 : C) * 9), .b = up(n + ".bias", C)};
++    }
++    S.conv = std::make_unique<k::AudioConv>(S.q(), ac.window_chunks, kMelBins, ac.channels, w);
++    for (int i = 0; i < 6; ++i) plain.push_back(S.owned.back()), S.owned.pop_back();
++    for (void *p : plain) fab_.release(p);
++  }
++  S.conv_out = up("conv_out.weight", H * C * conv_freq());
++  {  // the sinusoid positions of a chunk's tokens: sin over the first half of the channels, cos over the second
++    const int T = ac.chunk_tokens(), half = ac.hidden / 2;
++    std::vector<bf16> pos(static_cast<size_t>(T) * static_cast<size_t>(ac.hidden));
++    const double step = std::log(10000.0) / (half - 1);
++    for (int t = 0; t < T; ++t)
++      for (int i = 0; i < half; ++i) {
++        const float a = static_cast<float>(t) * static_cast<float>(std::exp(-step * i));
++        pos[static_cast<size_t>(t * ac.hidden + i)] = bf16(std::sin(a));
++        pos[static_cast<size_t>(t * ac.hidden + half + i)] = bf16(std::cos(a));
++      }
++    S.pos = S.upload(pos);
++  }
++  for (int l = 0; l < ac.layers; ++l) {
++    const std::string p = "layers." + std::to_string(l) + ".";
++    const auto joined = [&](const char *what, int64_t n) {  // q, k, v rows one after another: one linear
++      std::vector<bf16> all;
++      for (const char *which : {"q", "k", "v"}) {
++        const auto v = host_bf16(p + "self_attn." + which + "_proj." + what, n);
++        all.insert(all.end(), v.begin(), v.end());
++      }
++      return S.upload(all);
++    };
++    State::Block B{};
++    B.qkv_w = joined("weight", H * H), B.qkv_b = joined("bias", H);
++    B.proj_w = up(p + "self_attn.out_proj.weight", H * H), B.proj_b = up(p + "self_attn.out_proj.bias", H);
++    B.fc1_w = up(p + "fc1.weight", I * H), B.fc1_b = up(p + "fc1.bias", I);
++    B.fc2_w = up(p + "fc2.weight", H * I), B.fc2_b = up(p + "fc2.bias", H);
++    B.n1g = up_wide(p + "self_attn_layer_norm.weight", H), B.n1b = up_wide(p + "self_attn_layer_norm.bias", H);
++    B.n2g = up_wide(p + "final_layer_norm.weight", H), B.n2b = up_wide(p + "final_layer_norm.bias", H);
++    S.blocks.push_back(B);
++  }
++  S.post_g = up_wide("ln_post.weight", H), S.post_b = up_wide("ln_post.bias", H);
++  S.p1_w = up("proj1.weight", H * H), S.p1_b = up("proj1.bias", H);
++  S.p2_w = up("proj2.weight", O * H), S.p2_b = up("proj2.bias", O);
++  S.pn_g = up_f32("norm.weight", O), S.pn_b = up_f32("norm.bias", O);
++  S.f1_w = up_f32("fc1.weight", P * O), S.f1_b = up_f32("fc1.bias", P);
++  S.f2_w = up_f32("fc2.weight", ac.out * P), S.f2_b = up_f32("fc2.bias", ac.out);
++
++  const Scratch sb = scratch(ac);
++  S.mel = S.alloc<bf16>(sb.mel), S.conv1 = S.alloc<bf16>(sb.conv1), S.conv2 = S.alloc<bf16>(sb.conv2), S.conv3 = S.alloc<bf16>(sb.conv3);
++  S.flat = S.alloc<bf16>(sb.flat);
++  for (bf16 **p : {&S.x, &S.y, &S.xn, &S.o}) *p = S.alloc<bf16>(sb.rows);
++  S.wide = S.alloc<bf16>(sb.wide), S.enc = S.alloc<bf16>(sb.enc), S.out = S.alloc<bf16>(sb.out);
++  S.normed = S.alloc<float>(sb.normed), S.hidden = S.alloc<float>(sb.hidden);
++
++  // A silent clip of every batch size, so no request's encode builds a kernel (but a clip under a second, whose
++  // convolutions have its own length).
++  std::vector<void *> sink(1, S.alloc<bf16>(sb.out));
++  for (int w = 1; w <= kBatchWindows; ++w) {
++    audio::AudioInput silent;
++    silent.frames = w * ac.window_chunks * ac.chunk_frames;
++    silent.mel.assign(static_cast<size_t>(silent.frames) * kMelBins, -1.f);
++    begin(silent, sink);
++    if (!advance(0)) throw std::logic_error("audio tower: the warm-up stopped early");
++  }
++  fab_.release(S.owned.back());
++  S.owned.pop_back();
++}
++
++AudioTower::~AudioTower() = default;
++
++void AudioTower::begin(const audio::AudioInput &in, std::vector<void *> dst, AudioTaps *taps) {
++  if (job_) throw std::logic_error("audio tower: a clip is under way");
++  if (in.frames < 1 || in.mel.size() != static_cast<size_t>(in.frames) * kMelBins) throw std::invalid_argument("audio tower: empty features");
++  job_ = std::make_unique<Job>();
++  job_->in = &in, job_->dst = std::move(dst), job_->taps = taps;
++  job_->tokens = audio::audio_tokens(in.frames);
++}
++
++void AudioTower::drop() {
++  s_->q().wait();
++  job_.reset();
++}
++
++namespace {
++// The batch's rows: those of the clip's tokens, and the same rounded up to whole windows (what the linears run).
++struct Rows {
++  int real, run;
++};
++Rows rows_of(const AudioConfig &c, int tokens, int first) {
++  const int real = std::min(tokens - first, batch_rows(c)), w = c.window_tokens();
++  return {.real = real, .run = (real + w - 1) / w * w};
++}
++void tap(sycl::queue &q, const bf16 *p, size_t n, std::vector<float> &out) {
++  std::vector<bf16> host(n);
++  q.memcpy(host.data(), p, n * sizeof(bf16)).wait();
++  out.insert(out.end(), host.begin(), host.end());
++}
++}  // namespace
++
++void AudioTower::front(Job &j) {
++  State &S = *s_;
++  sycl::queue &q = S.q();
++  const Rows r = rows_of(ac_, j.tokens, j.first);
++  const int frames = j.in->frames, chunk = ac_.chunk_frames, per = ac_.chunk_tokens(), chunks = ac_.window_chunks;
++  // Every chunk is a whole second, the clip's last one filled up with zeros; a clip under a second runs at its own length
++  // (as the reference pads a batch to its longest chunk).
++  const int time = std::min(frames, chunk), out_time = k::AudioConv::out_size(time);
++  const size_t win = static_cast<size_t>(chunks) * kMelBins * static_cast<size_t>(time);
++  const int windows = r.run / ac_.window_tokens();
++  j.staging.assign(win * static_cast<size_t>(windows), bf16(0.f));
++  const int chunk0 = j.first / per;
++  for (int c = 0; c < windows * chunks; ++c) {
++    const int at = (chunk0 + c) * chunk, n = std::min(time, frames - at);
++    if (n <= 0) break;
++    for (int m = 0; m < kMelBins; ++m) {
++      const float *src = j.in->mel.data() + static_cast<size_t>(m) * static_cast<size_t>(frames) + at;
++      bf16 *dst = j.staging.data() + (static_cast<size_t>(c) * kMelBins + static_cast<size_t>(m)) * static_cast<size_t>(time);
++      for (int t = 0; t < n; ++t) dst[t] = bf16(src[t]);
++    }
++  }
++  const size_t F = static_cast<size_t>(ac_.channels) * static_cast<size_t>(conv_freq());
++  for (int w = 0; w < windows; ++w) {
++    q.memcpy(S.mel, j.staging.data() + static_cast<size_t>(w) * win, win * 2);
++    S.conv->run(time, S.mel, S.conv1, S.conv2, S.conv3);
++    k::audio_flatten(q, chunks, conv_freq(), out_time, ac_.channels, S.conv3, S.flat + static_cast<size_t>(w * ac_.window_tokens()) * F);
++  }
++  // rows [chunk][out_time]: the clip's tokens are a prefix (only its last chunk is short)
++  k::vit_linear(q, r.run, linears(ac_).conv_out, S.flat, S.conv_out, nullptr, nullptr, S.x);
++  k::audio_pos_add(q, r.run, ac_.hidden, out_time, S.pos, S.x);
++  if (j.taps) tap(q, S.x, static_cast<size_t>(r.real) * static_cast<size_t>(ac_.hidden), j.taps->embed);
++}
++
++void AudioTower::blocks(Job &j, int first, int last) {
++  State &S = *s_;
++  sycl::queue &q = S.q();
++  const Rows r = rows_of(ac_, j.tokens, j.first);
++  const Linears L = linears(ac_);
++  for (int l = first; l < last; ++l) {
++    const State::Block &B = S.blocks[static_cast<size_t>(l)];
++    k::vit_layer_norm(q, r.run, ac_.hidden, S.x, B.n1g, B.n1b, kLnEps, S.xn);
++    k::vit_linear(q, r.run, L.qkv, S.xn, B.qkv_w, B.qkv_b, nullptr, S.wide);
++    k::audio_attention(q, r.real, ac_.window_tokens(), ac_.heads, ac_.head_dim(), S.wide, S.o);
++    k::vit_linear(q, r.run, L.proj, S.o, B.proj_w, B.proj_b, S.x, S.y);
++    k::vit_layer_norm(q, r.run, ac_.hidden, S.y, B.n2g, B.n2b, kLnEps, S.xn);
++    k::vit_linear(q, r.run, L.fc1, S.xn, B.fc1_w, B.fc1_b, nullptr, S.wide);
++    k::vit_linear(q, r.run, L.fc2, S.wide, B.fc2_w, B.fc2_b, S.y, S.x);
++    if (l == 0 && j.taps) tap(q, S.x, static_cast<size_t>(r.real) * static_cast<size_t>(ac_.hidden), j.taps->layer0);
++  }
++}
++
++void AudioTower::tail(Job &j) {
++  State &S = *s_;
++  sycl::queue &q = S.q();
++  const Rows r = rows_of(ac_, j.tokens, j.first);
++  const Linears L = linears(ac_);
++  k::vit_layer_norm(q, r.run, ac_.hidden, S.x, S.post_g, S.post_b, kLnEps, S.xn);
++  k::vit_linear(q, r.run, L.proj1, S.xn, S.p1_w, S.p1_b, nullptr, S.y);
++  k::vit_linear(q, r.run, L.proj2, S.y, S.p2_w, S.p2_b, nullptr, S.enc);
++  if (j.taps) tap(q, S.enc, static_cast<size_t>(r.real) * static_cast<size_t>(ac_.tower_out), j.taps->enc);
++  k::audio_layer_norm_f32(q, r.run, ac_.tower_out, S.enc, S.pn_g, S.pn_b, kLnEps, S.normed);
++  k::audio_linear_f32(q, r.run, {.n = ac_.proj_hidden, .k = ac_.tower_out, .gelu = true}, S.normed, S.f1_w, S.f1_b, S.hidden);
++  k::audio_linear_f32(q, r.run, {.n = ac_.out, .k = ac_.proj_hidden, .out_bf16 = true}, S.hidden, S.f2_w, S.f2_b, S.out);
++  // only the clip's own rows: the pool's next rows are another entry's
++  const size_t row = static_cast<size_t>(ac_.out) * 2, at = static_cast<size_t>(j.first) * row;
++  for (void *d : j.dst) q.memcpy(static_cast<char *>(d) + at, S.out, static_cast<size_t>(r.real) * row);
++}
++
++void AudioTower::run_unit(Job &j) {
++  const int block_units = (ac_.layers + kLayersPerUnit - 1) / kLayersPerUnit;
++  if (j.unit == 0) {
++    front(j);
++  } else if (j.unit <= block_units) {
++    const int first = (j.unit - 1) * kLayersPerUnit;
++    blocks(j, first, std::min(first + kLayersPerUnit, ac_.layers));
++  } else {
++    tail(j);
++    j.first += batch_rows(ac_);
++    j.unit = -1;
++  }
++  ++j.unit;
++  s_->q().wait();
++}
++
++bool AudioTower::advance(double budget_ms) {
++  if (!job_) throw std::logic_error("audio tower: no clip under way");
++  const auto t0 = Clock::now();
++  Job &j = *job_;
++  do run_unit(j);
++  while (j.first < j.tokens && (budget_ms <= 0 || ms_since(t0) < budget_ms));
++  j.ms += ms_since(t0);
++  ++j.parts;
++  if (j.first < j.tokens) return false;
++  last_ms_ = j.ms, last_parts_ = j.parts;
++  job_.reset();
++  return true;
++}
++
++}  // namespace xenithium::arch
+diff --git a/src/arch/common/sources.cmake b/src/arch/common/sources.cmake
+index 452d052..6a7ad63 100644
+--- a/src/arch/common/sources.cmake
++++ b/src/arch/common/sources.cmake
+@@ -1,4 +1,4 @@
+ # common: code shared by several archs' runtimes.
+ xenithium_arch_sources(
+   HOST   dflash_plan.cpp dspine_head.cpp
+-  DEVICE head_cands.cpp vision.cpp lm_mat.cpp dflash.cpp)
++  DEVICE head_cands.cpp vision.cpp audio.cpp lm_mat.cpp dflash.cpp)
+diff --git a/src/arch/common/vision.cpp b/src/arch/common/vision.cpp
+index e088816..139f7d2 100644
+--- a/src/arch/common/vision.cpp
++++ b/src/arch/common/vision.cpp
+@@ -189,6 +189,7 @@ struct VisionStore::EncodeLog {
+ };
+ 
+ void VisionStore::EncodeLog::print() const {
++  if (images + frames == 0) return;  // clips alone: each has its own line
+   std::string what;  // "1 image of 4096x3072 px", "6 images", "2 images + 64 video frames"
+   if (images == 1 && frames == 0) what = std::format("1 image of {}x{} px", width, height);
+   else if (images > 0) what = std::format("{} images", images);
+@@ -818,6 +819,71 @@ int64_t VisionStore::alloc_rows(int tokens) {
+   return rows_ - at >= tokens ? at : -1;
+ }
+ 
++VisionStore::Entry *VisionStore::place(uint64_t key, int tokens, const char *what, std::string &err) {
++  if (tokens > rows_) {
++    err = std::string("the ") + what + " needs " + std::to_string(tokens) + " tokens, more than the server's image rows (" + std::to_string(rows_) + ")";
++    return nullptr;
++  }
++  int64_t row = alloc_rows(tokens);
++  while (row < 0) {  // evict the least recently used image no request holds
++    auto victim = by_key_.end();
++    for (auto e = by_key_.begin(); e != by_key_.end(); ++e)
++      if (e->second.refs == 0 && (victim == by_key_.end() || e->second.used < victim->second.used)) victim = e;
++    if (victim == by_key_.end()) {
++      err = "the server's image rows are all held by running requests; retry later";
++      return nullptr;
++    }
++    by_base_.erase(victim->second.base);
++    by_key_.erase(victim);
++    ++stats_.evicted;
++    row = alloc_rows(tokens);
++  }
++  if (next_base_ + tokens > INT32_MAX) {
++    err = "the server ran out of image token ids (restart it)";
++    return nullptr;
++  }
++  Entry e;
++  e.base = next_base_, e.row = row, e.tokens = tokens;
++  next_base_ += tokens;
++  by_base_[e.base] = key;
++  return &by_key_.emplace(key, std::move(e)).first->second;
++}
++
++std::shared_ptr<VisionStore::Lease> VisionStore::lease_of(uint64_t key, Entry &e) {
++  ++e.refs;
++  e.used = ++tick_;
++  auto lease = std::make_shared<Lease>();
++  lease->base = e.base, lease->tokens = e.tokens, lease->store = this, lease->key = key;
++  return lease;
++}
++
++void VisionStore::set_audio(std::unique_ptr<AudioTower> tower) {
++  if (tower && tower->config().out != vc_.out_hidden)
++    throw std::runtime_error("audio adapter: its projector writes " + std::to_string(tower->config().out) + " values per token, the model takes " +
++                             std::to_string(vc_.out_hidden));
++  if (tower && tower->config().pad_token >= vocab_) throw std::runtime_error("audio adapter: its audio token is outside the model's vocabulary");
++  audio_ = std::move(tower);
++}
++
++std::shared_ptr<VisionStore::Lease> VisionStore::add_audio(audio::AudioInput &&in, std::string &err, double host_ms) {
++  if (!audio_) return err = "audio input is off on this server", nullptr;
++  const uint64_t key = audio::content_hash(in);
++  std::lock_guard<std::mutex> lk(mu_);
++  ++stats_.clips;
++  Entry *e = nullptr;
++  if (const auto it = by_key_.find(key); it != by_key_.end()) {
++    ++stats_.clip_hits;
++    e = &it->second;
++  } else {
++    e = place(key, audio::audio_tokens(in.frames), "audio", err);
++    if (!e) return nullptr;
++    e->audio = true;
++    e->clip_host_ms = host_ms;
++    e->clip = std::make_unique<audio::AudioInput>(std::move(in));
++  }
++  return lease_of(key, *e);
++}
++
+ std::shared_ptr<VisionStore::Lease> VisionStore::add(model::VisionInput &&in, std::string &err, const util::ImageHostMs &host) {
+   const int tokens = in.tokens(vc_.merge);
+   const auto hash_t0 = Clock::now();
+@@ -827,48 +893,17 @@ std::shared_ptr<VisionStore::Lease> VisionStore::add(model::VisionInput &&in, st
+   std::lock_guard<std::mutex> lk(mu_);
+   ++stats_.images;
+   stats_.host += spent;
+-  auto it = by_key_.find(key);
+-  if (it != by_key_.end()) {
++  if (const auto it = by_key_.find(key); it != by_key_.end()) {
+     ++stats_.hits;
+-  } else {
+-    if (tokens > rows_) {
+-      err = "the image needs " + std::to_string(tokens) + " tokens, more than the server's image rows (" + std::to_string(rows_) + ")";
+-      return nullptr;
+-    }
+-    int64_t row = alloc_rows(tokens);
+-    while (row < 0) {  // evict the least recently used image no request holds
+-      auto victim = by_key_.end();
+-      for (auto e = by_key_.begin(); e != by_key_.end(); ++e)
+-        if (e->second.refs == 0 && (victim == by_key_.end() || e->second.used < victim->second.used)) victim = e;
+-      if (victim == by_key_.end()) {
+-        err = "the server's image rows are all held by running requests; retry later";
+-        return nullptr;
+-      }
+-      by_base_.erase(victim->second.base);
+-      by_key_.erase(victim);
+-      ++stats_.evicted;
+-      row = alloc_rows(tokens);
+-    }
+-    if (next_base_ + tokens > INT32_MAX) {
+-      err = "the server ran out of image token ids (restart it)";
+-      return nullptr;
+-    }
+-    Entry e;
+-    e.base = next_base_, e.row = row, e.tokens = tokens;
+-    e.gh = in.gh / vc_.merge, e.gw = in.gw / vc_.merge;
+-    e.video = in.video;
+-    e.input = std::make_unique<model::VisionInput>(std::move(in));
+-    e.host = spent;
+-    next_base_ += tokens;
+-    by_base_[e.base] = key;
+-    it = by_key_.emplace(key, std::move(e)).first;
++    return lease_of(key, it->second);
+   }
+-  Entry &e = it->second;
+-  ++e.refs;
+-  e.used = ++tick_;
+-  auto lease = std::make_shared<Lease>();
+-  lease->base = e.base, lease->tokens = e.tokens, lease->store = this, lease->key = key;
+-  return lease;
++  Entry *e = place(key, tokens, "image", err);
++  if (!e) return nullptr;
++  e->gh = in.gh / vc_.merge, e->gw = in.gw / vc_.merge;
++  e->video = in.video;
++  e->input = std::make_unique<model::VisionInput>(std::move(in));
++  e->host = spent;
++  return lease_of(key, *e);
+ }
+ 
+ int32_t VisionStore::pad_token(int64_t id) const {
+@@ -878,6 +913,7 @@ int32_t VisionStore::pad_token(int64_t id) const {
+   if (b == by_base_.begin()) return vc_.image_token;
+   --b;
+   const Entry &e = by_key_.at(b->second);
++  if (e.audio && id < e.base + e.tokens && audio_) return audio_->config().pad_token;
+   return e.video && id < e.base + e.tokens && vc_.video_token >= 0 ? vc_.video_token : vc_.image_token;
+ }
+ 
+@@ -888,7 +924,7 @@ bool VisionStore::image(int64_t id, model::MropeImage &out) const {
+   if (b == by_base_.begin()) return false;
+   --b;
+   const Entry &e = by_key_.at(b->second);
+-  if (id >= e.base + e.tokens) return false;
++  if (id >= e.base + e.tokens || e.audio) return false;
+   out = model::MropeImage{e.base, e.tokens, e.gh, e.gw};
+   return true;
+ }
+@@ -923,11 +959,18 @@ std::vector<void *> VisionStore::rows_of(int64_t row) const {
+ 
+ void VisionStore::begin_encode(uint64_t key) {
+   const model::VisionInput *in;
++  const audio::AudioInput *clip;
+   int64_t row;
+   {
+     std::lock_guard<std::mutex> lk(mu_);
+     const Entry &e = by_key_.at(key);
+-    in = e.input.get(), row = e.row;
++    in = e.input.get(), clip = e.clip.get(), row = e.row;
++  }
++  if (clip) {
++    audio_->begin(*clip, rows_of(row));
++    clip_key_ = key;
++    in_tower_.push_back(key);
++    return;
+   }
+   tower_->encode_begin(*in, rows_of(row), key);  // the entry's input stays until encoded (the reference keeps the entry)
+   in_tower_.push_back(key);
+@@ -944,14 +987,33 @@ void VisionStore::encoded(uint64_t key, const EncodeTimes &times, EncodeLog &log
+   ++stats_.encoded;
+ }
+ 
++void VisionStore::clip_encoded() {
++  std::erase(in_tower_, clip_key_);
++  const double ms = audio_->last_ms();
++  std::lock_guard<std::mutex> lk(mu_);
++  Entry &e = by_key_.at(clip_key_);
++  std::fprintf(stderr, "%s\n",
++               std::format("audio: encoded a clip of {:.1f} s ({} mel frames -> {} tokens) in {:.1f} ms, {} part{}; on the host before: {:.1f} ms",
++                           static_cast<double>(e.clip->samples) / audio::kSampleRate, e.clip->frames, e.tokens, ms, audio_->last_parts(),
++                           audio_->last_parts() == 1 ? "" : "s", e.clip_host_ms)
++                   .c_str());
++  e.encoded = true;
++  e.clip.reset();
++  --e.refs;
++  stats_.clip_ms += ms;
++}
++
+ void VisionStore::start_queued(std::vector<uint64_t> &queue, EncodeLog &log) {
+   while (!queue.empty()) {
+     int patches = 0;
++    bool clip = false;
+     {
+       std::lock_guard<std::mutex> lk(mu_);
+-      patches = by_key_.at(queue.front()).input->patches_n();
++      const Entry &e = by_key_.at(queue.front());
++      clip = e.audio;
++      if (!clip) patches = e.input->patches_n();
+     }
+-    if (!tower_->can_begin(patches)) break;  // in order: a large image waits for the cards it needs
++    if (clip ? audio_->encoding() : !tower_->can_begin(patches)) break;  // in order: a large image waits for the cards it needs
+     begin_encode(queue.front());
+     queue.erase(queue.begin());
+   }
+@@ -964,12 +1026,21 @@ bool VisionStore::run_queue(std::vector<uint64_t> &queue, double budget_ms, Enco
+   bool ran = false;
+   for (;;) {
+     start_queued(queue, log);
+-    if (!tower_->encoding()) break;
++    if (!encoding()) break;
+     const double left_ms = budget_ms <= 0 ? 0 : budget_ms - ms_between(t0, Clock::now());
+     if (budget_ms > 0 && left_ms <= 0) break;  // the images not started wait for the next part
+-    const bool idle = tower_->encode_advance(left_ms);
+-    ran = true;
+-    for (const VisionTower::Finished &f : tower_->take_finished()) encoded(f.tag, f.times, log);
++    bool idle = true;
++    if (audio_ && audio_->encoding()) {  // a clip first: it is short beside a prompt's images
++      if (audio_->advance(left_ms)) clip_encoded();
++      else idle = false;
++    }
++    if (tower_->encoding() && idle) {
++      ran = true;
++      const double images_ms = budget_ms <= 0 ? 0 : budget_ms - ms_between(t0, Clock::now());
++      if (budget_ms > 0 && images_ms <= 0) break;
++      idle = tower_->encode_advance(images_ms);
++      for (const VisionTower::Finished &f : tower_->take_finished()) encoded(f.tag, f.times, log);
++    }
+     if (!idle) break;  // an encode under way used the part
+   }
+   if (ran) {  // the wall time, not the images' own: images that ran at once overlap
+@@ -979,7 +1050,7 @@ bool VisionStore::run_queue(std::vector<uint64_t> &queue, double budget_ms, Enco
+     stats_.encode_ms += wall_ms;
+     stats_.build_ms += built_ms;
+   }
+-  return queue.empty() && !tower_->encoding();
++  return queue.empty() && !encoding();
+ }
+ 
+ bool VisionStore::encode_ahead(const int32_t *tokens, int m) {
+@@ -999,6 +1070,7 @@ bool VisionStore::encode_advance(double budget_ms) {
+ 
+ void VisionStore::encode_drop() {
+   tower_->encode_drop();
++  if (audio_ && audio_->encoding()) audio_->drop();
+   std::lock_guard<std::mutex> lk(mu_);
+   for (const uint64_t key : ahead_) --by_key_.at(key).refs;
+   for (const uint64_t key : in_tower_) --by_key_.at(key).refs;
+diff --git a/src/audio/audio.cpp b/src/audio/audio.cpp
+new file mode 100644
+index 0000000..e423d1b
+--- /dev/null
++++ b/src/audio/audio.cpp
+@@ -0,0 +1,181 @@
++// Xenithium hybrid · audio input, the host side (xenithium/audio/audio.hpp).
++#include "xenithium/audio/audio.hpp"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <complex>
++#include <cstring>
++#include <mutex>
++#include <numbers>
++#include <stdexcept>
++
++#include "xenithium/model/config.hpp"
++
++namespace xenithium::audio {
++
++namespace {
++
++using Cplx = std::complex<double>;
++constexpr int kBins = kFft / 2 + 1;
++constexpr double kPi = std::numbers::pi;
++
++// The transform of kFft complex points, decimated in time by these factors.
++constexpr std::array<int, 4> kFactors = {4, 4, 5, 5};
++static_assert(4 * 4 * 5 * 5 == kFft);
++
++const std::array<Cplx, kFft> &twiddles() {
++  static const std::array<Cplx, kFft> w = [] {
++    std::array<Cplx, kFft> t;
++    for (int i = 0; i < kFft; ++i) t[static_cast<size_t>(i)] = std::polar(1.0, -2.0 * kPi * i / kFft);
++    return t;
++  }();
++  return w;
++}
++
++// out[0, n) = the transform of in[0], in[stride], ...: n is the product of kFactors[level...]
++void transform(const Cplx *in, size_t stride, Cplx *out, size_t n, size_t level, const std::array<Cplx, kFft> &w) {
++  if (n == 1) {
++    *out = *in;
++    return;
++  }
++  const size_t f = static_cast<size_t>(kFactors[level]), m = n / f, turn = kFft / n;  // turn: the table's step for this size
++  for (size_t r = 0; r < f; ++r) transform(in + r * stride, stride * f, out + r * m, m, level + 1, w);
++  std::array<Cplx, 5> t;
++  for (size_t k = 0; k < m; ++k) {
++    for (size_t r = 0; r < f; ++r) t[r] = out[r * m + k] * w[r * k * turn % kFft];
++    for (size_t j = 0; j < f; ++j) {
++      Cplx s = t[0];
++      for (size_t r = 1; r < f; ++r) s += t[r] * w[r * j * m * turn % kFft];
++      out[j * m + k] = s;
++    }
++  }
++}
++
++double hz_to_mel(double hz) { return hz < 1000 ? 3.0 * hz / 200.0 : 15.0 + std::log(hz / 1000.0) * (27.0 / std::log(6.4)); }
++double mel_to_hz(double mel) { return mel < 15 ? 200.0 * mel / 3.0 : 1000.0 * std::exp((mel - 15.0) * (std::log(6.4) / 27.0)); }
++
++// The Slaney-scaled, area-normalised triangular filters over 0 .. 8 kHz; each keeps only its bins above 0.
++struct Filter {
++  int first = 0;
++  std::vector<double> w;
++};
++const std::array<Filter, kMelBins> &filters() {
++  static const std::array<Filter, kMelBins> bank = [] {
++    const double top = hz_to_mel(kSampleRate / 2.0);
++    std::array<double, kMelBins + 2> edge;
++    for (size_t i = 0; i < edge.size(); ++i) edge[i] = mel_to_hz(top * static_cast<double>(i) / (kMelBins + 1));
++    std::array<Filter, kMelBins> b;
++    for (size_t m = 0; m < kMelBins; ++m) {
++      const double lo = edge[m], mid = edge[m + 1], hi = edge[m + 2], area = 2.0 / (hi - lo);
++      for (int k = 0; k < kBins; ++k) {
++        const double hz = kSampleRate / 2.0 * k / (kBins - 1), v = std::min((hz - lo) / (mid - lo), (hi - hz) / (hi - mid));
++        if (v <= 0) continue;
++        if (b[m].w.empty()) b[m].first = k;
++        b[m].w.push_back(v * area);
++      }
++    }
++    return b;
++  }();
++  return bank;
++}
++
++const std::array<double, kFft> &hann() {
++  static const std::array<double, kFft> w = [] {
++    std::array<double, kFft> h;
++    for (int i = 0; i < kFft; ++i) h[static_cast<size_t>(i)] = 0.5 - 0.5 * std::cos(2.0 * kPi * i / kFft);
++    return h;
++  }();
++  return w;
++}
++
++}  // namespace
++
++AudioConfig AudioConfig::parse(const std::string &dir) {
++  using MC = model::ModelConfig;
++  const MC cfg = MC::load(dir);
++  const json::Value &r = cfg.root();
++  const json::Value &a = MC::need(r, "audio_config"), &p = MC::need(r, "projector");
++  const auto num = [](const json::Value &o, std::string_view key) { return static_cast<int>(MC::need_int(o, key)); };
++  AudioConfig c;
++  c.layers = num(a, "encoder_layers"), c.hidden = num(a, "d_model"), c.heads = num(a, "encoder_attention_heads");
++  c.inter = num(a, "encoder_ffn_dim"), c.channels = num(a, "downsample_hidden_size"), c.tower_out = num(a, "output_dim");
++  c.chunk_frames = 2 * num(a, "n_window");
++  c.proj_hidden = num(p, "d_hidden"), c.out = num(p, "d_out");
++  c.pad_token = num(r, "audio_token_id"), c.start_token = num(r, "audio_start_token_id"), c.end_token = num(r, "audio_end_token_id");
++  c.max_seconds = num(r, "max_audio_seconds");
++  const int infer = num(a, "n_window_infer");
++  const auto refuse = [&](const std::string &why) { throw std::runtime_error("audio adapter " + dir + ": " + why); };
++  if (num(a, "num_mel_bins") != kMelBins) refuse("num_mel_bins is not " + std::to_string(kMelBins));
++  if (MC::need_str(a, "activation_function") != "gelu") refuse("activation_function is not gelu");
++  if (c.chunk_frames != 100 || infer <= 0 || infer % c.chunk_frames) refuse("n_window / n_window_infer are not the Qwen3-Omni encoder's");
++  if (num(p, "d_in") != c.tower_out) refuse("the projector's d_in is not the encoder's output_dim");
++  if (c.layers < 1 || c.heads < 1 || c.hidden != c.heads * 64) refuse("the encoder's heads are not 64 wide");
++  if (c.max_seconds < 1) refuse("max_audio_seconds is not positive");
++  c.window_chunks = infer / c.chunk_frames;
++  c.present = true;
++  return c;
++}
++
++bool log_mel(std::span<const float> pcm, AudioInput &out, std::string &err, util::Workers &workers) {
++  const auto n = static_cast<int64_t>(pcm.size());
++  if (n < kMinSamples) return err = "the audio is too short (" + std::to_string(n) + " samples at 16 kHz)", false;
++  const int64_t frames = n / kHop;
++  out.samples = n;
++  out.frames = static_cast<int>(frames);
++  out.mel.resize(static_cast<size_t>(frames) * kMelBins);
++  const auto &w = twiddles();
++  const auto &h = hann();
++  const auto &bank = filters();
++  // sample i of the clip mirrored at both ends (the end samples not repeated)
++  const auto at = [&](int64_t i) {
++    if (i < 0) i = -i;
++    if (i >= n) i = 2 * (n - 1) - i;
++    return static_cast<double>(pcm[static_cast<size_t>(i)]);
++  };
++  // Frames in pairs: one complex transform holds two real frames (a + ib), split by the spectrum's symmetry.
++  constexpr int64_t kPairsPerRangeMin = 64;
++  workers.for_ranges((frames + 1) / 2, kPairsPerRangeMin, [&](int64_t begin, int64_t end) {
++    std::array<Cplx, kFft> x, X;
++    std::array<std::array<double, kBins>, 2> power;
++    for (int64_t pair = begin; pair < end; ++pair) {
++      const int64_t f0 = 2 * pair;
++      const bool two = f0 + 1 < frames;
++      for (int i = 0; i < kFft; ++i) {
++        const double hw = h[static_cast<size_t>(i)];
++        const int64_t s = f0 * kHop - kFft / 2 + i;
++        x[static_cast<size_t>(i)] = {hw * at(s), two ? hw * at(s + kHop) : 0.0};
++      }
++      transform(x.data(), 1, X.data(), kFft, 0, w);
++      for (size_t k = 0; k < kBins; ++k) {
++        const Cplx a = X[k], b = std::conj(X[(kFft - k) % kFft]);
++        power[0][k] = std::norm(0.5 * (a + b));
++        power[1][k] = std::norm(0.5 * (a - b));
++      }
++      for (int64_t j = 0; j < (two ? 2 : 1); ++j)
++        for (size_t m = 0; m < kMelBins; ++m) {
++          double e = 0;
++          for (size_t k = 0; k < bank[m].w.size(); ++k) e += bank[m].w[k] * power[static_cast<size_t>(j)][static_cast<size_t>(bank[m].first) + k];
++          out.mel[m * static_cast<size_t>(frames) + static_cast<size_t>(f0 + j)] = static_cast<float>(std::log10(std::max(e, 1e-10)));
++        }
++    }
++  });
++  const float floor = *std::ranges::max_element(out.mel) - 8.0f;
++  for (float &v : out.mel) v = (std::max(v, floor) + 4.0f) / 4.0f;
++  return true;
++}
++
++uint64_t content_hash(const AudioInput &in) {
++  uint64_t h = 0xcbf29ce484222325ull ^ 0x6175646967ull;  // FNV-1a over 8-byte words, seeded apart from the images'
++  const auto mix = [&](uint64_t v) { h = (h ^ v) * 0x100000001b3ull, h ^= h >> 32; };
++  mix(static_cast<uint64_t>(in.frames));
++  mix(static_cast<uint64_t>(in.samples));
++  for (size_t i = 0; i + 1 < in.mel.size(); i += 2) {
++    uint64_t v;
++    std::memcpy(&v, in.mel.data() + i, sizeof v);
++    mix(v);
++  }
++  return h;
++}
++
++}  // namespace xenithium::audio
+diff --git a/src/kernels/CMakeLists.txt b/src/kernels/CMakeLists.txt
+index b3e9a06..ba11095 100644
+--- a/src/kernels/CMakeLists.txt
++++ b/src/kernels/CMakeLists.txt
+@@ -33,8 +33,8 @@ xenithium_kernel_family(drafter
+ xenithium_kernel_family(comm
+   SOURCES wire.cpp copy.cpp read_rate.cpp)
+ xenithium_kernel_family(encoder
+-  SOURCES vit.cpp
+-  XL      vit_onednn.cpp vit_attn_xmx.cpp
++  SOURCES vit.cpp audio.cpp
++  XL      vit_onednn.cpp vit_attn_xmx.cpp audio_onednn.cpp
+   REF     vit_ref.cpp)
+ # the vision encoder's own kernels keep the header's rounding points on the card (no contraction / reassociation)
+ set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/encoder/vit.cpp PROPERTIES COMPILE_OPTIONS "-fp-model=precise")
+diff --git a/src/kernels/encoder/audio.cpp b/src/kernels/encoder/audio.cpp
+new file mode 100644
+index 0000000..5b0ccb2
+--- /dev/null
++++ b/src/kernels/encoder/audio.cpp
+@@ -0,0 +1,123 @@
++// Xenithium hybrid · the audio encoder's own kernels (xenithium/kernels/encoder/audio.hpp).
++#include <sycl/ext/intel/math.hpp>
++#include <sycl/ext/oneapi/experimental/group_load_store.hpp>
++#include <sycl/sycl.hpp>
++
++#include <cmath>
++#include <cstdint>
++#include <stdexcept>
++#include <string>
++
++#include "xenithium/kernels/encoder/audio.hpp"
++
++namespace xenithium::kernels {
++
++namespace {
++class AudioFlattenK;
++class AudioPosAddK;
++class AudioAttnK;
++class AudioLnK;
++
++namespace sx = sycl::ext::oneapi::experimental;
++namespace imf = sycl::ext::intel::math;
++
++constexpr int kLanes = 16;
++constexpr int kHeadDim = 64;
++constexpr int kWords = kHeadDim / kLanes;  // a head's values per lane
++
++inline float widen(uint16_t b) { return sycl::bit_cast<float>(static_cast<uint32_t>(b) << 16); }
++
++// Lane l gets p[l + kLanes j] for every j: one block message per head.
++inline void load_head(sycl::sub_group sg, const uint16_t *p, float (&v)[kWords]) {
++  uint16_t w[kWords];
++  sx::group_load(sg, sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::yes>(p), sycl::span<uint16_t, kWords>(w),
++                 sx::properties{sx::data_placement_striped, sx::full_group});
++#pragma unroll
++  for (int j = 0; j < kWords; ++j) v[j] = widen(w[j]);
++}
++
++inline float head_dot(sycl::sub_group sg, const float (&a)[kWords], const float (&b)[kWords]) {
++  float s = 0.f;
++#pragma unroll
++  for (int j = 0; j < kWords; ++j) s += a[j] * b[j];
++  return sycl::reduce_over_group(sg, s, sycl::plus<float>());
++}
++}  // namespace
++
++sycl::event audio_flatten(sycl::queue &q, int chunks, int freq, int time, int channels, const vit_bf16 *in, vit_bf16 *out) {
++  const size_t F = static_cast<size_t>(freq), T = static_cast<size_t>(time), C = static_cast<size_t>(channels);
++  return q.parallel_for<AudioFlattenK>(sycl::range<3>(static_cast<size_t>(chunks) * T, C, F), [=](sycl::id<3> id) {
++    const size_t b = id[0] / T, t = id[0] % T, c = id[1], f = id[2];
++    out[(id[0] * C + c) * F + f] = in[((b * F + f) * T + t) * C + c];
++  });
++}
++
++sycl::event audio_pos_add(sycl::queue &q, int rows, int hidden, int period, const vit_bf16 *pos, vit_bf16 *x) {
++  const size_t H = static_cast<size_t>(hidden), P = static_cast<size_t>(period);
++  return q.parallel_for<AudioPosAddK>(sycl::range<2>(static_cast<size_t>(rows), H), [=](sycl::id<2> id) {
++    vit_bf16 &v = x[id[0] * H + id[1]];
++    v = vit_bf16(static_cast<float>(v) + static_cast<float>(pos[id[0] % P * H + id[1]]));
++  });
++}
++
++bool audio_attention_takes(int hd) { return hd == kHeadDim; }
++
++sycl::event audio_attention(sycl::queue &q, int rows, int window, int heads, int hd, const vit_bf16 *qkv, vit_bf16 *o) {
++  if (!audio_attention_takes(hd)) throw std::invalid_argument("audio_attention: heads of " + std::to_string(hd) + " (64 only)");
++  const auto *in = reinterpret_cast<const uint16_t *>(qkv);
++  auto *dst = reinterpret_cast<uint16_t *>(o);
++  const size_t H = static_cast<size_t>(heads) * kHeadDim, row_words = 3 * H;
++  const float scale = 1.f / std::sqrt(static_cast<float>(kHeadDim));
++  const sycl::nd_range<2> items({static_cast<size_t>(rows), static_cast<size_t>(heads) * kLanes}, {1, kLanes});
++  return q.parallel_for<AudioAttnK>(items, [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(kLanes)]] {
++    const sycl::sub_group sg = it.get_sub_group();
++    const int r = static_cast<int>(it.get_group(0));
++    const size_t at = it.get_group(1) * kHeadDim;
++    const int first = r / window * window, last = sycl::min(first + window, rows);
++    float qv[kWords], kv[kWords], vv[kWords], acc[kWords] = {};
++    load_head(sg, in + static_cast<size_t>(r) * row_words + at, qv);
++    float top = -INFINITY;
++    for (int t = first; t < last; ++t) {
++      load_head(sg, in + static_cast<size_t>(t) * row_words + H + at, kv);
++      top = sycl::fmax(top, head_dot(sg, qv, kv) * scale);
++    }
++    float total = 0.f;
++    for (int t = first; t < last; ++t) {
++      const uint16_t *row = in + static_cast<size_t>(t) * row_words + at;
++      load_head(sg, row + H, kv);
++      load_head(sg, row + 2 * H, vv);
++      const float p = sycl::exp(head_dot(sg, qv, kv) * scale - top);
++      total += p;
++#pragma unroll
++      for (int j = 0; j < kWords; ++j) acc[j] += p * vv[j];
++    }
++    const float inv = imf::fdiv_rn(1.f, total);
++    uint16_t w[kWords];
++#pragma unroll
++    for (int j = 0; j < kWords; ++j) w[j] = sycl::bit_cast<uint16_t>(vit_bf16(acc[j] * inv));
++    sx::group_store(sg, sycl::span<const uint16_t, kWords>(w),
++                    sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::yes>(dst + static_cast<size_t>(r) * H + at),
++                    sx::properties{sx::data_placement_striped, sx::full_group});
++  });
++}
++
++sycl::event audio_layer_norm_f32(sycl::queue &q, int m, int n, const vit_bf16 *x, const float *gamma, const float *beta, float eps, float *y) {
++  return q.parallel_for<AudioLnK>(sycl::nd_range<1>(static_cast<size_t>(m) * kLanes, kLanes), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kLanes)]] {
++    const size_t r = it.get_group(0) * static_cast<size_t>(n);
++    const int l = static_cast<int>(it.get_local_id(0));
++    const sycl::sub_group sg = it.get_sub_group();
++    float s = 0.f;
++    for (int c = l; c < n; c += kLanes) s += static_cast<float>(x[r + c]);
++    const float mean = imf::fdiv_rn(sycl::reduce_over_group(sg, s, sycl::plus<float>()), static_cast<float>(n));
++    s = 0.f;
++    for (int c = l; c < n; c += kLanes) {
++      const float d = static_cast<float>(x[r + c]) - mean;
++      s += d * d;
++    }
++    const float var = imf::fdiv_rn(sycl::reduce_over_group(sg, s, sycl::plus<float>()), static_cast<float>(n));
++    const float rstd = imf::fdiv_rn(1.f, imf::fsqrt_rn(var + eps));
++    for (int c = l; c < n; c += kLanes) y[r + c] = sycl::fma((static_cast<float>(x[r + c]) - mean) * rstd, gamma[c], beta[c]);
++  });
++}
++
++}  // namespace xenithium::kernels
+diff --git a/src/kernels/encoder/audio_onednn.cpp b/src/kernels/encoder/audio_onednn.cpp
+new file mode 100644
+index 0000000..1537996
+--- /dev/null
++++ b/src/kernels/encoder/audio_onednn.cpp
+@@ -0,0 +1,156 @@
++// Xenithium hybrid · the audio encoder's oneDNN ops (xenithium/kernels/encoder/audio.hpp): the convolution front end and
++// the projector's fp32 linears.
++#include <oneapi/dnnl/dnnl.hpp>
++#include <oneapi/dnnl/dnnl_sycl.hpp>
++#include <sycl/sycl.hpp>
++
++#include <map>
++#include <mutex>
++#include <tuple>
++#include <unordered_map>
++
++#include "xenithium/kernels/encoder/audio.hpp"
++
++namespace xenithium::kernels {
++
++namespace {
++
++using dt = dnnl::memory::data_type;
++using tag = dnnl::memory::format_tag;
++using md = dnnl::memory::desc;
++
++dnnl::memory usm(const dnnl::engine &eng, const md &m, const void *p) {
++  return dnnl::sycl_interop::make_memory(m, eng, dnnl::sycl_interop::memory_kind::usm, const_cast<void *>(p));
++}
++
++constexpr int half(int n) { return (n + 1) / 2; }
++
++struct LinearDev {
++  sycl::queue q;
++  dnnl::engine eng;
++  dnnl::stream st;
++  std::map<std::tuple<int, int, int, bool, bool>, dnnl::matmul> built;
++};
++std::mutex g_mu;
++std::vector<std::unique_ptr<LinearDev>> g_devs;
++
++LinearDev &dev_of(sycl::queue &q) {
++  for (auto &d : g_devs)
++    if (d->q == q) return *d;
++  auto d = std::make_unique<LinearDev>();
++  d->q = q;
++  d->eng = dnnl::sycl_interop::make_engine(q.get_device(), q.get_context());
++  d->st = dnnl::sycl_interop::make_stream(d->eng, q);
++  g_devs.push_back(std::move(d));
++  return *g_devs.back();
++}
++
++}  // namespace
++
++struct AudioConv::Impl {
++  struct Step {
++    dnnl::convolution_forward conv;
++    md src, dst;
++    dnnl::memory w;
++  };
++  int chunks = 0, mel = 0, channels = 0;
++  dnnl::engine eng;
++  dnnl::stream st;
++  std::array<dnnl::memory, 3> plain_w, bias;  // our own copies
++  std::map<int, std::array<Step, 3>> by_time;
++
++  [[nodiscard]] md weights(int i, tag t) const { return md({channels, i == 0 ? 1 : channels, 3, 3}, dt::bf16, t); }
++
++  std::array<Step, 3> build(int time) {
++    std::array<Step, 3> out;
++    int f = mel, t = time, in = 1;
++    for (int i = 0; i < 3; ++i) {
++      Step &s = out[static_cast<size_t>(i)];
++      s.src = md({chunks, in, f, t}, dt::bf16, tag::nhwc);
++      f = half(f), t = half(t), in = channels;
++      s.dst = md({chunks, channels, f, t}, dt::bf16, tag::nhwc);
++      dnnl::primitive_attr attr;
++      dnnl::post_ops po;
++      po.append_eltwise(dnnl::algorithm::eltwise_gelu_erf, 0.f, 0.f);
++      attr.set_post_ops(po);
++      const dnnl::convolution_forward::primitive_desc pd(eng, dnnl::prop_kind::forward_inference, dnnl::algorithm::convolution_direct, s.src,
++                                                         weights(i, tag::any), md({channels}, dt::bf16, tag::a), s.dst, {2, 2}, {1, 1}, {1, 1}, attr);
++      s.conv = dnnl::convolution_forward(pd);
++      s.w = plain_w[static_cast<size_t>(i)];
++      if (pd.weights_desc() != s.w.get_desc()) {
++        s.w = dnnl::memory(pd.weights_desc(), eng);
++        dnnl::reorder(plain_w[static_cast<size_t>(i)], s.w).execute(st, plain_w[static_cast<size_t>(i)], s.w);
++      }
++    }
++    st.wait();
++    return out;
++  }
++};
++
++AudioConv::AudioConv(sycl::queue &q, int chunks, int mel_bins, int channels, const std::array<Weights, 3> &w) : impl_(std::make_unique<Impl>()) {
++  Impl &I = *impl_;
++  I.chunks = chunks, I.mel = mel_bins, I.channels = channels;
++  I.eng = dnnl::sycl_interop::make_engine(q.get_device(), q.get_context());
++  I.st = dnnl::sycl_interop::make_stream(I.eng, q);
++  for (int i = 0; i < 3; ++i) {
++    const auto at = static_cast<size_t>(i);
++    const md wd = I.weights(i, tag::oihw), bd({channels}, dt::bf16, tag::a);
++    I.plain_w[at] = dnnl::memory(wd, I.eng);
++    I.bias[at] = dnnl::memory(bd, I.eng);
++    q.memcpy(I.plain_w[at].get_data_handle(), w[at].w, wd.get_size());
++    q.memcpy(I.bias[at].get_data_handle(), w[at].b, bd.get_size());
++  }
++  q.wait();
++}
++
++AudioConv::~AudioConv() = default;
++
++// each weight twice (as stored, and in the primitive's layout), and the second and third convolution's are the size
++size_t AudioConv::weight_bytes(int channels) { return 2 * (2 * static_cast<size_t>(channels) * channels + channels) * 9 * 2 + (size_t{1} << 20); }
++size_t AudioConv::scratch1_bytes(int chunks, int mel_bins, int channels, int time) {
++  return static_cast<size_t>(chunks) * channels * half(mel_bins) * half(time) * 2;
++}
++size_t AudioConv::scratch2_bytes(int chunks, int mel_bins, int channels, int time) {
++  return static_cast<size_t>(chunks) * channels * half(half(mel_bins)) * half(half(time)) * 2;
++}
++
++sycl::event AudioConv::run(int time, const vit_bf16 *mel, vit_bf16 *scratch1, vit_bf16 *scratch2, vit_bf16 *out) {
++  Impl &I = *impl_;
++  // a clip under a second has its own time; a few are kept
++  constexpr size_t kKept = 8;
++  if (!I.by_time.contains(time)) {
++    if (I.by_time.size() >= kKept) I.st.wait(), I.by_time.erase(I.by_time.begin());
++    I.by_time.emplace(time, I.build(time));
++  }
++  const std::array<const void *, 4> at = {mel, scratch1, scratch2, out};
++  sycl::event last;
++  for (size_t i = 0; i < 3; ++i) {
++    const Impl::Step &s = I.by_time.at(time)[i];
++    last = dnnl::sycl_interop::execute(s.conv, I.st,
++                                       {{DNNL_ARG_SRC, usm(I.eng, s.src, at[i])}, {DNNL_ARG_WEIGHTS, s.w}, {DNNL_ARG_BIAS, I.bias[i]},
++                                        {DNNL_ARG_DST, usm(I.eng, s.dst, at[i + 1])}});
++  }
++  return last;
++}
++
++sycl::event audio_linear_f32(sycl::queue &q, int m, const AudioLinearShape &s, const float *a, const float *w, const float *bias, void *out) {
++  std::lock_guard<std::mutex> lk(g_mu);
++  LinearDev &d = dev_of(q);
++  const md ad({m, s.k}, dt::f32, tag::ab), wd({s.k, s.n}, dt::f32, tag::ba), bd({1, s.n}, dt::f32, tag::ab),
++      od({m, s.n}, s.out_bf16 ? dt::bf16 : dt::f32, tag::ab);
++  const auto key = std::make_tuple(m, s.n, s.k, s.gelu, s.out_bf16);
++  auto it = d.built.find(key);
++  if (it == d.built.end()) {
++    dnnl::primitive_attr attr;
++    attr.set_deterministic(true);
++    dnnl::post_ops po;
++    if (s.gelu) po.append_eltwise(dnnl::algorithm::eltwise_gelu_erf, 0.f, 0.f);
++    attr.set_post_ops(po);
++    it = d.built.emplace(key, dnnl::matmul(dnnl::matmul::primitive_desc(d.eng, ad, wd, bd, od, attr))).first;
++  }
++  return dnnl::sycl_interop::execute(it->second, d.st,
++                                     {{DNNL_ARG_SRC, usm(d.eng, ad, a)}, {DNNL_ARG_WEIGHTS, usm(d.eng, wd, w)}, {DNNL_ARG_BIAS, usm(d.eng, bd, bias)},
++                                      {DNNL_ARG_DST, usm(d.eng, od, out)}});
++}
++
++}  // namespace xenithium::kernels
+diff --git a/src/serve/backend.cpp b/src/serve/backend.cpp
+index ebda69a..16de582 100644
+--- a/src/serve/backend.cpp
++++ b/src/serve/backend.cpp
+@@ -332,6 +332,27 @@ class VisionHook final : public server::MediaHook {
+     return true;
+   }
+   int32_t video_token() const override { return st_.config().video_token; }
++  bool add_audio(const std::string &bytes, std::chrono::steady_clock::time_point deadline, Tokens &out, int &status, std::string &err) override {
++    status = 400;
++    if (!st_.audio()) return err = "audio input is off on this server", false;
++    if (!video_) return err = "audio needs ffmpeg: " + why_, false;
++    const auto t0 = std::chrono::steady_clock::now();
++    const double left_s = std::chrono::duration<double>(deadline - t0).count();
++    if (left_s <= 0) return err = "not read: the request's media work reached its time limit", false;
++    std::vector<float> pcm;
++    if (!util::decode_audio(bytes, tools_, st_.audio()->config().max_seconds, left_s, pcm, err)) return false;
++    audio::AudioInput in;
++    if (!audio::log_mel(pcm, in, err)) return false;
++    auto lease = st_.add_audio(std::move(in), err, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
++    if (!lease) {
++      status = err.rfind("the audio needs", 0) == 0 ? 400 : 503;
++      return false;
++    }
++    out.base = lease->base, out.count = lease->tokens;
++    out.lease = std::move(lease);
++    return true;
++  }
++  int32_t audio_token() const override { return st_.audio() && video_ ? st_.audio()->config().pad_token : -1; }
+   int32_t vision_start() const override { return st_.config().vision_start; }
+   int32_t vision_end() const override { return st_.config().vision_end; }
+   int32_t pad_token(int64_t id) const override { return st_.pad_token(id); }
+@@ -359,7 +380,8 @@ class VisionHook final : public server::MediaHook {
+   int64_t max_pixels() const override { return st_.max_pixels; }
+   std::optional<Stats> stats() const override {
+     const arch::VisionStore::Stats s = st_.stats();
+-    return Stats{.images = s.images, .hits = s.hits, .encoded = s.encoded, .evicted = s.evicted, .encode_ms = s.encode_ms, .build_ms = s.build_ms, .host = s.host};
++    return Stats{.images = s.images, .hits = s.hits, .encoded = s.encoded, .evicted = s.evicted, .encode_ms = s.encode_ms, .build_ms = s.build_ms, .host = s.host,
++                 .clips = s.clips, .clip_hits = s.clip_hits, .clip_ms = s.clip_ms};
+   }
+ 
+  private:
+@@ -383,8 +405,14 @@ VisionPlan vision_plan(const Options &o, const model::ModelConfig &cfg, int card
+   const int64_t pp = static_cast<int64_t>(v.vc.patch) * v.vc.patch, mm = static_cast<int64_t>(v.vc.merge) * v.vc.merge;
+   v.max_patches = static_cast<int>(o.vision_max_pixels / pp / mm * mm);
+   v.rows = static_cast<int64_t>(o.vision_images) * (v.max_patches / mm);
++  if (!o.audio.empty()) try {
++      v.ac = audio::AudioConfig::parse(o.audio);
++    } catch (const std::exception &e) {
++      throw OptionError(settings::engine_rule(settings::EngineRule::unreadable_checkpoint), "--audio " + o.audio + ": " + e.what());
++    }
+   for (int c = 0; c < cards; ++c) {  // the tower and the image rows on every card
+-    v.bytes.push_back(arch::VisionTower::bytes_on(v.vc, v.max_patches, cards, c) + arch::VisionStore::pool_bytes(v.vc, v.rows));
++    v.bytes.push_back(arch::VisionTower::bytes_on(v.vc, v.max_patches, cards, c) + arch::VisionStore::pool_bytes(v.vc, v.rows) +
++                      (v.ac.present ? arch::AudioTower::bytes_on(v.ac, c) : 0));
+     v.gib.push_back(static_cast<double>(v.bytes.back()) / 1073741824.0);
+   }
+   return v;
+@@ -397,6 +425,13 @@ std::unique_ptr<arch::VisionStore> load_vision(Fabric &fab, const Options &o, co
+   auto store = std::make_unique<arch::VisionStore>(fab, std::move(tower), vp.vc, vocab, vp.rows);
+   store->max_pixels = o.vision_max_pixels;
+   log_vision(*store, vp.gib, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
++  if (vp.ac.present) {
++    const auto a0 = std::chrono::steady_clock::now();
++    store->set_audio(std::make_unique<arch::AudioTower>(fab, vp.ac, o.audio));
++    std::fprintf(stderr, "server: audio on: encoder %d blocks (hidden %d) + projector from %s loaded in %.1f s, %.3f GiB on card 0 (in the figure above); clips up to %d s\n",
++                 vp.ac.layers, vp.ac.hidden, o.audio.c_str(), std::chrono::duration<double>(std::chrono::steady_clock::now() - a0).count(),
++                 static_cast<double>(arch::AudioTower::bytes_on(vp.ac, 0)) / 1073741824.0, vp.ac.max_seconds);
++  }
+   return store;
+ }
+ 
+diff --git a/src/server/placeholder_literals.cpp b/src/server/placeholder_literals.cpp
+index 78a7c48..5731d4c 100644
+--- a/src/server/placeholder_literals.cpp
++++ b/src/server/placeholder_literals.cpp
+@@ -35,7 +35,7 @@ void swap_in(json::Value &v, std::span<const Swap> swaps) {
+     for (json::Value &e : v.arr) swap_in(e, swaps);
+   } else if (v.is_object()) {
+     for (json::Member &m : v.obj)
+-      if (m.first != "image_url" && m.first != "video_url") swap_in(m.second, swaps);
++      if (m.first != "image_url" && m.first != "video_url" && m.first != "input_audio" && m.first != "audio_url") swap_in(m.second, swaps);
+   }
+ }
+ 
+diff --git a/src/server/server.cpp b/src/server/server.cpp
+index 4d70f8e..a71d9ac 100644
+--- a/src/server/server.cpp
++++ b/src/server/server.cpp
+@@ -1072,7 +1072,8 @@ struct Server::Impl final : core::EventSink {
+   // Whether a request body names an image or video part. Read on the loop thread before the body is parsed, so it
+   // looks for the keys as written; prepare() refuses media whose keys were hidden behind JSON escapes.
+   static bool mentions_media(std::string_view body) {
+-    return body.find("image_url") != std::string_view::npos || body.find("video_url") != std::string_view::npos;
++    return body.find("image_url") != std::string_view::npos || body.find("video_url") != std::string_view::npos ||
++           body.find("input_audio") != std::string_view::npos || body.find("audio_url") != std::string_view::npos;
+   }
+ 
+   void start_generation(Conn* c, http::Request& req, bool chat, bool responses = false, bool anthropic = false, bool count_only = false) {
+@@ -2017,6 +2018,11 @@ struct Server::Impl final : core::EventSink {
+     metric("xenithium:vision_cache_hits_total", "counter", "Images found held already (same content): not encoded again.", static_cast<double>(v.hits));
+     metric("xenithium:vision_encoded_total", "counter", "Images and video frames run through the vision encoder.", static_cast<double>(v.encoded));
+     metric("xenithium:vision_evicted_total", "counter", "Encoded images dropped to make room for new ones.", static_cast<double>(v.evicted));
++    if (v.clips > 0) {
++      metric("xenithium:audio_clips_total", "counter", "Audio clips requests sent (repeats of one held already included).", static_cast<double>(v.clips));
++      metric("xenithium:audio_cache_hits_total", "counter", "Clips found held already (same sound): not encoded again.", static_cast<double>(v.clip_hits));
++      metric("xenithium:audio_encode_seconds_total", "counter", "Wall time of the audio encoder.", v.clip_ms / 1e3);
++    }
+     metric("xenithium:vision_encode_seconds_total", "counter",
+            "Vision encoder wall time. It runs inside prompt processing: no other request steps meanwhile.", v.encode_ms * 1e-3);
+     metric("xenithium:vision_build_seconds_total", "counter", "Of the encoder's time: building its kernels for image sizes not seen before.",
+@@ -2575,13 +2581,36 @@ struct Server::Impl final : core::EventSink {
+             if (url) (video ? video_urls : image_urls).push_back(url);
+           }
+         }
++      // The audio parts in the same order: {"input_audio": {"data": base64, "format"}} or {"audio_url": {"url"}}
++      struct AudioPart {
++        const std::string *data = nullptr, *url = nullptr;
++      };
++      std::vector<AudioPart> audio_parts;
++      const bool audio_on = cfg.media && cfg.media->audio_token() >= 0 && chat_fmt->audio_parts();
++      if (audio_on && messages->is_array())
++        for (const Value& msg : messages->arr) {
++          const Value* content = msg.is_object() ? msg.get("content") : nullptr;
++          if (!content || !content->is_array()) continue;
++          for (const Value& part : content->arr) {
++            if (!part.is_object()) continue;
++            const std::string* type = part.get_string("type");
++            if (type ? *type != "input_audio" && *type != "audio_url" : part.get("image_url") || part.get("video_url")) continue;
++            const Value *ia = part.get("input_audio"), *au = part.get("audio_url");
++            if (ia) audio_parts.push_back({.data = ia->is_object() ? ia->get_string("data") : nullptr});
++            else if (au) audio_parts.push_back({.url = au->is_string() ? &au->str : au->is_object() ? au->get_string("url") : nullptr});
++            if ((ia || au) && !audio_parts.back().data && !audio_parts.back().url) audio_parts.pop_back();  // refused by name below
++          }
++        }
+       if ((!image_urls.empty() || !video_urls.empty()) && !cfg.media)
+         return send_error({400, std::string(image_urls.empty() ? "video" : "image") +
+                                     " input is off on this server: start it with --vision on (XEN_VISION=1) on a model with a vision tower",
+                            "BadRequestError", "messages"});
++      if (!audio_parts.empty() && !p.media_lane)
++        return send_error({400, "write the input_audio / audio_url keys of media parts plainly, not with JSON escapes", "BadRequestError", "messages"});
+       if ((!image_urls.empty() || !video_urls.empty()) && !p.media_lane)  // ran as text: it must not hold a text lane with media work
+         return send_error({400, "write the image_url / video_url keys of media parts plainly, not with JSON escapes", "BadRequestError", "messages"});
+       opt.images = cfg.media != nullptr;
++      opt.audio = audio_on;
+       Value noted;  // the messages with the constraint told (constraint_note)
+       {
+         bool tell = cfg.constraint_in_prompt;
+@@ -2604,7 +2633,7 @@ struct Server::Impl final : core::EventSink {
+         rendered += seg.text;
+         data_segments |= !seg.special;
+       }
+-      if (!image_urls.empty() || !video_urls.empty()) {  // each placeholder token -> the image's / the video frames' tokens
++      if (!image_urls.empty() || !video_urls.empty() || !audio_parts.empty()) {  // each placeholder token -> the image's / the video frames' / the clip's tokens
+         util::FetchBudget fetch_budget = util::fetch_budget(cfg.fetch);  // all of this request's downloads together
+         // Each image and video frame puts its tokens in the prompt. Once they pass the context no output fits, so the
+         // request is refused before the next part is fetched and decoded: copies of one image share their image rows,
+@@ -2615,7 +2644,7 @@ struct Server::Impl final : core::EventSink {
+           return static_cast<long long>(prompt.size()) + media_tokens >= model.max_model_len;
+         };
+         const auto context_refusal = [&](const std::string& part) {
+-          return send_error({400, part + ": the prompt with its images and video frames needs more than this model's maximum context length (" +
++          return send_error({400, part + ": the prompt with its images, video frames and audio needs more than this model's maximum context length (" +
+                                       std::to_string(model.max_model_len) + " tokens); send fewer or smaller images",
+                              "BadRequestError", "messages"});
+         };
+@@ -2677,7 +2706,24 @@ struct Server::Impl final : core::EventSink {
+           }
+           vids.push_back(std::move(ids));
+         }
+-        const int32_t pad = cfg.media->image_token(), vpad = cfg.media->video_token();
++        std::vector<server::MediaHook::Tokens> clips;
++        for (size_t k = 0; k < audio_parts.size(); ++k) {
++          const std::string name = "audio " + std::to_string(k + 1);
++          if (p.abandoned) return client_left(name);
++          if (std::chrono::steady_clock::now() >= media_deadline) return out_of_time(name);
++          const AudioPart& a = audio_parts[k];
++          std::string bytes, aerr, inline_url;
++          if (a.data && a.data->rfind("data:", 0) != 0) inline_url = "data:audio/any;base64," + *a.data;
++          if (!util::load_media_url(a.url ? *a.url : inline_url.empty() ? *a.data : inline_url, cfg.fetch, fetch_budget, bytes, aerr))
++            return send_error({400, name + ": " + aerr, "BadRequestError", "messages"});
++          server::MediaHook::Tokens t;
++          int status = 400;
++          if (!cfg.media->add_audio(bytes, media_deadline, t, status, aerr))
++            return send_error({status, name + ": " + aerr, status == 503 ? "ServiceUnavailableError" : "BadRequestError", "messages"});
++          if (past_context(t.count)) return context_refusal(name);
++          clips.push_back(std::move(t));
++        }
++        const int32_t pad = cfg.media->image_token(), vpad = cfg.media->video_token(), apad = audio_on ? cfg.media->audio_token() : -1;
+         auto count_placeholders = [&] {
+           std::pair<size_t, size_t> n{0, 0};  // image, video
+           for (int32_t t : prompt) n.first += t == pad, n.second += vpad >= 0 && t == vpad;
+@@ -2698,9 +2744,19 @@ struct Server::Impl final : core::EventSink {
+           return send_error({400, "the rendered prompt has " + std::to_string(found) + " image and " + std::to_string(vfound) + " video placeholders for " +
+                                       std::to_string(imgs.size()) + " images and " + std::to_string(vids.size()) + " videos",
+                              "BadRequestError", "messages"});
++        if (!audio_parts.empty())
++          if (const size_t afound = static_cast<size_t>(std::ranges::count(prompt, apad)); afound != clips.size())
++            return send_error({400, "the rendered prompt has " + std::to_string(afound) + " audio placeholders for " + std::to_string(clips.size()) + " clips",
++                               "BadRequestError", "messages"});
+         std::vector<int32_t> expanded;
+-        size_t k = 0, j = 0;
++        size_t k = 0, j = 0, a = 0;
+         for (int32_t t : prompt) {
++          if (!clips.empty() && t == apad) {
++            for (int i = 0; i < clips[a].count; ++i) expanded.push_back(static_cast<int32_t>(clips[a].base + i));
++            p.media.push_back(std::move(clips[a].lease));
++            ++a;
++            continue;
++          }
+           if (t == pad) {
+             for (int i = 0; i < imgs[k].count; ++i) expanded.push_back(static_cast<int32_t>(imgs[k].base + i));
+             p.media.push_back(std::move(imgs[k].lease));
+diff --git a/src/settings/catalog/model_network.cpp b/src/settings/catalog/model_network.cpp
+index f36751b..d8f56ed 100644
+--- a/src/settings/catalog/model_network.cpp
++++ b/src/settings/catalog/model_network.cpp
+@@ -124,6 +124,17 @@ constexpr Setting kEntries[] = {
+          "gets only PATH and LD_LIBRARY_PATH of the server's environment, at most 4 GiB of data and 600 s of CPU per run, and no "
+          "network where `unshare --map-root-user --net` runs (else the start log says so). A request's images and videos get five "
+          "minutes together; past that the next one is refused (400)."},
++    {.key = "XEN_AUDIO", .flag = "--audio", .label = "Audio input adapter", .group = Group::model_network, .kind = Kind::path,
++     .bounds = {.empty_ok = true}, .bind = bind<&serve::Options::audio>(), .value_hint = "DIR", .needs = {Capability::vision}, .moves_memory = true,
++     .file = FileScope::model, .path = PathRole::directory,
++     .brief = "With image input on: lets requests include sound (`input_audio` parts with base64 data, or `audio_url` parts). The folder holds the "
++         "Qwen3-Omni audio encoder and a projector trained for this model (model.safetensors, config.json). qwen38 with the Qwen4 chat format.\n"
++         "\n"
++         "`empty`  audio off: audio parts are refused\n"
++         "\n"
++         "Gives: + audio input, 13 prompt tokens per second of sound.\n"
++         "Takes: - VRAM: about 1.4 GiB on the first card.\n"
++         "Needs: ffmpeg (`XEN_VISION_FFMPEG`), which decodes the files. Clips are read in full or refused, never cut."},
+     {.key = "XEN_VIDEO_MAX_PIXELS", .flag = "--video-max-pixels", .label = "Video pixel budget", .group = Group::model_network, .kind = Kind::integer,
+      .bounds = {.lo = 65536, .hi = 268435456, .choices = kVideoMaxPixelsChoices}, .bind = bind<&serve::Options::video_max_pixels>(), .unit = "pixels",
+      .value_hint = "N", .needs = {Capability::vision}, .file = FileScope::model,
+diff --git a/src/settings/rules.cpp b/src/settings/rules.cpp
+index d0fc509..d915672 100644
+--- a/src/settings/rules.cpp
++++ b/src/settings/rules.cpp
+@@ -190,7 +190,7 @@ std::vector<Rule> make_generic_rules() {
+        .why = "needs the prefix cache on"},
+       {.id = "vision.needs-image-input",
+        .keys = {"XEN_VISION_MAX_PIXELS", "XEN_VISION_IMAGES", "XEN_VISION_FFMPEG", "XEN_MEDIA_URLS", "XEN_MEDIA_DOMAINS", "XEN_MEDIA_TIMEOUT",
+-                "XEN_VIDEO_MAX_PIXELS", "XEN_VIDEO_FPS", "XEN_VISION_PROFILE"},
++                "XEN_VIDEO_MAX_PIXELS", "XEN_VIDEO_FPS", "XEN_VISION_PROFILE", "XEN_AUDIO"},
+        .when = is("XEN_VISION", "1"),
+        .why = "needs image input on"},
+       {.id = "vision.video-needs-decoder", .keys = {"XEN_VIDEO_MAX_PIXELS", "XEN_VIDEO_FPS"}, .when = set("XEN_VISION_FFMPEG"),
+diff --git a/src/text/chat/chat_internal.hpp b/src/text/chat/chat_internal.hpp
+index fde4ba2..bc0d062 100644
+--- a/src/text/chat/chat_internal.hpp
++++ b/src/text/chat/chat_internal.hpp
+@@ -37,10 +37,14 @@ inline constexpr std::string_view kImagePart = "<|vision_start|><|image_pad|><|v
+ // A video content part's text (the server expands the pad token into the frames' timestamps and tokens).
+ inline constexpr std::string_view kVideoPart = "<|vision_start|><|video_pad|><|vision_end|>";
+ 
++// An audio content part's text (the server expands the pad token into the clip's tokens).
++inline constexpr std::string_view kAudioPart = "<|audio_start|><|audio_pad|><|audio_end|>";
++
+ struct Message {
+   std::string role;
+   std::vector<std::string> parts;  // text parts in order; a string content is one part
+-  std::vector<uint8_t> image;  // per part: 1 = an image part (its text is kImagePart), 2 = a video part (kVideoPart);
++  std::vector<uint8_t> image;  // per part: 1 = an image part (its text is kImagePart), 2 = a video part (kVideoPart),
++                                   // 3 = an audio part (kAudioPart);
+                                    // empty = no media
+   const Value *reasoning = nullptr;
+   std::vector<ToolCall> calls;
+@@ -82,6 +86,7 @@ bool tool_calls(const Value &m, const std::string &where0, Message &out, std::st
+ struct NormaliseOptions {
+   bool keep_developer = false;   // the template has a 'developer' role of its own (Flint, Qwen4), so it is kept
+   bool images = false;           // image_url parts become image parts (the server has image input); false = a 400
++  bool audio = false;            // input_audio / audio_url parts become audio parts; false = a 400
+   bool join_tool_parts = true;   // a tool message's text parts joined with "\n" into one; false keeps them (Qwen4)
+ };
+ bool normalise_messages(const Value &messages, std::vector<Message> &out, std::string &err, const NormaliseOptions &o = {});
+diff --git a/src/text/chat/formats.cpp b/src/text/chat/formats.cpp
+index 6c48e6b..7d5a60b 100644
+--- a/src/text/chat/formats.cpp
++++ b/src/text/chat/formats.cpp
+@@ -483,13 +483,14 @@ class Qwen4Chat final : public text::ChatFormat {
+   bool join_tool_parts() const override { return false; }
+   bool system_turns_anywhere() const override { return true; }
+   bool effort_levels() const override { return true; }
++  bool audio_parts() const override { return true; }
+   Value tool_call_grammar(const Value &tools, bool parallel_calls, bool strict) const override {
+     return qwen_xml_tool_grammar(tools, parallel_calls, strict, kQwen4Parser.args);
+   }
+   bool render_segments(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::vector<text::PromptSegment> &out,
+                        std::string &err) const override {
+     std::vector<Message> msgs;
+-    if (!normalise_messages(messages, msgs, err, {.keep_developer = true, .images = opt.images, .join_tool_parts = false})) return false;
++    if (!normalise_messages(messages, msgs, err, {.keep_developer = true, .images = opt.images, .audio = opt.audio, .join_tool_parts = false})) return false;
+     std::vector<Value> tl;
+     const bool have_tools = tools && !tools->is_null();
+     if (have_tools && !normalise_tools(*tools, tl, err)) return false;  // validation; the tools render as sent
+diff --git a/src/text/chat/request.cpp b/src/text/chat/request.cpp
+index 280f82f..ea0feec 100644
+--- a/src/text/chat/request.cpp
++++ b/src/text/chat/request.cpp
+@@ -162,7 +162,7 @@ bool fail(std::string &err, std::string msg) {
+ // order (refusal / thinking parts become text). Media is a 400, except image_url parts when the server has image input
+ // (images): they become image parts (kImagePart; the server decodes the URLs in the same order).
+ bool content_parts(const Value &m, const std::string &role, const std::string &where, Message &out, bool images,
+-                   std::string &err) {
++                   bool audio, std::string &err) {
+   auto add_image = [&](const Value &p, const std::string &pw) {
+     const Value *iu = p.get("image_url");
+     const std::string *url = iu && iu->is_string() ? &iu->str : iu && iu->is_object() ? iu->get_string("url") : nullptr;
+@@ -183,6 +183,16 @@ bool content_parts(const Value &m, const std::string &role, const std::string &w
+     out.image.push_back(2);
+     return true;
+   };
++  auto add_audio = [&](const Value &p, const std::string &pw) {  // {"input_audio": {"data", "format"}} or {"audio_url": {"url"}}
++    const Value *ia = p.get("input_audio"), *au = p.get("audio_url");
++    if (ia ? !ia->is_object() || !ia->get_string("data") : !(au && (au->is_string() || (au->is_object() && au->get_string("url")))))
++      return fail(err, pw + (ia ? ".input_audio.data: Field required (base64)" : ": Field required (input_audio with data, or audio_url with a url)"));
++    if (role == "system") return fail(err, "System message cannot contain audio.");
++    out.image.resize(out.parts.size(), 0);
++    out.parts.emplace_back(kAudioPart);
++    out.image.push_back(3);
++    return true;
++  };
+   const Value *c = m.get("content");
+   if (!c) return true;  // absent: an empty list
+   if (c->is_null()) {
+@@ -213,6 +223,10 @@ bool content_parts(const Value &m, const std::string &role, const std::string &w
+         if (!add_video(p, pw)) return false;
+         continue;
+       }
++      if (audio && (p.get("input_audio") || p.get("audio_url"))) {
++        if (!add_audio(p, pw)) return false;
++        continue;
++      }
+       for (const char *media : {"image_url", "image_pil", "image_embeds", "audio_embeds",
+                                 "video_embeds", "prompt_embeds", "audio_url", "input_audio", "video_url"})
+         if (p.get(media)) return fail(err, pw + ": " + media + " content is not supported by this server (text only)");
+@@ -240,6 +254,10 @@ bool content_parts(const Value &m, const std::string &role, const std::string &w
+       if (!add_video(p, pw)) return false;
+       continue;
+     }
++    if (audio && (*type == "input_audio" || *type == "audio_url")) {
++      if (!add_audio(p, pw)) return false;
++      continue;
++    }
+     for (const char *media : {"image_url", "input_image", "input_audio", "audio_url", "video_url", "file",
+                               "image_embeds", "audio_embeds", "video_embeds", "image_pil", "prompt_embeds"})
+       if (*type == media)
+@@ -344,7 +362,7 @@ bool normalise_messages(const Value &messages, std::vector<Message> &out, std::s
+     if (!role) return fail(err, where + ".role: Field required (string)");
+     Message msg;
+     msg.role = *role;
+-    if (!content_parts(m, *role, where, msg, o.images, err)) return false;
++    if (!content_parts(m, *role, where, msg, o.images, o.audio, err)) return false;
+     if (!msg.image.empty()) msg.image.resize(msg.parts.size(), 0);
+     if (*role == "assistant") {
+       if (!tool_calls(m, where, msg, err)) return false;
+diff --git a/src/text/chat/template_qwen4.cpp b/src/text/chat/template_qwen4.cpp
+index 85c785c..372393b 100644
+--- a/src/text/chat/template_qwen4.cpp
++++ b/src/text/chat/template_qwen4.cpp
+@@ -70,7 +70,7 @@ std::string_view rstrip(std::string_view s) { return s.substr(0, last_nonspace_e
+ void content(const Message &m, std::vector<PromptSegment> &out) {
+   for (size_t k = 0; k < m.parts.size(); ++k) {
+     const uint8_t media = k < m.image.size() ? m.image[k] : 0;
+-    if (media) sp(out, media == 2 ? kVideoPart : kImagePart);
++    if (media) sp(out, media == 3 ? kAudioPart : media == 2 ? kVideoPart : kImagePart);
+     else dt(out, m.parts[k]);
+   }
+ }
+diff --git a/src/util/video.cpp b/src/util/video.cpp
+index c22c392..662ff0f 100644
+--- a/src/util/video.cpp
++++ b/src/util/video.cpp
+@@ -58,10 +58,15 @@ constexpr std::string_view kVideoDecoders =
+     "h264,hevc,vp8,vp9,av1,libdav1d,libaom-av1,libvpx,libvpx-vp9,mpeg4,mpeg2video,mpeg1video,mjpeg,h263,theora,"
+     "aac,aac_fixed,mp3,mp3float,opus,libopus,vorbis,libvorbis,ac3,eac3,flac,alac,pcm_s16le,pcm_s16be,pcm_s24le,pcm_f32le,pcm_u8";
+ 
++// Audio input: the sound files clients send, and the containers above (a video's sound track).
++constexpr std::string_view kAudioFormats = "wav,w64,flac,mp3,aac,ogg,aiff,caf,au,amr,ac3,eac3,asf,mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,mpeg,flv";
++constexpr std::string_view kAudioDecoders =
++    "aac,aac_fixed,mp3,mp3float,opus,libopus,vorbis,libvorbis,ac3,eac3,flac,alac,wmav1,wmav2,amrnb,amrwb,adpcm_ms,adpcm_ima_wav,pcm_s16le,pcm_s16be,"
++    "pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,pcm_f64le,pcm_f64be,pcm_u8,pcm_s8,pcm_alaw,pcm_mulaw";
++
+ // The input options that apply the lists above; they go before the input.
+-std::vector<std::string> input_allow_lists() {
+-  return {"-protocol_whitelist", std::string(kVideoProtocols), "-format_whitelist", std::string(kVideoFormats), "-codec_whitelist",
+-          std::string(kVideoDecoders)};
++std::vector<std::string> input_allow_lists(std::string_view formats = kVideoFormats, std::string_view decoders = kVideoDecoders) {
++  return {"-protocol_whitelist", std::string(kVideoProtocols), "-format_whitelist", std::string(formats), "-codec_whitelist", std::string(decoders)};
+ }
+ 
+ // What one tool run may use besides the wall-clock deadline. Data: a 7680 x 4320 HEVC clip decodes at 2.1 GB peak
+@@ -424,6 +429,32 @@ bool decode_video_frames(const std::string &bytes, const VideoTools &tools, cons
+   return true;
+ }
+ 
++bool decode_audio(const std::string &bytes, const VideoTools &tools, int max_seconds, double timeout_s, std::vector<float> &pcm, std::string &err) {
++  constexpr size_t kRate = 16000;
++  pcm.clear();
++  Fd mf;
++  if (!memfile(bytes, mf, err)) return false;
++  std::vector<std::string> argv = {tools.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error"};
++  std::ranges::copy(input_allow_lists(kAudioFormats, kAudioDecoders), std::back_inserter(argv));
++  argv.insert(argv.end(), {"-i", "/proc/self/fd/3", "-map", "0:a:0", "-vn", "-sn", "-dn", "-ac", "1", "-ar", std::to_string(kRate), "-c:a", "pcm_f32le", "-f",
++                           "f32le", "-"});
++  const auto deadline = Clock::now() + std::chrono::milliseconds(static_cast<long long>(timeout_s * 1000));
++  const size_t most = static_cast<size_t>(max_seconds) * kRate * sizeof(float);
++  std::string raw, tail;
++  bool ok = false;
++  if (!run(isolated(tools, argv), mf.fd, deadline, [&](const char *p, size_t n) { raw.append(p, n); return raw.size() <= most; }, tail, ok, err)) {
++    if (err.find("deadline") != std::string::npos) err = "decoding the audio did not finish in the time the request's media has";
++    return false;
++  }
++  if (raw.size() > most) return err = "the audio is longer than " + std::to_string(max_seconds) + " s, the most this server takes", false;
++  if (!ok || raw.empty()) return err = "not readable audio" + (tail.empty() ? std::string() : ": " + tool_reason(tail)), false;
++  pcm.resize(raw.size() / sizeof(float));
++  std::memcpy(pcm.data(), raw.data(), pcm.size() * sizeof(float));
++  for (float &v : pcm)
++    if (!std::isfinite(v)) v = 0.f;  // an fp32 file can carry them
++  return true;
++}
++
+ std::string data_url_type(const std::string &url) {
+   if (url.rfind("data:", 0) != 0) return {};
+   const size_t end = url.find_first_of(";,", 5);
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index a5c7a91..210384c 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -65,6 +65,7 @@ xenithium_test(fetch LIBS xenithium_util Threads::Threads)  # media URLs (http,
+ target_compile_definitions(xenithium-test-fetch PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+ xenithium_test(video-host LIBS xenithium_model xenithium_text)  # video sampling / sizing / pixels / tokens vs the reference, the ffmpeg frame source
+ target_compile_definitions(xenithium-test-video-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
++xenithium_test(audio-host LIBS xenithium_model)  # Whisper log-mel features, token counts, the content key; vs the reference with XEN_AUDIO_REF
+ xenithium_test(vision-host LIBS xenithium_model)  # the image processor (resize, patches, tables) vs the reference; one thread == several
+ target_compile_definitions(xenithium-test-vision-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+ 
+@@ -100,6 +101,7 @@ xenithium_test(lora GPU LIBS xenithium_arch)  # LoRA deltas: lora_apply vs the h
+ xenithium_test(qwen38-vram GPU LIBS xenithium_arch)  # the one-card fetch's sizing and buffers, the reads histogram's readers (no card needed; the arch library's SYCL headers)
+ xenithium_test(wire GPU LIBS xenithium_kernels)  # the two-card sums' bits for every row count and slot width
+ xenithium_test(rows16 GPU LIBS xenithium_kernels)  # the 16-row kernel shape keeps every row's bits
++xenithium_test(audio GPU LIBS xenithium_arch)  # the audio tower, stage by stage vs the reference (adapter + reference folders as arguments)
+ xenithium_test(vision GPU TIMEOUT 900 LIBS xenithium_arch)  # the encoder kernels + the vision tower vs the reference
+ target_compile_definitions(xenithium-test-vision PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+ xenithium_test(vision-model GPU TIMEOUT 900 LIBS xenithium_arch xenithium_text)  # the 27B's M-RoPE (decode == prefill after images, snapshots)
+diff --git a/tests/data/settings_catalog.json b/tests/data/settings_catalog.json
+index 68b22c3..f25c798 100644
+--- a/tests/data/settings_catalog.json
++++ b/tests/data/settings_catalog.json
+@@ -11,6 +11,7 @@
+ {"key":"XEN_MEDIA_URLS","flag":"--media-urls","group":"model_network","kind":"toggle","default":"1","bounds":{},"delivery":"flag","needs":["vision"],"output":"same","hidden":false,"file":"model"},
+ {"key":"XEN_MEDIA_DOMAINS","flag":"--media-domains","group":"model_network","kind":"text","default":"","bounds":{"empty_ok":true},"delivery":"flag","needs":["vision"],"output":"same","hidden":false,"file":"model"},
+ {"key":"XEN_VISION_FFMPEG","flag":"--vision-ffmpeg","group":"model_network","kind":"path","default":"ffmpeg","bounds":{"empty_ok":true},"delivery":"flag","needs":["vision"],"output":"same","hidden":false,"file":"model","path":"program"},
++{"key":"XEN_AUDIO","flag":"--audio","group":"model_network","kind":"path","default":"","bounds":{"empty_ok":true},"delivery":"flag","needs":["vision"],"output":"same","moves_memory":true,"hidden":false,"file":"model","path":"directory"},
+ {"key":"XEN_VIDEO_MAX_PIXELS","flag":"--video-max-pixels","group":"model_network","kind":"integer","default":"25165824","bounds":{"lo":65536,"hi":268435456,"choices":["6291456","25165824","50331648"]},"delivery":"flag","needs":["vision"],"output":"same","hidden":false,"file":"model"},
+ {"key":"XEN_VIDEO_FPS","flag":"--video-fps","group":"model_network","kind":"real","default":"2","bounds":{"lo":0,"hi":30,"lo_open":true,"choices":["1","2","4"]},"delivery":"flag","needs":["vision"],"output":"same","hidden":false,"file":"model"},
+ {"key":"XEN_MEDIA_TIMEOUT","flag":"--media-timeout","group":"model_network","kind":"real","default":"30","bounds":{"lo":0,"hi":600,"lo_open":true,"choices":["5","30","120"]},"delivery":"flag","needs":["vision"],"output":"same","hidden":false,"file":"model"},
+@@ -197,8 +198,8 @@
+ {"key":"XEN_STEERING","flag":"--steering","group":"adapters","kind":"path","default":"","bounds":{"empty_ok":true},"delivery":"flag","needs":["arch_listed"],"output":"numerics","hidden":false,"path":"file"}
+ ],
+ "applies": {
+-"qwen38": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_VISION","XEN_VISION_MAX_PIXELS","XEN_VISION_IMAGES","XEN_MEDIA_URLS","XEN_MEDIA_DOMAINS","XEN_VISION_FFMPEG","XEN_VIDEO_MAX_PIXELS","XEN_VIDEO_FPS","XEN_MEDIA_TIMEOUT","XEN_SLOTS","XEN_CONTEXT","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_Q38_TP","XEN_Q38_CARD","XEN_KV_POOL_TOKENS","XEN_KV","XEN_KV_V4_CENTRE","XEN_KV_SPLIT","XEN_HOT","XEN_RESERVE","XEN_HOT_RANK","XEN_MOE_CPU","XEN_MOE_CPU_THREADS","XEN_MOE_CPU_CORES","XEN_MOE_CPU_PCT","XEN_MOE_CPU_MIN_ROWS","XEN_MOE_CPU_MIN_COLD","XEN_MOE_CPU_TIMEOUT_MS","XEN_KV_LEND","XEN_KV_LEND_KEEP","XEN_KV_LEND_PARK_S","XEN_KV_LEND_PRESSURE","XEN_KV_LEND_GRACE_S","XEN_EXPERT_EXCHANGE","XEN_EXPERT_CACHE","XEN_EXPERT_CACHE_KEEP","XEN_MTP","XEN_DRAFTER_MODEL","XEN_DRAFTER_FEATURE","XEN_DRAFTER_MTP_FROM","XEN_DRAFTER_DEFER","XEN_DRAFTER_CUT","XEN_DRAFTER_TREE","XEN_DRAFTER_TREE_SEQS","XEN_STEP_ROWS","XEN_DRAFTER_INT4","XEN_DRAFT_VOCAB","XEN_ADAPTIVE_DEPTH","XEN_UNEQUAL_SEGMENTS","XEN_LOOKUP","XEN_LOOKUP_DEEP","XEN_JUMP_FORWARD","XEN_GRAMMAR_DRAFT_PICK","XEN_CONF_ROWS","XEN_MTP_DEPTH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFILL_COLD_STAGE","XEN_PREFILL_FETCH","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_PREFILL_MOE","XEN_PREFILL_DENSE","XEN_DECODE_MOE","XEN_GDN_W4","XEN_PREFILL_WIRE","XEN_TP_SPLIT","XEN_YARN_TIERS","XEN_PREFILL_W4","XEN_PREFILL_GEMM","XEN_LM_HEAD","XEN_GRAPHS","XEN_PREFILL_GRAPHS","XEN_PREFILL_OWNER_ROWS","XEN_PLE_READ_AHEAD","XEN_PLE_DIR","XEN_PLE_RAM","XEN_QSA_PREFILL","XEN_QSA_PREFILL_ROWS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_VISION_PROFILE","XEN_PF_PROFILE","XEN_QSA_PF_TILES","XEN_DEC_PROFILE","XEN_MOE_DEC_KS","XEN_HC_DEC_KS","XEN_GDN_DEC_KS","XEN_EXPERT_STATS","XEN_GRAMMAR_DRAFT_LOG","XEN_DRAFT_GRAPHS","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_DENSE_ONEDNN_LOG","XEN_PF_DENSE_ONEDNN_SLOTS","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_PF_DENSE_ONEDNN","XEN_LAUNCH_FORMS","XEN_STEERING"],
+-"qwen35": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_VISION","XEN_VISION_MAX_PIXELS","XEN_VISION_IMAGES","XEN_MEDIA_URLS","XEN_MEDIA_DOMAINS","XEN_VISION_FFMPEG","XEN_VIDEO_MAX_PIXELS","XEN_VIDEO_FPS","XEN_MEDIA_TIMEOUT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_KV_LEND","XEN_KV_LEND_KEEP","XEN_DRAFTER","XEN_DRAFTER_MODEL","XEN_DRAFTER_MTP_FROM","XEN_DRAFTER_DEFER","XEN_DRAFTER_CUT","XEN_DRAFTER_TREE","XEN_DRAFTER_TREE_SEQS","XEN_DRAFTER_TREE_NOISE","XEN_STEP_ROWS","XEN_SEG_ROWS","XEN_DRAFT_DEPTHS","XEN_DRAFTER_WIDE","XEN_DRAFTER_INT4","XEN_DRAFTER_TREE_WIDE","XEN_DRAFT_VOCAB","XEN_DRAFT_HEAD","XEN_ADAPTIVE_DEPTH","XEN_UNEQUAL_SEGMENTS","XEN_LOOKUP","XEN_LOOKUP_DEEP","XEN_JUMP_FORWARD","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFILL_MERGE","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_TP_SPLIT","XEN_YARN_TIERS","XEN_W4_ITEMS","XEN_ATTN_SELECT","XEN_SELECT_HEADS","XEN_PREFILL_SELECT","XEN_DECODE_W4","XEN_DECODE_ATTN","XEN_PREFILL_ATTN","XEN_PREFILL_W4","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_PREFILL_SHORT","XEN_PREFILL_GEMM","XEN_PREFILL_GEMM_ROWS","XEN_PREFILL_A8_BODY","XEN_PREFILL_A8_KEEP","XEN_LM_HEAD","XEN_LM_HEAD_TILES","XEN_STEP_GRAPHS","XEN_TRAINED_QSA_DELTA_DIR","XEN_TRAINED_QSA_TILED_SCORE","XEN_TRAINED_QSA_POOL_FP16","XEN_TRAINED_QSA_TREE","XEN_QSA_XMX_SCORE","XEN_QSA_GATHER","XEN_QSA_RESIDENT_SNAPSHOTS","XEN_QSA_RESIDENT_FORK_COPY","XEN_QSA_RESIDENT_KEEP","XEN_QSA_TRACK_SHORT","XEN_TRAINED_QSA_DECODE_MIN_POS","XEN_TRAINED_QSA_PREFILL_XMX","XEN_TRAINED_QSA_PREFILL_MIN_POS","XEN_TRAINED_QSA_PREFILL_4SLOT_SINGLE_SEG","XEN_TRAINED_QSA_PREFILL_MERGED","XEN_PF_SUBTILE_SKIP","XEN_TRAINED_QSA_SHARE_SCRATCH","XEN_TRAINED_QSA_STREAM_PROJECTION","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_VISION_PROFILE","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_QSA_TRIAL_ROUTE_LOG","XEN_QSA_PACK_CHECK","XEN_QSA_SCORE_CHECK","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS","XEN_LORA_ADAPTER"],
++"qwen38": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_VISION","XEN_VISION_MAX_PIXELS","XEN_VISION_IMAGES","XEN_MEDIA_URLS","XEN_MEDIA_DOMAINS","XEN_VISION_FFMPEG","XEN_AUDIO","XEN_VIDEO_MAX_PIXELS","XEN_VIDEO_FPS","XEN_MEDIA_TIMEOUT","XEN_SLOTS","XEN_CONTEXT","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_Q38_TP","XEN_Q38_CARD","XEN_KV_POOL_TOKENS","XEN_KV","XEN_KV_V4_CENTRE","XEN_KV_SPLIT","XEN_HOT","XEN_RESERVE","XEN_HOT_RANK","XEN_MOE_CPU","XEN_MOE_CPU_THREADS","XEN_MOE_CPU_CORES","XEN_MOE_CPU_PCT","XEN_MOE_CPU_MIN_ROWS","XEN_MOE_CPU_MIN_COLD","XEN_MOE_CPU_TIMEOUT_MS","XEN_KV_LEND","XEN_KV_LEND_KEEP","XEN_KV_LEND_PARK_S","XEN_KV_LEND_PRESSURE","XEN_KV_LEND_GRACE_S","XEN_EXPERT_EXCHANGE","XEN_EXPERT_CACHE","XEN_EXPERT_CACHE_KEEP","XEN_MTP","XEN_DRAFTER_MODEL","XEN_DRAFTER_FEATURE","XEN_DRAFTER_MTP_FROM","XEN_DRAFTER_DEFER","XEN_DRAFTER_CUT","XEN_DRAFTER_TREE","XEN_DRAFTER_TREE_SEQS","XEN_STEP_ROWS","XEN_DRAFTER_INT4","XEN_DRAFT_VOCAB","XEN_ADAPTIVE_DEPTH","XEN_UNEQUAL_SEGMENTS","XEN_LOOKUP","XEN_LOOKUP_DEEP","XEN_JUMP_FORWARD","XEN_GRAMMAR_DRAFT_PICK","XEN_CONF_ROWS","XEN_MTP_DEPTH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFILL_COLD_STAGE","XEN_PREFILL_FETCH","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_PREFILL_MOE","XEN_PREFILL_DENSE","XEN_DECODE_MOE","XEN_GDN_W4","XEN_PREFILL_WIRE","XEN_TP_SPLIT","XEN_YARN_TIERS","XEN_PREFILL_W4","XEN_PREFILL_GEMM","XEN_LM_HEAD","XEN_GRAPHS","XEN_PREFILL_GRAPHS","XEN_PREFILL_OWNER_ROWS","XEN_PLE_READ_AHEAD","XEN_PLE_DIR","XEN_PLE_RAM","XEN_QSA_PREFILL","XEN_QSA_PREFILL_ROWS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_VISION_PROFILE","XEN_PF_PROFILE","XEN_QSA_PF_TILES","XEN_DEC_PROFILE","XEN_MOE_DEC_KS","XEN_HC_DEC_KS","XEN_GDN_DEC_KS","XEN_EXPERT_STATS","XEN_GRAMMAR_DRAFT_LOG","XEN_DRAFT_GRAPHS","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_DENSE_ONEDNN_LOG","XEN_PF_DENSE_ONEDNN_SLOTS","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_PF_DENSE_ONEDNN","XEN_LAUNCH_FORMS","XEN_STEERING"],
++"qwen35": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_VISION","XEN_VISION_MAX_PIXELS","XEN_VISION_IMAGES","XEN_MEDIA_URLS","XEN_MEDIA_DOMAINS","XEN_VISION_FFMPEG","XEN_AUDIO","XEN_VIDEO_MAX_PIXELS","XEN_VIDEO_FPS","XEN_MEDIA_TIMEOUT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_KV_LEND","XEN_KV_LEND_KEEP","XEN_DRAFTER","XEN_DRAFTER_MODEL","XEN_DRAFTER_MTP_FROM","XEN_DRAFTER_DEFER","XEN_DRAFTER_CUT","XEN_DRAFTER_TREE","XEN_DRAFTER_TREE_SEQS","XEN_DRAFTER_TREE_NOISE","XEN_STEP_ROWS","XEN_SEG_ROWS","XEN_DRAFT_DEPTHS","XEN_DRAFTER_WIDE","XEN_DRAFTER_INT4","XEN_DRAFTER_TREE_WIDE","XEN_DRAFT_VOCAB","XEN_DRAFT_HEAD","XEN_ADAPTIVE_DEPTH","XEN_UNEQUAL_SEGMENTS","XEN_LOOKUP","XEN_LOOKUP_DEEP","XEN_JUMP_FORWARD","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFILL_MERGE","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_TP_SPLIT","XEN_YARN_TIERS","XEN_W4_ITEMS","XEN_ATTN_SELECT","XEN_SELECT_HEADS","XEN_PREFILL_SELECT","XEN_DECODE_W4","XEN_DECODE_ATTN","XEN_PREFILL_ATTN","XEN_PREFILL_W4","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_PREFILL_SHORT","XEN_PREFILL_GEMM","XEN_PREFILL_GEMM_ROWS","XEN_PREFILL_A8_BODY","XEN_PREFILL_A8_KEEP","XEN_LM_HEAD","XEN_LM_HEAD_TILES","XEN_STEP_GRAPHS","XEN_TRAINED_QSA_DELTA_DIR","XEN_TRAINED_QSA_TILED_SCORE","XEN_TRAINED_QSA_POOL_FP16","XEN_TRAINED_QSA_TREE","XEN_QSA_XMX_SCORE","XEN_QSA_GATHER","XEN_QSA_RESIDENT_SNAPSHOTS","XEN_QSA_RESIDENT_FORK_COPY","XEN_QSA_RESIDENT_KEEP","XEN_QSA_TRACK_SHORT","XEN_TRAINED_QSA_DECODE_MIN_POS","XEN_TRAINED_QSA_PREFILL_XMX","XEN_TRAINED_QSA_PREFILL_MIN_POS","XEN_TRAINED_QSA_PREFILL_4SLOT_SINGLE_SEG","XEN_TRAINED_QSA_PREFILL_MERGED","XEN_PF_SUBTILE_SKIP","XEN_TRAINED_QSA_SHARE_SCRATCH","XEN_TRAINED_QSA_STREAM_PROJECTION","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_VISION_PROFILE","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_QSA_TRIAL_ROUTE_LOG","XEN_QSA_PACK_CHECK","XEN_QSA_SCORE_CHECK","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS","XEN_LORA_ADAPTER"],
+ "llama": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_STEP_ROWS","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_YARN_TIERS","XEN_W4_ITEMS","XEN_PREFILL_ATTN","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_LM_HEAD","XEN_STEP_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS","XEN_LORA_ADAPTER"],
+ "flint": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_DRAFTER","XEN_DRAFTER_MODEL","XEN_DRAFTER_DEFER","XEN_DRAFTER_CUT","XEN_STEP_ROWS","XEN_DRAFT_DEPTHS","XEN_ADAPTIVE_DEPTH","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_W4_ITEMS","XEN_PREFILL_ATTN","XEN_PREFILL_W4","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_GRAPHS","XEN_STEP_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS"],
+ "nemochonk": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_HOT","XEN_RESERVE","XEN_DRAFTER","XEN_STEP_ROWS","XEN_DRAFT_DEPTHS","XEN_DRAFT_HEAD","XEN_MTP_DEPTH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_GDN_W4","XEN_WIRE","XEN_PREFILL_WIRE","XEN_LM_HEAD","XEN_LM_HEAD_TILES","XEN_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_DRAFT_GRAPHS","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS"]
+diff --git a/tests/test_audio.cpp b/tests/test_audio.cpp
+new file mode 100644
+index 0000000..c1858a8
+--- /dev/null
++++ b/tests/test_audio.cpp
+@@ -0,0 +1,104 @@
++// Gate for the audio tower on a card (xenithium/arch/common/audio.hpp) against the Python version's tensors:
++//   xenithium-test-audio ADAPTER_DIR REFERENCE_DIR   (tools/audio/ears_reference.py wrote the second)
++// Every stage's distance from the fp32 reference must stay near what running the reference in bf16 moves it by; a clip cut
++// into parts gives the same bits as whole; a clip in the pool leaves its neighbours' rows alone.
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <string>
++#include <vector>
++
++#include "xenithium/arch/common/audio.hpp"
++#include "xenithium/kernels/encoder/audio.hpp"
++
++namespace {
++namespace a = xenithium::audio;
++using xenithium::Fabric;
++using xenithium::arch::AudioTaps;
++using xenithium::arch::AudioTower;
++using bf16 = xenithium::kernels::vit_bf16;
++int g_checks = 0, g_failures = 0;
++#define CHECK(cond, ...)                                \
++  do {                                                  \
++    ++g_checks;                                         \
++    if (!(cond)) {                                      \
++      ++g_failures;                                     \
++      std::printf("[FAIL] %s:%d ", __FILE__, __LINE__); \
++      std::printf(__VA_ARGS__);                         \
++      std::printf("\n");                                \
++    }                                                   \
++  } while (0)
++
++std::vector<float> floats(const std::string &p) {
++  std::ifstream f(p, std::ios::binary | std::ios::ate);
++  std::vector<float> v(f ? static_cast<size_t>(f.tellg()) / 4 : 0);
++  f.seekg(0);
++  f.read(reinterpret_cast<char *>(v.data()), static_cast<std::streamsize>(v.size() * 4));
++  return v;
++}
++
++double distance(const std::vector<float> &got, const std::vector<float> &want) {
++  if (got.size() != want.size() || want.empty()) return INFINITY;
++  double d = 0, n = 0;
++  for (size_t i = 0; i < want.size(); ++i) d += std::pow(static_cast<double>(got[i]) - want[i], 2), n += static_cast<double>(want[i]) * want[i];
++  return std::sqrt(d / n);
++}
++}  // namespace
++
++int main(int argc, char **argv) {
++  if (argc < 3) return std::printf("[SKIP] audio tower: pass the adapter folder and the reference folder\n"), 0;
++  const auto loader = xenithium::l0::Loader::open();
++  Fabric fab(loader, {0}, false);
++  sycl::queue &q = fab.compute(0);
++  const a::AudioConfig ac = a::AudioConfig::parse(argv[1]);
++  AudioTower tower(fab, ac, argv[1]);
++  std::printf("tower: %.3f GiB\n", static_cast<double>(AudioTower::bytes_on(ac, 0)) / 1073741824.0);
++  constexpr size_t kGuard = 4;  // rows before and after the clip's
++  const size_t width = static_cast<size_t>(ac.out);
++  for (const auto &e : std::filesystem::directory_iterator(argv[2])) {
++    if (e.path().extension() != ".mel") continue;
++    const std::string base = (e.path().parent_path() / e.path().stem()).string(), name = e.path().stem().string();
++    a::AudioInput in;
++    in.mel = floats(e.path().string());
++    in.frames = static_cast<int>(in.mel.size() / a::kMelBins);
++    const size_t rows = static_cast<size_t>(a::audio_tokens(in.frames));
++    const size_t bytes = (rows + 2 * kGuard) * width * 2;
++    auto *pool = static_cast<bf16 *>(fab.alloc(0, bytes));
++    const auto encode = [&](double budget_ms, AudioTaps *taps) {
++      q.memset(pool, 0x5a, bytes).wait();
++      tower.begin(in, {pool + kGuard * width}, taps);
++      while (!tower.advance(budget_ms)) {
++      }
++      std::vector<bf16> host((rows + 2 * kGuard) * width);
++      q.memcpy(host.data(), pool, bytes).wait();
++      return host;
++    };
++    AudioTaps taps;
++    const auto whole = encode(0, &taps), parts = encode(0.01, nullptr);
++    const int cut = tower.last_parts();
++    const auto again = encode(0, nullptr);
++    const std::vector<float> proj(whole.begin() + static_cast<std::ptrdiff_t>(kGuard * width), whole.end() - static_cast<std::ptrdiff_t>(kGuard * width));
++    std::printf("%-16s %5d frames -> %4zu tokens, %6.1f ms;", name.c_str(), in.frames, rows, tower.last_ms());
++    // (stage, what the clip gave, how many times the reference's own bf16 distance it may be)
++    const std::pair<const char *, const std::vector<float> *> stages[] = {{"embed", &taps.embed}, {"layer0", &taps.layer0}, {"enc", &taps.enc}, {"proj", &proj}};
++    for (const auto &[stage, got] : stages) {
++      const auto want = floats(base + "." + stage);
++      const double d = distance(*got, want), yard = distance(floats(base + "." + stage + "_bf16"), want);
++      std::printf(" %s %.4f (bf16 reference %.4f)", stage, d, yard);
++      CHECK(d < 1.5 * yard, "%s: %s is %.4f from the reference, its bf16 run %.4f", name.c_str(), stage, d, yard);
++    }
++    std::printf("\n");
++    const auto same = [](const std::vector<bf16> &x, const std::vector<bf16> &y) { return std::memcmp(x.data(), y.data(), x.size() * 2) == 0; };
++    CHECK(cut > 1 && same(whole, parts), "%s: cut into %d parts it gives other bits", name.c_str(), cut);
++    CHECK(same(whole, again), "%s: a second encode gives other bits", name.c_str());
++    const auto *raw = reinterpret_cast<const uint16_t *>(whole.data());
++    const auto untouched = [&](size_t from) { return std::all_of(raw + from, raw + from + kGuard * width, [](uint16_t v) { return v == 0x5a5a; }); };
++    CHECK(untouched(0) && untouched((kGuard + rows) * width), "%s: rows beside the clip's were written", name.c_str());
++    fab.release(pool);
++  }
++  std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
++  return g_failures ? 1 : 0;
++}
+diff --git a/tests/test_audio_host.cpp b/tests/test_audio_host.cpp
+new file mode 100644
+index 0000000..790f31e
+--- /dev/null
++++ b/tests/test_audio_host.cpp
+@@ -0,0 +1,88 @@
++// Gate for audio input's host side (xenithium/audio/audio.hpp): the token count, the log-mel's basics on made-up sound,
++// the content key, and with a directory of reference tensors (tools/audio/ears_reference.py; first argument or
++// XEN_AUDIO_REF) every clip's features against the Python extractor's. No audio is in the repository.
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <filesystem>
++#include <fstream>
++#include <numbers>
++#include <string>
++#include <vector>
++
++#include "xenithium/audio/audio.hpp"
++
++namespace {
++namespace a = xenithium::audio;
++int g_checks = 0, g_failures = 0;
++#define CHECK(cond, ...)                                \
++  do {                                                  \
++    ++g_checks;                                         \
++    if (!(cond)) {                                      \
++      ++g_failures;                                     \
++      std::printf("[FAIL] %s:%d ", __FILE__, __LINE__); \
++      std::printf(__VA_ARGS__);                         \
++      std::printf("\n");                                \
++    }                                                   \
++  } while (0)
++
++std::vector<float> floats(const std::filesystem::path &p) {
++  std::ifstream f(p, std::ios::binary | std::ios::ate);
++  std::vector<float> v(f ? static_cast<size_t>(f.tellg()) / 4 : 0);
++  f.seekg(0);
++  f.read(reinterpret_cast<char *>(v.data()), static_cast<std::streamsize>(v.size() * 4));
++  return v;
++}
++
++std::vector<float> tone(double hz, int samples) {
++  std::vector<float> v(static_cast<size_t>(samples));
++  for (size_t i = 0; i < v.size(); ++i) v[i] = static_cast<float>(0.5 * std::sin(2 * std::numbers::pi * hz * static_cast<double>(i) / a::kSampleRate));
++  return v;
++}
++}  // namespace
++
++int main(int argc, char **argv) {
++  CHECK(a::audio_tokens(400) == 52 && a::audio_tokens(1422) == 185 && a::audio_tokens(73) == 10 && a::audio_tokens(1) == 1 && a::audio_tokens(60000) == 7800,
++        "token counts");
++  std::string err;
++  a::AudioInput in, low, one;
++  CHECK(!a::log_mel(tone(440, a::kMinSamples - 1), in, err) && !err.empty(), "a clip under the transform's mirror is refused");
++  CHECK(a::log_mel(tone(440, a::kMinSamples), in, err) && in.frames == 1, "the shortest clip gives one frame (%d)", in.frames);
++  CHECK(a::log_mel(tone(3000, 16000), in, err) && in.frames == 100 && in.mel.size() == 100 * a::kMelBins, "a second gives 100 frames (%d)", in.frames);
++  CHECK(a::log_mel(tone(300, 16000), low, err), "a low tone");
++  const auto peak = [](const a::AudioInput &x) {
++    int best = 0;
++    for (int m = 0; m < a::kMelBins; ++m)
++      if (x.mel[static_cast<size_t>(m * x.frames + 50)] > x.mel[static_cast<size_t>(best * x.frames + 50)]) best = m;
++    return best;
++  };
++  CHECK(peak(low) < peak(in), "a higher tone peaks in a higher bin (%d, %d)", peak(low), peak(in));
++  xenithium::util::Workers alone(1);
++  CHECK(a::log_mel(tone(3000, 16000), one, err, alone) && one.mel == in.mel, "one thread and several give the same bits");
++  CHECK(a::content_hash(one) == a::content_hash(in) && a::content_hash(low) != a::content_hash(in), "the key follows the sound");
++
++  const char *env = std::getenv("XEN_AUDIO_REF");
++  const std::string dir = argc > 1 ? argv[1] : env ? env : "";
++  int clips = 0;
++  if (!dir.empty())
++    for (const auto &e : std::filesystem::directory_iterator(dir)) {
++      if (e.path().extension() != ".pcm") continue;
++      ++clips;
++      const std::vector<float> pcm = floats(e.path()), want = floats(std::filesystem::path(e.path()).replace_extension(".mel"));
++      const std::string name = e.path().stem().string();
++      a::AudioInput got;
++      CHECK(a::log_mel(pcm, got, err), "%s: %s", name.c_str(), err.c_str());
++      CHECK(got.mel.size() == want.size(), "%s: %zu values, the reference has %zu", name.c_str(), got.mel.size(), want.size());
++      if (got.mel.size() != want.size()) continue;
++      double worst = 0, sum = 0;
++      for (size_t i = 0; i < want.size(); ++i) {
++        const double d = std::fabs(static_cast<double>(got.mel[i]) - want[i]);
++        worst = std::max(worst, d), sum += d;
++      }
++      std::printf("%s: %d frames, mel differs from the reference by %.2e on average, %.2e at most\n", name.c_str(), got.frames, sum / static_cast<double>(want.size()), worst);
++      CHECK(worst < 2e-3 && sum / static_cast<double>(want.size()) < 1e-5, "%s: the features are not the reference's", name.c_str());
++    }
++  if (clips == 0) std::printf("[SKIP] reference clips: pass the directory ears_reference.py wrote (or XEN_AUDIO_REF)\n");
++  std::printf("%s: %d checks, %d failures\n", g_failures ? "FAIL" : "PASS", g_checks, g_failures);
++  return g_failures ? 1 : 0;
++}
+diff --git a/tests/test_server.cpp b/tests/test_server.cpp
+index 17bef47..24374b1 100644
+--- a/tests/test_server.cpp
++++ b/tests/test_server.cpp
+@@ -110,8 +110,9 @@ std::string byte_char(int b) {  // the GPT-2 byte-level mapping, as UTF-8
+ }
+ 
+ const char *kAdded[] = {"<|im_end|>", "<|endoftext|>", "<think>", "</think>", "<tool_call>", "</tool_call>", "<|im_start|>",
+-                        "<|vision_start|>", "<|image_pad|>", "<|vision_end|>", "<|video_pad|>"};  // the image and video placeholders
+-constexpr int kVocab = 256 + 11;
++                        "<|vision_start|>", "<|image_pad|>", "<|vision_end|>", "<|video_pad|>",  // the image and video placeholders
++                        "<|audio_start|>", "<|audio_pad|>", "<|audio_end|>"};
++constexpr int kVocab = 256 + 14;
+ 
+ // think_special: <think>, </think>, <tool_call> and </tool_call> are special tokens, as in a qwen4 checkpoint.
+ std::string write_tokenizer_dir(bool think_special = false) {
+@@ -4947,6 +4948,95 @@ struct FakeMedia final : xenithium::server::MediaHook {
+   int32_t vision_end() const override { return ve; }
+ };
+ 
++// Audio parts on qwen4: each clip's ids stand between its <|audio_start|> and <|audio_end|>, in order and beside an image;
++// the forms clients send; what is refused, and how, with audio on and off.
++struct FakeEars final : xenithium::server::MediaHook {
++  FakeMedia images;
++  int32_t apad = -1;
++  std::vector<std::string> heard;  // the clips' bytes, in order
++  bool add_image(const xenithium::util::Image &img, const xenithium::util::ImageHostMs &h, Tokens &out, int &status, std::string &err) override {
++    return images.add_image(img, h, out, status, err);
++  }
++  bool add_audio(const std::string &bytes, std::chrono::steady_clock::time_point, Tokens &out, int &status, std::string &err) override {
++    if (bytes == "busy") return status = 503, err = "the server's image rows are all held", false;
++    if (bytes == "junk") return status = 400, err = "not readable audio", false;
++    heard.push_back(bytes);
++    out.base = 500000 + 1000 * static_cast<int64_t>(heard.size()), out.count = 3;
++    out.lease = std::make_shared<int>(0);
++    return true;
++  }
++  int32_t audio_token() const override { return apad; }
++  int32_t image_token() const override { return images.pad; }
++  int64_t max_pixels() const override { return images.max_pixels(); }
++};
++
++void test_audio_parts(const std::string &tokdir) {
++  text::Tokenizer tok;
++  std::string err;
++  if (!tok.load(tokdir, err)) return;
++  core::StubConfig sc;
++  sc.model.name = "test-model";
++  sc.model.max_model_len = 8192;
++  sc.script = tok.encode("A bell.");
++  sc.eos_ids = {tok.token_id("<|im_end|>")};
++  sc.slots = 2;
++  const auto part = [](const std::string &bytes) {
++    return "{\"type\":\"input_audio\",\"input_audio\":{\"data\":\"" + xenithium::util::base64_encode(bytes) + "\",\"format\":\"wav\"}}";
++  };
++  const auto body = [](const std::string &content, const std::string &role = "user") {
++    return "{\"messages\":[{\"role\":\"" + role + "\",\"content\":[" + content + "]},{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":4}";
++  };
++  const int32_t start = tok.token_id("<|audio_start|>"), pad = tok.token_id("<|audio_pad|>"), end = tok.token_id("<|audio_end|>");
++  const auto status_of = [&](const std::string &base, const std::string &b) {
++    int st = 0;
++    post(base + "/v1/chat/completions", b, &st);
++    return st;
++  };
++  for (const char *format : {"qwen4", "qwen38"}) {
++    const bool takes = std::string(format) == "qwen4";
++    const auto chat = text::open_chat_format(format);
++    core::StubEngine stub(sc);
++    RecEngine rec(stub);
++    FakeEars ears;
++    ears.apad = pad, ears.images.pad = tok.token_id("<|image_pad|>");
++    Running r;
++    start_server(r, rec, tok, chat.get(), 0, {}, 2, &ears, kVocab);
++    if (!takes) {
++      expect(status_of(r.base, body(part("one"))) == 400 && ears.heard.empty(), "server: a chat format without audio parts refuses them (400)");
++      continue;
++    }
++    std::ifstream f(std::string(XENITHIUM_SOURCE_DIR) + "/tests/data/vision/c_rgb.png", std::ios::binary);
++    std::stringstream png;
++    png << f.rdbuf();
++    const std::string image = "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64," + xenithium::util::base64_encode(png.str()) + "\"}}";
++    const std::string url = "{\"type\":\"audio_url\",\"audio_url\":{\"url\":\"data:audio/wav;base64," + xenithium::util::base64_encode("two") + "\"}}";
++    const int st = status_of(r.base, body(part("one") + "," + image + ",{\"type\":\"text\",\"text\":\"quoted <|audio_pad|>\"}," + url));
++    std::vector<int32_t> got;
++    {
++      std::lock_guard<std::mutex> lk(rec.mu);
++      if (!rec.got.empty()) got = rec.got.back().first;
++    }
++    int found = 0;
++    for (size_t i = 0; i + 4 < got.size(); ++i)
++      if (got[i] == start && got[i + 4] == end) {
++        ++found;
++        for (int k = 0; k < 3; ++k) found -= got[i + 1 + static_cast<size_t>(k)] != 500000 + 1000 * found + k ? 100 : 0;
++      }
++    const bool order = ears.heard == std::vector<std::string>{"one", "two"} && ears.images.sizes.size() == 1;
++    expect(st == 200 && found == 2 && order && std::ranges::count(got, pad) == 0,
++           "server: input_audio, an image and audio_url in one message: each clip's ids between its audio markers, in order; quoted text stays text (" +
++               std::to_string(st) + ", " + std::to_string(found) + ")");
++    const int junk = status_of(r.base, body(part("junk"))), busy = status_of(r.base, body(part("busy"))), sys = status_of(r.base, body(part("one"), "system")),
++              none = status_of(r.base, body("{\"type\":\"input_audio\",\"input_audio\":{\"format\":\"wav\"}}")),
++              bad = status_of(r.base, body("{\"type\":\"input_audio\",\"input_audio\":{\"data\":\"@@\"}}"));
++    expect(junk == 400 && busy == 503 && sys == 400 && none == 400 && bad == 400,
++           "server: unreadable audio 400, no room 503, audio in a system message 400, no data 400, bad base64 400 (" + std::to_string(junk) + " " +
++               std::to_string(busy) + " " + std::to_string(sys) + " " + std::to_string(none) + " " + std::to_string(bad) + ")");
++    ears.apad = -1;
++    expect(status_of(r.base, body(part("one"))) == 400, "server: audio parts with audio off get 400");
++  }
++}
++
+ // A message that quotes a placeholder's text (a pasted chat log, engine source) next to a real image: the quote is read
+ // as text, the image fills the template's placeholder; a request without media keeps the tokenizer's plain encoding.
+ template <class Body>
+@@ -9263,6 +9353,7 @@ int main() {
+   test_prefix_mark(dir, "qwen4");
+   test_context_error(dir);
+   test_images(dir);
++  test_audio_parts(dir);
+   test_media_lane(dir);
+   test_responses(dir);
+   test_responses_tools(dir);
+diff --git a/tools/audio/ears_reference.py b/tools/audio/ears_reference.py
+new file mode 100644
+index 0000000..089d3aa
+--- /dev/null
++++ b/tools/audio/ears_reference.py
+@@ -0,0 +1,64 @@
++"""Reference tensors for the C++ ears (src/audio): every stage of the Python version on a few clips.
++
++Runs on the CPU with the transformers classes the projector was trained with:
++  python ears_reference.py ADAPTER_DIR OUT_DIR clip.flac [clip.wav ...] [name=clip.flac:SECONDS]
++Per clip, raw little-endian files OUT_DIR/<name>.<stage>:
++  pcm (f32, 16 kHz mono)  mel (f32 [128][frames])  embed (f32 [tokens][1280], the conv front end)
++  layer0 (f32 [tokens][1280])  enc (f32 [tokens][2048])  proj (f32 [tokens][2048])
++  enc_bf16, proj_bf16: the encoder run in bf16 as the seats run it (the yardstick for what rounding alone moves)
++and OUT_DIR/<name>.json with the shapes.
++"""
++import json, os, subprocess, sys, time
++from pathlib import Path
++import numpy as np, torch, torch.nn.functional as F
++from safetensors.torch import load_file
++from transformers import WhisperFeatureExtractor
++from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import Qwen3OmniMoeAudioEncoderConfig
++from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import Qwen3OmniMoeAudioEncoder
++
++torch.set_num_threads(int(os.environ.get("THREADS", "6")))
++adapter, out = Path(sys.argv[1]), Path(sys.argv[2]); out.mkdir(parents=True, exist_ok=True)
++cfg = json.loads((adapter / "config.json").read_text())
++w = load_file(str(adapter / "model.safetensors"))
++P = {k[len("audio_projector."):]: v for k, v in w.items() if k.startswith("audio_projector.")}
++def tower(dtype):
++    c = Qwen3OmniMoeAudioEncoderConfig(**{k: v for k, v in cfg["audio_config"].items() if k != "model_type"})
++    with torch.device("meta"): m = Qwen3OmniMoeAudioEncoder(c)
++    m.load_state_dict({k[len("audio_tower."):]: v.to(dtype) for k, v in w.items() if k.startswith("audio_tower.")}, strict=False, assign=True)
++    m.positional_embedding = type(m.positional_embedding)(c.max_source_positions, c.d_model)
++    left = [n for n, t in list(m.named_parameters()) + list(m.named_buffers()) if t.is_meta]
++    assert not left, left
++    return m.eval()
++def project(x):
++    x = F.layer_norm(x.float(), (x.shape[-1],), P["norm.weight"], P["norm.bias"], 1e-5)
++    return F.linear(F.gelu(F.linear(x, P["fc1.weight"], P["fc1.bias"])), P["fc2.weight"], P["fc2.bias"])
++def save(name, stage, t): np.asarray(t, dtype=np.float32).tofile(out / f"{name}.{stage}")
++fe = WhisperFeatureExtractor.from_pretrained(adapter)
++towers = {"": tower(torch.float32), "_bf16": tower(torch.bfloat16)}
++for arg in sys.argv[3:]:
++    name, _, spec = arg.rpartition("=")
++    path, _, cut = spec.partition(":")
++    name = name or Path(path).stem
++    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-ac", "1", "-ar", "16000", "-f", "f32le", "-"], stdout=subprocess.PIPE, check=True).stdout
++    wav = np.frombuffer(raw, dtype=np.float32).copy()
++    if cut: wav = wav[: int(float(cut) * 16000)]
++    mel = fe(wav, sampling_rate=16000, return_tensors="np", padding="do_not_pad", truncation=False)["input_features"][0]
++    save(name, "pcm", wav); save(name, "mel", mel)
++    info = {"samples": len(wav), "frames": mel.shape[1]}
++    for tag, m in towers.items():
++        got = {}
++        hooks = [m.layers[0].register_forward_pre_hook(lambda _m, a, k: got.__setitem__("embed", (a[0] if a else k["hidden_states"]).detach().clone()), with_kwargs=True),
++                 m.layers[0].register_forward_hook(lambda _m, a, o: got.__setitem__("layer0", (o[0] if isinstance(o, tuple) else o).detach().clone()))]
++        t0 = time.time()
++        with torch.no_grad():
++            enc = m(torch.from_numpy(mel).to(next(m.parameters()).dtype), feature_lens=torch.tensor([mel.shape[1]])).last_hidden_state
++            prj = project(enc)
++        for h in hooks: h.remove()
++        save(name, "enc" + tag, enc.float()); save(name, "proj" + tag, prj)
++        save(name, "embed" + tag, got["embed"].float().reshape(-1, 1280)); save(name, "layer0" + tag, got["layer0"].float().reshape(-1, 1280))
++        info["tokens"] = enc.shape[0]
++        info["seconds" + (tag or "_f32")] = round(time.time() - t0, 1)
++    r = lambda s: np.fromfile(out / f"{name}.{s}", dtype=np.float32)
++    rel = lambda s: float(np.linalg.norm(r(s + "_bf16") - r(s)) / np.linalg.norm(r(s)))
++    info["bf16_vs_f32"] = {s: round(rel(s), 5) for s in ("embed", "layer0", "enc", "proj")}
++    (out / f"{name}.json").write_text(json.dumps(info)); print(name, info, flush=True)

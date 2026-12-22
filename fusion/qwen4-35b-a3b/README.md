@@ -28,15 +28,25 @@ Speeds are tokens per second after the first token.
 
 ## Quick start
 
-The steps are in [docs/RECIPE.md](docs/RECIPE.md): fetch Xenithium at the pinned commit, apply seven patches, build the image, download the model and the
-drafter, start the server.
+In this recipe's folder:
+
+```bash
+scripts/fetch.sh            # Xenithium from its author, at the pinned commit
+scripts/apply_patches.sh    # our patches, in order
+scripts/build.sh            # the Docker image; runs the CPU tests
+cp serve/qwen4.env.example serve/qwen4.env
+MODEL=/path/to/checkpoint DRAFTER=/path/to/drafter serve/serve-qwen4.sh
+```
+
+[docs/RECIPE.md](docs/RECIPE.md) explains each step and the downloads.
 
 ## What you need
 
 - one Arc Pro B70 (32 GB); see the [hardware checklist](../../docs/hardware.md)
 - Linux with the `xe` kernel driver. We run kernel 6.18; Xenithium asks for 7.0 or newer
 - Docker
-- 64 GB of RAM is what we tested; less is untested
+- 64 GB of RAM is what we use; less is untested
+- for the build, about 32 GB of free memory, or fewer jobs (`JOBS=3 LINK_JOBS=2 scripts/build.sh`)
 
 ## The config
 
@@ -55,6 +65,9 @@ drafter, start the server.
 | path | what it is |
 |---|---|
 | `docs/` | the recipe, the results and the pitfalls |
+| `patches/` | eight patches for the pinned commit, with Xenithium's `LICENSE` and `NOTICE`; the message at the top of each says what it changes |
+| `scripts/` | fetch, apply, build |
+| `serve/` | the launcher and its settings |
 
 ## Credits
 
@@ -67,4 +80,4 @@ drafter, start the server.
 
 ## License
 
-The patches are Apache-2.0, as Xenithium. The text is MIT.
+The patches change Xenithium and are Apache-2.0, as it is: [LICENSE](patches/LICENSE), [NOTICE](patches/NOTICE). The scripts and the text are MIT.

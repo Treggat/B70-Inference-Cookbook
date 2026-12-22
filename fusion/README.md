@@ -5,7 +5,7 @@
 Fusion is [Xenithium](https://github.com/Niluthon/xenithium) by Niluthon, plus our patches. You download Xenithium from its author, apply the patches in the
 recipe's folder, and build.
 
-> **Preview.** The patches, scripts and measurements are not in this chapter yet. The pages show where they go.
+> **Preview.** The patches and scripts are here. The measurements are not.
 
 ## Who made what
 
@@ -18,11 +18,12 @@ and OpenAI-compatible API.
 |---|---|
 | 1. n-gram table scale | loads the FP8 n-gram table as the public checkpoint stores it |
 | 2. 4-bit drafter | the draft model's matrices in 4 bits, for less memory traffic per draft |
-| 3. long chats | a chat that does not fit on the card is moved whole to RAM, or to a drive, and comes back without being read again |
-| 4. many pictures | pictures already read wait in RAM, so one chat can hold more of them than the card has room for |
-| 5. audio input | speech and sound through a Qwen3-Omni encoder and a trained adapter; off by default, and our adapter is not published |
+| 3. audio input | speech and sound through a Qwen3-Omni encoder and a trained adapter; off by default, and our adapter is not published |
+| 4. long chats | a chat that does not fit on the card is moved whole to RAM, or to a drive, and comes back without being read again |
+| 5. many pictures | pictures already read wait in RAM, so one chat can hold more of them than the card has room for |
 | 6. effort name | accepts `max` as a reasoning effort |
 | 7. tool calls | a real tool call is told from a quoted one by its token, so a file about tool calls is not cut short |
+| 8. Docker image | builds the image with xgrammar, and makes the number of build jobs a setting |
 
 ## Recipes
 

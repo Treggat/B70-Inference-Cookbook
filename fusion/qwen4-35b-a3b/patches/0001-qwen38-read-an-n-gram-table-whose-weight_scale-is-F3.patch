@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Treggat <taggert2222@gmail.com>
+Date: Tue, 22 Dec 2026 16:36:45 -0700
+Subject: [PATCH 1/8] qwen38: read an n-gram table whose weight_scale is F32
+
+The public FP8 n-gram checkpoint stores the table's scale as F32. It is
+accepted when bf16 holds every value exactly, and refused otherwise.
+
+Co-Authored-By: Claude <claude@treggat.us>
+---
+ src/arch/qwen38/arch.cpp      |  6 +++++-
+ src/arch/qwen38/ple_table.cpp | 13 +++++++++++--
+ 2 files changed, 16 insertions(+), 3 deletions(-)
+
+diff --git a/src/arch/qwen38/arch.cpp b/src/arch/qwen38/arch.cpp
+index b6613e8..4121239 100644
+--- a/src/arch/qwen38/arch.cpp
++++ b/src/arch/qwen38/arch.cpp
+@@ -349,7 +349,11 @@ class Qwen38 final : public model::Arch {
+       if (!fmt) {
+         bad.push_back("PLE table shard_0: " + t0->dtype_str + " rows of this width (want " + ple_formats_read(hd) + ")");
+       } else {
+-        if (*fmt == PleTable::Format::fp8) want(L(pl, "ple.ple_embedding.ngram_embedding.weight_scale"), bf, {1});
++        if (*fmt == PleTable::Format::fp8) {
++          const std::string n = L(pl, "ple.ple_embedding.ngram_embedding.weight_scale");
++          const model::TensorInfo *sc = ck.find(n);
++          want(n, sc && sc->dtype == DType::f32 ? DType::f32 : bf, {1});  // F32: PleTable takes it when bf16 holds it exactly
++        }
+         const DType pdt = t0 ? t0->dtype : DType::f8_e4m3;
+         const int64_t width = t0 ? t0->shape[1] : hd;
+         int64_t rows = 0;
+diff --git a/src/arch/qwen38/ple_table.cpp b/src/arch/qwen38/ple_table.cpp
+index 7115c8b..d03af12 100644
+--- a/src/arch/qwen38/ple_table.cpp
++++ b/src/arch/qwen38/ple_table.cpp
+@@ -66,8 +66,17 @@ PleTable::PleTable(const model::Checkpoint &ck, const Config &cfg, const PleTabl
+   row_bytes_ = ple_row_bytes(fmt_, head_dim_);
+   if (fmt_ == Format::fp8) {
+     const auto sc = read_tensor(ck, E + "weight_scale");
+-    if (ck.at(E + "weight_scale").dtype != model::DType::bf16 || sc.size() != 2) throw std::runtime_error("ple: weight_scale is not one bf16");
+-    std::memcpy(&scale_, sc.data(), 2);
++    const model::DType dt = ck.at(E + "weight_scale").dtype;
++    if (dt == model::DType::bf16 && sc.size() == 2) {
++      std::memcpy(&scale_, sc.data(), 2);
++    } else if (dt == model::DType::f32 && sc.size() == 4) {  // some FP8 PLE exports store it F32: taken when bf16 holds it exactly
++      uint32_t bits = 0;
++      std::memcpy(&bits, sc.data(), 4);
++      if (bits & 0xffffu) throw std::runtime_error("ple: the F32 weight_scale is not exact in bf16");
++      scale_ = static_cast<uint16_t>(bits >> 16);
++    } else {
++      throw std::runtime_error("ple: weight_scale is not one bf16 or F32");
++    }
+     lut_ = kernels::ple_fp8_lut(scale_);
+   }
+ 

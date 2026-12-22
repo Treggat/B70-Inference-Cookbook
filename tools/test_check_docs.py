@@ -45,6 +45,13 @@ class CheckDocs(unittest.TestCase):
     def test_private_name_in_a_patch(self):
         self.expect("local path", {"eng/rec/run.sh": "ls /mnt/user/x\n"})
 
+    def test_patch_context_is_upstreams_but_added_lines_are_ours(self):
+        self.assertEqual(self.check({"docs/x.patch": " see 192.168.1.7\n"})[0], 0)
+        self.expect("private IP address", {"docs/x.patch": "+see 192.168.1.7\n"})
+
+    def test_credit_line_of_a_patch(self):
+        self.assertEqual(self.check({"docs/x.patch": "Co-Authored-By: DSH Local Build <x@example.com>\n"})[0], 0)
+
     def test_our_seat_name(self):
         self.expect("name of our own setup", {"docs/x.md": "load qwen4-exp\n"})
 

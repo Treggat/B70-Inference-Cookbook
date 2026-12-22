@@ -1,0 +1,517 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Treggat <taggert2222@gmail.com>
+Date: Tue, 22 Dec 2026 16:36:45 -0700
+Subject: [PATCH 7/8] qwen4: tool calls are told from quoted ones by their
+ tokens
+
+A file about the tool call format was cut: the parser read the model's
+text, where a quoted </function></tool_call> looks like the call's own.
+<think>, </think>, <tool_call> and </tool_call> are control tokens; the
+model writes its own calls with them and spells the tags it quotes.
+Detokenizer::mark_special marks a control token's text, and
+parser_qwen4.cpp lets only marked tags open or end a call or the
+reasoning. vLLM's Qwen4 parser opens calls by token too.
+
+Co-Authored-By: Claude <claude@treggat.us>
+Co-Authored-By: DSH Local Build <dshlocal@treggat.us>
+---
+ include/xenithium/text/chat.hpp      |  10 ++
+ include/xenithium/text/tokenizer.hpp |   3 +
+ src/CMakeLists.txt                   |   2 +-
+ src/server/server.cpp                |  18 +-
+ src/text/chat/chat_internal.hpp      |   2 +
+ src/text/chat/formats.cpp            |   4 +
+ src/text/chat/parser_qwen4.cpp       | 248 +++++++++++++++++++++++++++
+ src/text/tokenizer.cpp               |   4 +
+ tests/test_chat.cpp                  |  61 +++++++
+ 9 files changed, 350 insertions(+), 2 deletions(-)
+ create mode 100644 src/text/chat/parser_qwen4.cpp
+
+diff --git a/include/xenithium/text/chat.hpp b/include/xenithium/text/chat.hpp
+index d042643..ef8301e 100644
+--- a/include/xenithium/text/chat.hpp
++++ b/include/xenithium/text/chat.hpp
+@@ -67,6 +67,10 @@ struct Delta {
+   int index = 0;
+ };
+ 
++// Marked text: this stands before the text of each control token (Detokenizer::mark_special), so a parser can tell a tag
++// the model gave as a token from the same characters spelled out. U+FDD1, not a character: no text holds it.
++inline constexpr std::string_view kControlMark = "\xEF\xB7\x91";
++
+ // Streaming output parser: fed the detokenized text as it is generated.
+ class OutputParser {
+  public:
+@@ -124,6 +128,12 @@ class ChatFormat {
+   virtual std::unique_ptr<OutputParser> parser(bool thinking, const json::Value *tools) const {
+     return parser(thinking, tools != nullptr);
+   }
++  // The parser of marked text (kControlMark), for a vocabulary where <think>, </think>, <tool_call> and </tool_call> are
++  // control tokens; null: the format has none, and parser() reads plain text.
++  virtual std::unique_ptr<OutputParser> marked_parser(bool thinking, const json::Value *tools) const {
++    (void)thinking, (void)tools;
++    return nullptr;
++  }
+   // tool_choice "none" with tools: the tools are still rendered; calls in the output are
+   // dropped (never returned) and the text around them is content, not stripped.
+   virtual std::unique_ptr<OutputParser> parser_no_tool_calls(bool thinking) const { return parser(thinking, false); }
+diff --git a/include/xenithium/text/tokenizer.hpp b/include/xenithium/text/tokenizer.hpp
+index f856865..00536a1 100644
+--- a/include/xenithium/text/tokenizer.hpp
++++ b/include/xenithium/text/tokenizer.hpp
+@@ -82,6 +82,8 @@ class Detokenizer {
+   // Special tokens decoded as text even with skip_special (an output parser's markup: Qwen4's <think> / </think> /
+   // <tool_call> / </tool_call> are special tokens, Qwen3.5's the same strings are plain added tokens)
+   void keep_special(std::vector<int32_t> ids) { keep_ = std::move(ids); }
++  // Puts `mark` before the text of each of those tokens: the same characters spelled out by other tokens have none.
++  void mark_special(std::string_view mark) { mark_ = mark; }
+   void push(int32_t id);
+   // Appends the text that is final now (keeps an incomplete trailing sequence back).
+   void take(std::string &out);
+@@ -92,6 +94,7 @@ class Detokenizer {
+   const Tokenizer *tok_;
+   bool skip_special_;
+   std::vector<int32_t> keep_;
++  std::string mark_;
+   bool skips(int32_t id) const;
+   std::string pending_;
+   // SentencePiece-style decoding (byte_fallback): the open run of byte tokens, and whether text was released yet
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index a6ccbc2..8f2568a 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -42,7 +42,7 @@ target_link_libraries(xenithium_settings PUBLIC xenithium_util)
+ add_library(xenithium_text STATIC
+   text/tokenizer.cpp text/unicode.cpp text/json_constraint.cpp text/xgrammar_constraint.cpp text/jinja.cpp text/chat_registry.cpp
+   text/chat/request.cpp text/chat/template_qwen38.cpp text/chat/template_nanbeige.cpp text/chat/template_flint.cpp text/chat/template_qwen4.cpp
+-  text/chat/parse_args.cpp text/chat/parser_qwen3.cpp text/chat/parser_glm47.cpp text/chat/formats.cpp)
++  text/chat/parse_args.cpp text/chat/parser_qwen3.cpp text/chat/parser_qwen4.cpp text/chat/parser_glm47.cpp text/chat/formats.cpp)
+ xenithium_host(xenithium_text)
+ target_link_libraries(xenithium_text PUBLIC xenithium_util)
+ if(XENITHIUM_XGRAMMAR)
+diff --git a/src/server/server.cpp b/src/server/server.cpp
+index 75609fb..178bbfc 100644
+--- a/src/server/server.cpp
++++ b/src/server/server.cpp
+@@ -785,6 +785,9 @@ struct Server::Impl final : core::EventSink {
+     for (const char* m : {"<think>", "</think>", "<tool_call>", "</tool_call>",
+                           "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]"})
+       if (const int32_t id = tok.token_id(m); id >= 0 && tok.is_special(id)) parser_markup.push_back(id);
++    tags_are_tokens = true;
++    for (const char* m : {"<think>", "</think>", "<tool_call>", "</tool_call>"})
++      if (const int32_t id = tok.token_id(m); id < 0 || !tok.is_special(id)) tags_are_tokens = false;
+     im_start = tok.token_id("<|im_start|>");
+     if (im_start < 0) im_start = tok.token_id("<|assistant|>");  // role-marker templates (flint): the generation prompt's header
+   }
+@@ -795,6 +798,7 @@ struct Server::Impl final : core::EventSink {
+   SpecCache specs;  // the compiled constraints by kind, start and source
+   std::unique_ptr<GrammarChecker> checker;  // made with xvocab; null: cfg.grammar_check is empty
+   int32_t think_end = -1, think_begin = -1;
++  bool tags_are_tokens = false;  // the four tags of the qwen formats are special tokens (Qwen4)
+   std::vector<int32_t> parser_markup;  // special tokens a chat output parser reads as text (Detokenizer::keep_special)
+   int32_t im_start = -1;  // a chat prompt's last message header (<|im_start|>, flint: <|assistant|>) = the prefix cache's mark
+   core::Histogram prepare_hist;  // loop thread only
+@@ -3098,6 +3102,15 @@ struct Server::Impl final : core::EventSink {
+                      : no_tool_parse ? chat_fmt->parser_no_tool_calls(thinking)
+                                      : chat_fmt->parser(thinking, tools_on ? &gp->tools : nullptr);
+         ch->detok.keep_special(parser_markup);  // the parser reads the markup as text
++        // a stop string that holds a tag is matched on the text, which marks would split
++        const bool plain = !tags_are_tokens || std::any_of(p.stops.begin(), p.stops.end(), [](const std::string& s) {
++          return s.find("tool_call>") != std::string::npos || s.find("think>") != std::string::npos;
++        });
++        if (!plain && !no_tool_parse)
++          if (auto marked = chat_fmt->marked_parser(thinking, !forced && tools_on ? &gp->tools : nullptr)) {
++            ch->parser = std::move(marked);
++            ch->detok.mark_special(text::kControlMark);
++          }
+       }
+       ch->echo_text = p.prompt_text;
+       ch->token_ids = token_ids;
+@@ -3714,7 +3727,10 @@ struct Server::Impl final : core::EventSink {
+ 
+     std::vector<text::Delta> deltas;
+     if (ch.parser) {
+-      if (g.tool_parse_log) ch.raw += out_text;
++      if (g.tool_parse_log) {
++        ch.raw += out_text;
++        for (size_t m; (m = ch.raw.find(text::kControlMark)) != std::string::npos;) ch.raw.erase(m, text::kControlMark.size());
++      }
+       ch.parser->feed(out_text, deltas);
+       if (finishing && !stopped && ev.finish == core::Finish::length) ch.parser->cut();
+       if (finishing) ch.parser->finish(deltas);
+diff --git a/src/text/chat/chat_internal.hpp b/src/text/chat/chat_internal.hpp
+index bc0d062..1d3d7b5 100644
+--- a/src/text/chat/chat_internal.hpp
++++ b/src/text/chat/chat_internal.hpp
+@@ -226,6 +226,8 @@ struct Qwen3ParserOptions {
+ };
+ // The qwen3 reasoning parser + the qwen3_xml tool parser (qwen38, qwen35, llama, qwen4).
+ std::unique_ptr<text::OutputParser> make_qwen3_parser(bool thinking, bool tools, const Value *schemas, const Qwen3ParserOptions &o = {});
++// Qwen4's parser on marked text (text::kControlMark): real tags told from quoted ones by their tokens. tools: null = none.
++std::unique_ptr<text::OutputParser> make_qwen4_parser(bool thinking, const Value *tools);
+ // The GLM-4.7 reasoning + tool-call parsers (flint). suppress: tool_choice "none".
+ std::unique_ptr<text::OutputParser> make_glm47_parser(bool thinking, bool tools, const Value *schemas, bool suppress = false);
+ 
+diff --git a/src/text/chat/formats.cpp b/src/text/chat/formats.cpp
+index 7d5a60b..27cff55 100644
+--- a/src/text/chat/formats.cpp
++++ b/src/text/chat/formats.cpp
+@@ -520,6 +520,9 @@ class Qwen4Chat final : public text::ChatFormat {
+     const bool have = tools && !tools->is_null();
+     return make_qwen3_parser(thinking, have, have ? tools : nullptr, kQwen4Parser);
+   }
++  std::unique_ptr<text::OutputParser> marked_parser(bool thinking, const Value *tools) const override {
++    return make_qwen4_parser(thinking, tools && !tools->is_null() ? tools : nullptr);
++  }
+   std::unique_ptr<text::OutputParser> parser_no_tool_calls(bool thinking) const override {
+     return make_qwen3_parser(thinking, false, nullptr, {.raw_content = true, .args = ToolArgs::qwen4_detector});
+   }
+@@ -922,6 +925,7 @@ class JinjaChat final : public text::ChatFormat {
+   bool effort_levels() const override { return base_->effort_levels(); }
+   std::unique_ptr<text::OutputParser> parser(bool thinking, bool tools) const override { return base_->parser(thinking, tools); }
+   std::unique_ptr<text::OutputParser> parser(bool thinking, const Value *tools) const override { return base_->parser(thinking, tools); }
++  std::unique_ptr<text::OutputParser> marked_parser(bool thinking, const Value *tools) const override { return base_->marked_parser(thinking, tools); }
+   std::unique_ptr<text::OutputParser> parser_no_tool_calls(bool thinking) const override { return base_->parser_no_tool_calls(thinking); }
+   void finish_content(std::string &content, bool tool_markup) const override { base_->finish_content(content, tool_markup); }
+   bool exclude_tools_on_none() const override { return base_->exclude_tools_on_none(); }
+diff --git a/src/text/chat/parser_qwen4.cpp b/src/text/chat/parser_qwen4.cpp
+new file mode 100644
+index 0000000..cb7231e
+--- /dev/null
++++ b/src/text/chat/parser_qwen4.cpp
+@@ -0,0 +1,248 @@
++// Xenithium · Qwen4's output parser on marked text (kControlMark before each control token's text).
++//
++// <think>, </think>, <tool_call> and </tool_call> are single control tokens in Qwen4's vocabulary. The model writes a
++// real call with them and spells a tag it only mentions or quotes, as ordinary text. The checkpoint's own reader goes by
++// the tokens; so does this one, and nothing the model quotes can open a call, end one or end the reasoning. The tags
++// inside a call (<function=, <parameter=, </parameter>, </function>) are text either way: see quoted_masked.
++#include "chat_internal.hpp"
++
++#include <algorithm>
++
++namespace xenithium::text::chat::detail {
++
++namespace {
++
++constexpr std::string_view kMasked = "\xEF\xB7\x90";  // U+FDD0, not a character: no text holds it
++constexpr std::string_view kFunction = "<function=", kFunctionEnd = "</function>", kParameter = "<parameter=", kParameterEnd = "\n</parameter>";
++enum Tag : uint8_t { kThink, kThinkClose, kCall, kCallClose };
++constexpr std::string_view kTags[] = {"<think>", "</think>", "<tool_call>", "</tool_call>"};
++
++void unmask(Value &v) {
++  for (size_t i = v.str.find(kMasked); i != npos; i = v.str.find(kMasked, i + 1)) v.str.replace(i, kMasked.size(), "<");
++  for (auto &x : v.arr) unmask(x);
++  for (auto &kv : v.obj) unmask(kv.second);
++}
++
++const Value *properties_of(const Value *tools, std::string_view name) {
++  if (!tools || !tools->is_array()) return nullptr;
++  for (const auto &t : tools->arr) {
++    const Value *fn = t.is_object() ? t.get_object("function") : nullptr;
++    const std::string *n = fn ? fn->get_string("name") : nullptr;
++    if (!n || *n != name) continue;
++    const Value *p = fn->get_object("parameters");
++    return p ? p->get_object("properties") : nullptr;
++  }
++  return nullptr;
++}
++
++// A call's parameters with every '<' of a value masked, for qwen4_args to read. A value may quote calls, so which
++// "</parameter> <parameter=KEY>" is the call's own is decided here: KEY was not opened before, and it does not stand in a
++// quoted "<function=" that is still open. A quote the value never closes would hide the call's own parameters: then the
++// last one after it that the tool has. The value of the last parameter runs to the last </parameter>.
++std::string quoted_masked(std::string_view a, const Value *props) {
++  size_t at = skip_space(a, 0);
++  if (!starts_with(a.substr(at), kParameter)) return std::string(a);
++  std::vector<std::string> opened;
++  std::string out(a.substr(0, at));
++  while (true) {
++    const size_t key = at + kParameter.size(), gt = a.find(">\n", key);
++    if (gt == npos) return out.append(a.substr(at));
++    opened.emplace_back(a.substr(key, gt - key));
++    const size_t value = gt + 2;
++    size_t end = npos, next = npos, late_end = npos, late_next = npos;
++    bool quote = false;
++    for (size_t p = value - 1; p < a.size(); ++p) {  // (from the line break: a value may be empty)
++      const std::string_view s = a.substr(p);
++      if (starts_with(s, kFunction)) {
++        quote = true;
++        late_end = late_next = npos;
++      } else if (starts_with(s, kFunctionEnd)) {
++        quote = false;
++      } else if (starts_with(s, kParameterEnd)) {
++        const size_t o = skip_space(a, p + kParameterEnd.size());
++        if (!starts_with(a.substr(o), kParameter)) continue;
++        const size_t k = o + kParameter.size(), g = a.find(">\n", k);
++        if (g == npos) continue;
++        const std::string name(a.substr(k, g - k));
++        if (std::find(opened.begin(), opened.end(), name) != opened.end()) continue;
++        if (!quote) {
++          end = p, next = o;
++          break;
++        }
++        if (props && props->get(name)) late_end = p, late_next = o;
++      }
++    }
++    if (end == npos && quote) end = late_end, next = late_next;
++    if (end == npos) {  // the last parameter
++      end = a.rfind(kParameterEnd);
++      if (end == npos || end + 1 < value || !all_space(a.substr(end + kParameterEnd.size()))) end = npos;
++      next = a.size();
++    }
++    out.append(a.substr(at, value - at));
++    const size_t stop = std::min(end, a.size());
++    for (size_t i = value; i < stop; ++i)
++      if (a[i] == '<') out += kMasked;
++      else out += a[i];
++    if (end == npos) return out;
++    if (end < value) out.pop_back();  // an empty value: its line break is the one before </parameter>
++    out.append(a.substr(end, next - end));
++    if (next == a.size()) return out;
++    at = next;
++  }
++}
++
++class Qwen4Parser final : public text::OutputParser {
++ public:
++  Qwen4Parser(bool thinking, const Value *tools) : tools_(tools), state_(thinking ? kReasoning : kContent) {}
++
++  int tool_calls() const override { return calls_; }
++  bool tool_markup() const override { return called_; }
++
++  void feed(std::string_view text, std::vector<text::Delta> &out) override {
++    out_ = &out;
++    buf_ += text;
++    size_t at = 0;
++    while (at < buf_.size()) {
++      const std::string_view rest = std::string_view(buf_).substr(at);
++      const size_t m = rest.find(kControlMark);
++      if (m == npos) {  // a mark that has not come whole waits
++        size_t keep = std::min(rest.size(), kControlMark.size() - 1);
++        while (keep > 0 && !rest.ends_with(kControlMark.substr(0, keep))) --keep;
++        plain(rest.substr(0, rest.size() - keep));
++        at = buf_.size() - keep;
++        break;
++      }
++      plain(rest.substr(0, m));
++      at += m;
++      const std::string_view tag = rest.substr(m + kControlMark.size());
++      const auto *t = std::find_if(std::begin(kTags), std::end(kTags), [&](std::string_view x) { return starts_with(tag, x); });
++      if (t != std::end(kTags)) {
++        at += kControlMark.size() + t->size();
++        control(static_cast<Tag>(t - std::begin(kTags)));
++      } else if (std::any_of(std::begin(kTags), std::end(kTags), [&](std::string_view x) { return starts_with(x, tag); })) {
++        break;  // the tag has not come whole
++      } else {
++        at += kControlMark.size();  // no tag of this parser: its text is text
++      }
++    }
++    buf_.erase(0, at);
++  }
++
++  void finish(std::vector<text::Delta> &out) override {
++    out_ = &out;
++    if (const size_t m = buf_.find(kControlMark); m != npos) buf_.erase(m, kControlMark.size());
++    std::string tail;
++    tail.swap(buf_);
++    plain(tail);
++    if (state_ == kInCall) end_call();  // a call cut off by the end of the reply still counts
++    if (!seen_) {
++      emit_content(held_);
++    } else if (!called_) {  // text after a call survives only if no call announced a name
++      const std::string rest = held_ + (named_ ? std::string() : after_);
++      if (emitted_ || !all_space(rest)) emit_content(rest);
++    }
++    held_.clear();
++    after_.clear();
++  }
++
++ private:
++  enum State : uint8_t { kReasoning, kContent, kInCall };
++
++  void plain(std::string_view t) {
++    if (t.empty()) return;
++    if (state_ == kReasoning) return add(text::Delta::reasoning, t);
++    if (state_ == kInCall) return void(body_ += t);
++    if (seen_) {
++      if (!named_) after_ += t;
++      return;
++    }
++    held_ += t;  // trailing space waits: a call may follow, and content before one is stripped
++    size_t end = held_.size();
++    while (end > 0 && all_space(std::string_view(held_).substr(end - 1))) --end;
++    if (end == 0) return;
++    emit_content(std::string_view(held_).substr(0, end));
++    held_.erase(0, end);
++  }
++
++  void control(Tag t) {
++    switch (t) {
++      case kThink:
++        return;
++      case kThinkClose:
++        if (state_ == kReasoning) state_ = kContent;
++        return;
++      case kCall:  // in the reasoning: its end too. In a call: that one was never closed
++        if (state_ == kInCall) end_call();
++        state_ = kInCall;
++        seen_ = true;
++        body_.clear();
++        return;
++      case kCallClose:
++        if (state_ == kInCall) end_call(), state_ = kContent;
++        return;
++    }
++  }
++
++  void end_call() {
++    std::string body;
++    body.swap(body_);
++    const size_t b = skip_space(body, 0);
++    const std::string_view s = std::string_view(body).substr(b);
++    const size_t gt = s.find('>');
++    if (!starts_with(s, kFunction) || gt == npos) return other_form(body);
++    const std::string name(py_strip(s.substr(kFunction.size(), gt - kFunction.size())));
++    if (name.empty()) return;
++    std::string_view args = s.substr(gt + 1);
++    if (const size_t e = args.rfind(kFunctionEnd); e != npos && all_space(args.substr(e + kFunctionEnd.size()))) args = args.substr(0, e);
++    std::string lf;  // CRLF -> LF, as qwen4_args reads it
++    lf.reserve(args.size());
++    for (size_t i = 0; i < args.size(); ++i)
++      if (!(args[i] == '\r' && i + 1 < args.size() && args[i + 1] == '\n')) lf += args[i];
++    Value v = qwen4_args(quoted_masked(lf, properties_of(tools_, name)), tools_, name);
++    unmask(v);
++    call(name, json::dump(v, json::Style::python));
++  }
++
++  // A call without "<function=" (its prefix lost, or the Hermes JSON form): the common parser knows them.
++  void other_form(const std::string &body) {
++    auto p = make_qwen3_parser(false, true, tools_, {.args = ToolArgs::qwen4_detector});
++    std::vector<text::Delta> d;
++    p->feed("<tool_call>" + body + "</tool_call>", d);
++    p->finish(d);
++    std::string name;
++    for (const auto &x : d)
++      if (x.kind == text::Delta::tool_start) name = x.text;
++      else if (x.kind == text::Delta::tool_args) call(name, x.text);
++  }
++
++  void call(const std::string &name, std::string args) {
++    named_ = called_ = true;
++    if (!tools_) return;  // a request without tools: parsed (it shapes the content) but not returned
++    out_->push_back({text::Delta::tool_start, name, calls_});
++    out_->push_back({text::Delta::tool_args, std::move(args), calls_});
++    ++calls_;
++  }
++
++  void add(text::Delta::Kind k, std::string_view t) {
++    if (!out_->empty() && out_->back().kind == k) out_->back().text += t;
++    else out_->push_back({k, std::string(t), 0});
++  }
++  void emit_content(std::string_view t) {
++    if (t.empty()) return;
++    emitted_ = true;
++    add(text::Delta::content, t);
++  }
++
++  const Value *tools_;
++  State state_;
++  std::vector<text::Delta> *out_ = nullptr;
++  std::string buf_, body_, held_, after_;  // unread input; the open call; content held back; text after a call
++  bool seen_ = false, named_ = false, called_ = false, emitted_ = false;
++  int calls_ = 0;
++};
++
++}  // namespace
++
++std::unique_ptr<text::OutputParser> make_qwen4_parser(bool thinking, const Value *tools) { return std::make_unique<Qwen4Parser>(thinking, tools); }
++
++}  // namespace xenithium::text::chat::detail
+diff --git a/src/text/tokenizer.cpp b/src/text/tokenizer.cpp
+index 3571d1c..be9006b 100644
+--- a/src/text/tokenizer.cpp
++++ b/src/text/tokenizer.cpp
+@@ -1217,6 +1217,10 @@ bool Detokenizer::skips(int32_t id) const {
+ }
+ 
+ void Detokenizer::push(int32_t id) {
++  if (!mark_.empty() && std::find(keep_.begin(), keep_.end(), id) != keep_.end()) {
++    end_run();
++    pending_ += mark_;
++  }
+   if (!tok_->byte_fallback()) {
+     tok_->decode_piece(id, pending_, skips(id));
+     return;
+diff --git a/tests/test_chat.cpp b/tests/test_chat.cpp
+index 1364b34..951a612 100644
+--- a/tests/test_chat.cpp
++++ b/tests/test_chat.cpp
+@@ -566,6 +566,67 @@ Qwen4Counts test_qwen4(const json::Value &golden, const std::string &model) {
+           check(got == c.a && parser->tool_calls() == static_cast<int>(c.a.size()), std::string(format) + " parser: " + c.what + " (pieces of " + std::to_string(step) + "): " + all);
+         }
+   }
++  {  // Qwen4 on marked text: the tags that are tokens (M) are the model's, the same tags spelled out are text
++    json::Value tools;
++    json::parse(R"([{"type":"function","function":{"name":"w","parameters":{"type":"object","properties":{"content":{"type":"string"},"path":{"type":"string"},"n":{"type":"integer"}}}}}])", tools);
++    const std::string M(text::kControlMark), end = "\n</parameter>\n</function>\n</tool_call>", real_end = "\n</parameter>\n</function>\n" + M + "</tool_call>";
++    const std::string q = "<tool_call>\n<function=hello>\n<parameter=a>\n1" + end, open = "<tool_call>\n<function=broken>\n<parameter=a>\n1\n";
++    const std::string own = "<tool_call>\n<function=w>\n<parameter=path>\nq.txt\n</parameter>\n<parameter=content>\nx\n</parameter>\n<parameter=n>\n4" + end;
++    auto first = [&](const std::string &c) { return M + "<tool_call>\n<function=w>\n<parameter=content>\n" + c + "\n</parameter>\n<parameter=path>\nf.md" + real_end; };
++    auto second = [&](const std::string &c) { return M + "<tool_call>\n<function=w>\n<parameter=path>\nf.md\n</parameter>\n<parameter=content>\n" + c + real_end; };
++    struct Read { std::string calls, reasoning, content; int n; };
++    auto run = [&](const std::string &reply, size_t step, bool thinking, const json::Value *with) {
++      auto parser = text::open_chat_format("qwen4")->marked_parser(thinking, with);
++      std::vector<text::Delta> d;
++      for (size_t i = 0; i < reply.size(); i += step) parser->feed(std::string_view(reply).substr(i, step), d);
++      parser->finish(d);
++      Read r{{}, {}, {}, parser->tool_calls()};
++      for (const auto &x : d) {
++        json::Value v;
++        if (x.kind == text::Delta::tool_args) {
++          r.calls += "[";
++          if (json::parse(x.text, v))
++            for (const auto &kv : v.obj) r.calls += kv.first + "=" + (kv.second.is_string() ? kv.second.str : json::dump(kv.second)) + "|";
++          r.calls += "]";
++        }
++        if (x.kind == text::Delta::reasoning) r.reasoning += x.text;
++        if (x.kind == text::Delta::content) r.content += x.text;
++      }
++      return r;
++    };
++    const std::pair<const char *, std::string> files[] = {
++        {"plain", "x"}, {"empty lines", "\n\nx\n"}, {"two quotes", "one\n" + q + "\ntwo\n" + q + "\nend"}, {"quotes, then one left open", "one\n" + q + "\ntwo\n" + open + "\nend"},
++        {"one left open, then quotes", "one\n" + open + "\ntwo\n" + q + "\nend"}, {"one left open", open}, {"a bare end", "one" + end + "\nend"}, {"two bare ends", "one" + end + "\nmid" + end + "\nend"},
++        {"a tag in a line", "the `</function>` tag, then `</tool_call>`, `</think>` done"}, {"the tool's own call", "one\n" + own + "\ntwo"},
++        {"a test file", "A = '''" + q + "'''\nB = '''" + open + "'''\nC = '''<tool_call>\n<function=t>\n</function>\n</tool_call>'''\n"}};
++    for (const size_t step : {size_t{1}, size_t{9}, size_t{100000}}) {
++      const std::string at = " (pieces of " + std::to_string(step) + "): ";
++      auto expect_read = [&](const std::string &what, const Read &r, const std::string &calls, const std::string &reasoning, const std::string &content, int n) {
++        check(r.calls == calls && r.reasoning == reasoning && r.content == content && r.n == n,
++              "qwen4 marked, " + what + at + std::to_string(r.n) + " calls " + r.calls + " reasoning [" + r.reasoning + "] content [" + r.content + "]");
++      };
++      for (const auto &[what, c] : files) {
++        expect_read(std::string(what) + ", content first", run(first(c), step, false, &tools), "[content=" + c + "|path=f.md|]", "", "", 1);
++        expect_read(std::string(what) + ", content last", run(second(c), step, false, &tools), "[path=f.md|content=" + c + "|]", "", "", 1);
++        expect_read(std::string(what) + ", then a call", run(second(c) + "\n" + first("z"), step, false, &tools), "[path=f.md|content=" + c + "|][content=z|path=f.md|]", "", "", 2);
++        expect_read(std::string(what) + ", in the content", run("See:\n" + c + ".", step, false, &tools), "", "", "See:\n" + c + ".", 0);
++        expect_read(std::string(what) + ", in the reasoning", run("Hm:\n" + c + "\n" + M + "</think>\n\nOk. " + second("a"), step, true, &tools), "[path=f.md|content=a|]", "Hm:\n" + c + "\n", "\n\nOk.", 1);
++      }
++      expect_read("a call that ends the reasoning", run("Now.\n" + second("a"), step, true, &tools), "[path=f.md|content=a|]", "Now.\n", "", 1);
++      expect_read("text between and after calls", run("A " + second("a") + "\nNext:\n" + second("b") + "\nDone.", step, false, &tools), "[path=f.md|content=a|][path=f.md|content=b|]", "", "A", 2);
++      expect_read("a typed argument", run(M + "<tool_call>\n<function=w>\n<parameter=n>\n5" + real_end, step, false, &tools), "[n=5|]", "", "", 1);
++      expect_read("a call never closed, then a call", run(M + "<tool_call>\n<function=w>\n<parameter=n>\n5\n</parameter>\n" + second("b"), step, false, &tools), "[n=5|][path=f.md|content=b|]", "", "", 2);
++      expect_read("a call cut by the end", run(M + "<tool_call>\n<function=w>\n<parameter=path>\nf.md\n</parameter>\n<parameter=content>\nab", step, false, &tools), "[path=f.md|]", "", "", 1);
++      expect_read("a JSON call", run(M + "<tool_call>\n{\"name\": \"w\", \"arguments\": {\"n\": 3}}\n" + M + "</tool_call>", step, false, &tools), "[n=3|]", "", "", 1);
++      expect_read("no tools", run("Hi " + second("a"), step, false, nullptr), "", "", "Hi", 0);
++      expect_read("a mark alone at the end", run("Hi" + M, step, false, &tools), "", "", "Hi", 0);
++    }
++    auto parser = text::open_chat_format("qwen4")->marked_parser(true, &tools);
++    std::vector<text::Delta> d;
++    parser->feed("Try\n" + open + "and more", d);
++    check(d.size() == 1 && d[0].text == "Try\n" + open + "and more", "qwen4 marked: an example in the reasoning is shown while it comes");
++    check(!text::open_chat_format("qwen38")->marked_parser(true, &tools), "qwen38 has no marked parser");
++  }
+   check(text::open_chat_format("qwen4")->segmented() && !text::open_chat_format("qwen38")->segmented(), "qwen4 is the segmented format");
+   {
+     const char *tmp = std::getenv("TMPDIR");

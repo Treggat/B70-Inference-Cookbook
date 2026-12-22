@@ -1,0 +1,1844 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Treggat <taggert2222@gmail.com>
+Date: Tue, 22 Dec 2026 16:36:45 -0700
+Subject: [PATCH 4/8] chats that do not fit the KV pool are swapped out whole
+
+A chat that has to give its place up goes to RAM, then in the background
+to files, and comes back without being read again. Chats that are too
+big together take turns.
+
+XEN_SWAP_RAM_GIB (unset: off), XEN_SWAP_DIR, XEN_SWAP_DISK_GIB,
+XEN_SWAP_TURN_S. Counters: xenithium:swap_*. The files live as long as
+the server.
+
+Co-Authored-By: Claude <claude@treggat.us>
+---
+ docs/server-env.md                           |   6 +-
+ include/xenithium/arch/qwen38/model.hpp      |  13 +
+ include/xenithium/arch/qwen38/step_model.hpp |  11 +
+ include/xenithium/core/batch_engine.hpp      |  69 +++-
+ include/xenithium/core/engine.hpp            |   4 +
+ include/xenithium/core/swap_store.hpp        | 117 ++++++
+ src/CMakeLists.txt                           |   2 +-
+ src/arch/qwen38/sources.cmake                |   2 +-
+ src/arch/qwen38/swap.cpp                     | 196 ++++++++++
+ src/core/batch_engine.cpp                    | 360 +++++++++++++++++--
+ src/core/swap_store.cpp                      | 346 ++++++++++++++++++
+ src/server/server.cpp                        |   7 +
+ src/settings/catalog/diagnostics.cpp         |  26 ++
+ tests/data/settings_catalog.json             |   6 +-
+ tests/test_server.cpp                        | 249 +++++++++++++
+ tools/server/main.cpp                        |   6 +
+ 16 files changed, 1391 insertions(+), 29 deletions(-)
+ create mode 100644 include/xenithium/core/swap_store.hpp
+ create mode 100644 src/arch/qwen38/swap.cpp
+ create mode 100644 src/core/swap_store.cpp
+
+diff --git a/docs/server-env.md b/docs/server-env.md
+index 913f71e..5e8ab69 100644
+--- a/docs/server-env.md
++++ b/docs/server-env.md
+@@ -559,6 +559,10 @@ Read by the server itself like the switches above. Leave them unset in productio
+ | `XEN_GRAPH_ROOM_MIB` | qwen35 step graphs: below this much free VRAM on the tighter card (default `128`), each new step graph first drops 4 old ones. A recording that fails drops all of them and runs that step without a graph. |
+ | `XEN_REQ_LOG` | Diagnostic: one `REQ_DONE` log line per finished request with its slot, prompt and cached tokens, tokens generated, time to first token, decode time and speed, verifier steps and tokens per step, the average number of streams beside it, and why it finished.<br><br>Takes: nothing measurable (one line per request). |
+ | `XEN_TOOL_PARSE_LOG` | Diagnostic for tool calls: one `TOOL_PARSE_MISS` log line per finished reply of a request with tools that returned no call although its text looks like one (`<tool_call>`, `<function=` or `<parameter=` in it, call markup the parser saw, or an answer that ends on `:` at a stop), and one `TOOL_PARSE_RECOVERED` line when a call was read from a malformed form. Each line names the reason and carries the last 600 bytes of the generated text.<br><br>Takes: nothing measurable. The log holds part of the replies. |
++| `XEN_SWAP_RAM_GIB` | GiB of host RAM for whole chats moved out of a full KV pool; they continue where they stopped instead of being read again. Needs a shared pool (`XEN_KV_POOL_TOKENS`) and the prefix cache.<br><br>`empty`  off (the default)<br><br>Gives: + chats that together exceed the pool take turns without reading a token twice.<br>Takes: - host RAM, pinned as it is used. The other chats pause while one is copied. |
++| `XEN_SWAP_DIR` | Folder for swapped chats once `XEN_SWAP_RAM_GIB` fills up. Files are written in the background and removed when the server ends.<br><br>`empty`  host RAM only (the default)<br><br>Takes: - writes on that drive. 100K tokens of Qwen4-35B-A3B are about 0.9 GB. |
++| `XEN_SWAP_DISK_GIB` | GiB the files in `XEN_SWAP_DIR` may take (`empty` = 16). The least recently used go first. Nothing is written that would leave less than 10 GiB free on the drive. |
++| `XEN_SWAP_TURN_S` | Seconds a chat runs before one that waits for its pages may take its place (`empty` = 30).<br><br>Gives (more): + fewer copies.<br>Takes (more): - waiting chats stand still longer. |
+ | `XEN_PC_LCP_LOG` | Diagnostic: one log line per request placement with every slot's common prefix with the prompt and its snapshots (a mark is `m`, one the trained page selection cannot continue selecting is `u`). Tells an evicted snapshot from a prompt that differs earlier. |
+ | `XEN_DEPTH_TRACE` | Diagnostic for the adaptive draft depth (XEN_ADAPTIVE_DEPTH): a log line each time it changes the depth or the drafter layers used at a stream count, with the tokens per millisecond before and after.<br><br>Takes: nothing measurable. |
+ | `XEN_QSA_TRIAL_ROUTE_LOG` | Trained page selection diagnostic: one log line per stream per verifier step with the route its attention took and why: `covered` or `covered-tree` (selected), `short` (under the threshold), `incomplete` (history missing, e.g. resumed from the cache), `tree` (tree steps without XEN_TRAINED_QSA_TREE), `mixed`.<br><br>Takes: - decode speed (very verbose). Never use it to measure speed. |
+@@ -572,7 +576,7 @@ Read by the server itself like the switches above. Leave them unset in productio
+ | `XEN_PF_DENSE_ONEDNN` | Probe switch: the rows per call from which the int8 dense prefill GEMMs try oneDNN (0 = off). Servers set the route themselves; a value here is only its initial state. |
+ | `XEN_LAUNCH_FORMS` | Measurement switch: forces a launch rule's form on every card instead of the form the rule picks from the cards (their Xe cores; for `pair-rows`, whether the two cards differ), as `rule=form` entries separated by commas. The load log's `profile:` line names what is forced.<br><br>`empty`  every rule decides (the default)<br>`gdn-scan-stage=slm80`  the prompt GDN scan stages 80 KB of shared memory, one work-group an Xe core<br>`gdn-scan-stage=slm64`  64 KB, two work-groups an Xe core<br>`qsa-score=group`  qwen38's prompt QSA score: a work-group per 4-row group<br>`qsa-score=quad`  a work-group per four 4-row groups from one load of each key block<br>`gdn-core16=wide`  one sequence's 9-16-row verify step on the 16-row GDN core, one work-group an Xe core<br>`gdn-core16=rows8x2`  the same step as two calls of the 8-row GDN core, two work-groups an Xe core<br>`gdn-tree8-save=slm`  an 8-row draft tree's only saved GDN state in shared memory, one work-group an Xe core<br>`gdn-tree8-save=tree-s`  that state in device memory like the others, two work-groups an Xe core<br>`pair-rows=even`  qwen38 on two cards: each card owns half of a prompt call's rows, as cards that are alike do<br>`pair-rows=by-card`  each card owns the share of its compute weight (Xe cores x clock), the pick for two unlike cards<br><br>Output: identical (every form gives the same bits). |
+ 
+-Not listed by the launcher unless shown (its hidden settings: listed when set or named by a problem): `XEN_PF_LOG`, `XEN_PF_PROFILE`, `XEN_QSA_PF_TILES`, `XEN_DEC_PROFILE`, `XEN_MOE_DEC_KS`, `XEN_HC_DEC_KS`, `XEN_GDN_DEC_KS`, `XEN_EXPERT_STATS`, `XEN_GRAMMAR_DRAFT_LOG`, `XEN_DRAFT_GRAPHS`, `XEN_STEP_GRAPHS_MAX`, `XEN_GRAPH_ROOM_MIB`, `XEN_REQ_LOG`, `XEN_TOOL_PARSE_LOG`, `XEN_PC_LCP_LOG`, `XEN_DEPTH_TRACE`, `XEN_QSA_TRIAL_ROUTE_LOG`, `XEN_QSA_PACK_CHECK`, `XEN_QSA_SCORE_CHECK`, `XEN_PF_DENSE_ONEDNN_LOG`, `XEN_PF_DENSE_ONEDNN_SLOTS`, `XEN_PF_ONEDNN_SLOTS`, `XEN_PF_ONEDNN`, `XEN_PF_ONEDNN_MIN_M`, `XEN_PF_DENSE_ONEDNN`, `XEN_LAUNCH_FORMS`.
++Not listed by the launcher unless shown (its hidden settings: listed when set or named by a problem): `XEN_PF_LOG`, `XEN_PF_PROFILE`, `XEN_QSA_PF_TILES`, `XEN_DEC_PROFILE`, `XEN_MOE_DEC_KS`, `XEN_HC_DEC_KS`, `XEN_GDN_DEC_KS`, `XEN_EXPERT_STATS`, `XEN_GRAMMAR_DRAFT_LOG`, `XEN_DRAFT_GRAPHS`, `XEN_STEP_GRAPHS_MAX`, `XEN_GRAPH_ROOM_MIB`, `XEN_REQ_LOG`, `XEN_TOOL_PARSE_LOG`, `XEN_SWAP_RAM_GIB`, `XEN_SWAP_DIR`, `XEN_SWAP_DISK_GIB`, `XEN_SWAP_TURN_S`, `XEN_PC_LCP_LOG`, `XEN_DEPTH_TRACE`, `XEN_QSA_TRIAL_ROUTE_LOG`, `XEN_QSA_PACK_CHECK`, `XEN_QSA_SCORE_CHECK`, `XEN_PF_DENSE_ONEDNN_LOG`, `XEN_PF_DENSE_ONEDNN_SLOTS`, `XEN_PF_ONEDNN_SLOTS`, `XEN_PF_ONEDNN`, `XEN_PF_ONEDNN_MIN_M`, `XEN_PF_DENSE_ONEDNN`, `XEN_LAUNCH_FORMS`.
+ <!-- end of generated: diagnostics -->
+ 
+ ## What the server refuses
+diff --git a/include/xenithium/arch/qwen38/model.hpp b/include/xenithium/arch/qwen38/model.hpp
+index 7732433..3df40e2 100644
+--- a/include/xenithium/arch/qwen38/model.hpp
++++ b/include/xenithium/arch/qwen38/model.hpp
+@@ -698,6 +698,15 @@ class Model {
+   const void *snap_host(int id, int c) const { return snaps_.at(static_cast<size_t>(id)).host[c]; }
+   std::vector<size_t> snap_piece_bytes(int c) const;  // probes: the snapshot's pieces in order (GDN S / win0 / win1 per layer, rings)
+   bool live_ok(int slot) const;
++  // ---- swapping (swap.cpp; core::StepModel) ----
++  // The slot's whole sequence, between two calls, to blocks of `block` bytes of pinned host memory and back into any slot
++  // that holds pages for its positions: KV pages, recurrent state, pending rows, rings. Both calls wait for their copies.
++  size_t swap_blocks(int64_t tokens, size_t block) const;  // blocks a sequence of `tokens` positions takes (0: this load cannot swap)
++  void *swap_alloc(size_t bytes);  // pinned, 4 KiB aligned; nullptr when the host's RAM is short
++  void swap_release(void *p);
++  bool swap_ok(int slot) const;
++  std::shared_ptr<void> swap_out(int slot, int64_t tokens, const std::vector<void *> &blocks, size_t block);  // its host state
++  void swap_in(int slot, int64_t tokens, const std::vector<void *> &blocks, size_t block, const std::shared_ptr<void> &state);
+   // Runs `rows` (1..4) tokens at the current position and waits for both cards. Throws when the
+   // capacity is exceeded.
+   void step(const int32_t *tokens, int rows);
+@@ -1405,6 +1414,10 @@ class Model {
+   int32_t *fork_pages_[kMaxCards] = {};
+   std::vector<std::pair<void *, size_t>> snap_pieces(int c, int slot) const;  // the slot's state buffers on card c
+   void snap_copy(int slot, SnapRec &r, bool save);
++  struct SwapChunk;
++  size_t swap_part_bytes(size_t block) const;
++  std::vector<SwapChunk> swap_chunks(int slot, int64_t tokens, size_t block, size_t &blocks) const;
++  void swap_copy(int slot, int64_t tokens, const std::vector<void *> &blocks, size_t block, bool out);
+   int pf_run_slot() const;  // prefill.cpp: the pending split call's slot, -1 = none
+   // One sequence slot's host state.
+   struct Seq {
+diff --git a/include/xenithium/arch/qwen38/step_model.hpp b/include/xenithium/arch/qwen38/step_model.hpp
+index 8cc1924..995152c 100644
+--- a/include/xenithium/arch/qwen38/step_model.hpp
++++ b/include/xenithium/arch/qwen38/step_model.hpp
+@@ -227,6 +227,17 @@ class StepModelAdapter final : public core::StepModel {
+   void resume(int slot) override { m_.use_slot(slot); }
+   void kv_trim(int slot, int64_t tokens) override { m_.kv_trim(slot, tokens); }
+   int kv_page_tokens() const override { return model::KvPages::kPageTokens; }
++  // Swapping (Model, swap.cpp)
++  size_t swap_blocks(int64_t tokens, size_t block) const override { return m_.swap_blocks(tokens, block); }
++  void *swap_alloc(size_t bytes) override { return m_.swap_alloc(bytes); }
++  void swap_release(void *p) override { m_.swap_release(p); }
++  bool swap_ok(int slot) const override { return m_.swap_ok(slot); }
++  std::shared_ptr<void> swap_out(int slot, int64_t tokens, const std::vector<void *> &blocks, size_t block) override {
++    return m_.swap_out(slot, tokens, blocks, block);
++  }
++  void swap_in(int slot, int64_t tokens, const std::vector<void *> &blocks, size_t block, const std::shared_ptr<void> &state) override {
++    m_.swap_in(slot, tokens, blocks, block, state);
++  }
+   // Prefill calls that start and end at multiples of 64 with 64+ rows compute every row as a cold prefill does (gated
+   // by probe prefix part 0); a call under 64 rows does not.
+   int snap_align() const override { return 64; }
+diff --git a/include/xenithium/core/batch_engine.hpp b/include/xenithium/core/batch_engine.hpp
+index cfa2114..96e3892 100644
+--- a/include/xenithium/core/batch_engine.hpp
++++ b/include/xenithium/core/batch_engine.hpp
+@@ -63,6 +63,7 @@
+ #include "xenithium/core/admission.hpp"
+ #include "xenithium/core/engine.hpp"
+ #include "xenithium/core/sampler.hpp"
++#include "xenithium/core/swap_store.hpp"
+ 
+ namespace xenithium::core {
+ 
+@@ -351,6 +352,26 @@ class StepModel {
+   virtual void kv_trim(int slot, int64_t tokens) { (void)slot, (void)tokens; }
+   virtual int64_t kv_held_tokens(int slot) const { (void)slot; return 0; }
+   virtual int kv_page_tokens() const { return 64; }
++  // Swapping (BatchConfig::swap_ram_bytes). A slot's whole sequence between two calls - its KV pages below `tokens` and every
++  // state beside them - to blocks of host memory and back into any slot that holds pages for those positions, bit for bit:
++  //   swap_blocks(tokens, block): how many blocks of `block` bytes it takes (0 = this model cannot swap);
++  //   swap_alloc / swap_release: such a block (nullptr = the host is short of memory);
++  //   swap_ok(slot): no call of the slot is pending;
++  //   swap_out: the copy, and the sequence's host state; swap_in: the slot is that sequence, as if it had never left (after
++  //     an aborted prefill call: only its snapshots may continue it, as before).
++  // snap_moved(id, slot): snapshot id now belongs to the sequence on `slot`.
++  virtual size_t swap_blocks(int64_t tokens, size_t block) const { (void)tokens, (void)block; return 0; }
++  virtual void *swap_alloc(size_t bytes) { (void)bytes; return nullptr; }
++  virtual void swap_release(void *p) { (void)p; }
++  virtual bool swap_ok(int slot) const { (void)slot; return false; }
++  virtual std::shared_ptr<void> swap_out(int slot, int64_t tokens, const std::vector<void *> &blocks, size_t block) {
++    (void)slot, (void)tokens, (void)blocks, (void)block;
++    return nullptr;
++  }
++  virtual void swap_in(int slot, int64_t tokens, const std::vector<void *> &blocks, size_t block, const std::shared_ptr<void> &state) {
++    (void)slot, (void)tokens, (void)blocks, (void)block, (void)state;
++  }
++  virtual void snap_moved(int id, int slot) { (void)id, (void)slot; }
+   // Work the model does while the engine has nothing to run (qwen38: KV lending's refills), at most `budget`
+   // units per call (a few ms); returns the units done (0: none left). The engine calls it until 0 or a request arrives.
+   virtual int idle_work(int budget) { (void)budget; return 0; }
+@@ -396,6 +417,15 @@ class StepModel {
+ };
+ 
+ struct BatchConfig {
++  // Swapping, for a model with a shared KV pool and the prefix cache. When the pool is full a request's sequence goes to
++  // host RAM (then to files, swap_dir) and comes back where it stopped, instead of being read again; so does a finished
++  // chat whose slot or pages another needs. Requests that do not fit the pool together take turns of swap_turn_s.
++  size_t swap_ram_bytes = 0;  // 0 = off
++  std::string swap_dir;       // empty = RAM only
++  size_t swap_disk_bytes = 0;
++  double swap_turn_s = 30;
++  int64_t swap_min_tokens = 4096;  // a shorter finished chat is read again instead
++  size_t swap_block_bytes = size_t{16} << 20;
+   ModelInfo model;              // name, max_model_len (0 = the model's capacity), defaults
+   std::vector<int32_t> eos_ids; // generation stops at these (unless ignore_eos)
+   AdmissionConfig admission;
+@@ -568,6 +598,18 @@ class BatchEngine final : public Engine {
+     uint64_t hold_id = 0;
+     int64_t hold_len = -1;
+   };
++  struct Snap {
++    int64_t pos = 0;
++    int id = -1;
++    bool mark = false;  // at a request's cut (pc_cut) or its prompt's end (kept over the plain call-end ones)
++  };
++  // A sequence outside the card (swap_): positions [0, tokens), the model's host state, the snapshots kept for it
++  struct Swapped {
++    uint64_t id = 0;
++    int64_t tokens = 0;
++    std::shared_ptr<void> state;
++    std::vector<Snap> snaps;
++  };
+   struct Req {
+     uint64_t id = 0;
+     std::vector<int32_t> prompt;
+@@ -598,6 +640,8 @@ class BatchEngine final : public Engine {
+     int64_t snap_armed = -1;  // the cut position its current prefill call captures a snapshot at (snap_arm)
+     int64_t share_cut = -1;   // a snapshot is taken here: waiting requests continue from it (pc_leader; set per loop)
+     bool preempt = false;  // marked in this loop's KV check: moves to resume_ after the step
++    std::optional<Swapped> sw;  // swapped out: it continues from there instead of recomputing its KV
++    clock::time_point t_turn{}, t_wait{};  // on a slot since / off it since
+     int tier = 0;  // its YaRN tier (StepModel::rope_tiers); past the tier's positions it resumes in the next
+     bool aborted = false;  // its split prefill call was dropped (the slot's live state is undefined)
+     bool inputs_ready = false;  // its prompt's input work is done (StepModel::prefill_inputs_begin)
+@@ -793,11 +837,6 @@ class BatchEngine final : public Engine {
+   // the smallest YaRN tier holding n tokens plus room to grow: the rest of max_tokens up to a quarter of the
+   // tier, and at least a page and the step's writes ahead (rem: the tokens it may still generate)
+   int tier_for(int64_t n, int64_t rem) const;
+-  struct Snap {
+-    int64_t pos = 0;
+-    int id = -1;
+-    bool mark = false;  // at a request's cut (pc_cut) or its prompt's end (kept over the plain call-end ones)
+-  };
+   struct SlotCache {
+     std::vector<int32_t> hist;  // parked: the tokens behind the slot's state, and the one after them (pc_park)
+     int64_t live = -1;          // parked: the position its live state continues from (-1: none)
+@@ -839,6 +878,21 @@ class BatchEngine final : public Engine {
+   void lend_pressure(int slot, int64_t tokens, int keep_a, int keep_b);
+   double lend_park_wait_s() const;  // seconds until the next park timeout (< 0: none pending)
+   void pc_clear();                  // every cache (the warm-up's end)
++  // Swapping (BatchConfig::swap_ram_bytes)
++  struct Away {  // a finished chat outside the card
++    Swapped s;
++    SlotCache meta;
++  };
++  bool swap_slot(int slot, int64_t tokens, bool pinned, Swapped &out);  // the slot's sequence and snapshots to the store; false: no room
++  void swap_free(Swapped &s);        // its record and snapshots given up
++  void swap_restore(int slot, Swapped &s);  // onto a slot from take_slot; the record goes, its snapshots are the slot's
++  int swap_resume(Req &r);           // a swapped request back on a slot: 1 = done, 0 = it waits, -1 = lost (recompute)
++  int take_slot(int64_t need, int64_t spare);  // a fresh slot with pages for need tokens (spare more could be had), or -1
++  void pc_stash(int slot);           // a parked slot's sequence to the store before pc_evict drops it
++  int swap_find(const std::vector<int32_t> &T, int64_t need, int tier, int64_t have);  // the chat T continues: 0 none, 1 back on a slot, -1 wait
++  void swap_gc();                    // away_ entries whose record the store gave up
++  void recompute(Req &r);            // a preempted request reads its prompt and output again
++  bool swap_turn(const std::vector<std::pair<size_t, Finish>> &done);  // the longest running request gives its place up
+   void pc_stats();
+ 
+   StepModel &m_;
+@@ -877,6 +931,11 @@ class BatchEngine final : public Engine {
+   std::vector<std::unique_ptr<Req>> active_;
+   std::deque<std::unique_ptr<Req>> resume_;  // preempted requests, readmitted before waiting_
+   bool kv_shared_ = false;                   // the model's slots share a KV pool
++  std::unique_ptr<SwapStore> swap_;          // null = no swapping
++  std::deque<Away> away_;                    // finished chats outside the card, oldest first
++  bool swap_wait_ = false;                   // this loop: a request waits for a record on its way from the drive
++  bool swap_short_ = false;                  // this loop: a request waits for pages
++  clock::time_point swap_retry_{};           // no turn before (the store had no room)
+   std::vector<int> free_slots_;
+   bool pc_on_ = false;                       // the prefix cache
+   int tiers_ = 1;  // the model's YaRN tiers
+diff --git a/include/xenithium/core/engine.hpp b/include/xenithium/core/engine.hpp
+index 9318f5a..3164496 100644
+--- a/include/xenithium/core/engine.hpp
++++ b/include/xenithium/core/engine.hpp
+@@ -277,6 +277,10 @@ struct Stats {
+   // running requests' pages, and requests preempted to free pages (their KV dropped; they wait and recompute it).
+   int64_t kv_pool_tokens = 0, kv_used_tokens = 0;
+   uint64_t preemptions = 0;
++  // Swapping: sequences moved out of the card and back (requests and finished chats), records given up or damaged; bytes held
++  // in host RAM and files now, bytes written to and read from the drive.
++  uint64_t swap_outs = 0, swap_ins = 0, swap_lost = 0;
++  uint64_t swap_ram_bytes = 0, swap_disk_bytes = 0, swap_written_bytes = 0, swap_read_bytes = 0;
+   uint64_t yarn_retiers = 0;  // of them, requests that grew past their YaRN tier (re-prefilled in the next)
+   // Prefix cache: prompt tokens of the requests that could use it (queries) and the tokens they
+   // continued from a cached state instead of prefilling (hits); requests continued by kind (in place from the slot's live
+diff --git a/include/xenithium/core/swap_store.hpp b/include/xenithium/core/swap_store.hpp
+new file mode 100644
+index 0000000..59825e6
+--- /dev/null
++++ b/include/xenithium/core/swap_store.hpp
+@@ -0,0 +1,117 @@
++// Xenithium · where swapped-out chats wait: pinned host RAM first, then files on a cheap SSD.
++//
++// A record is a chat's KV pages and state as an opaque run of blocks (the model lays them out and copies them). The
++// engine thread makes, reads and drops records; one worker thread does all the disk work, so a decode step never waits
++// for the drive.
++//   - RAM: at most ram_bytes, taken block by block on first use and kept.
++//   - Disk (dir set): past 3/4 of the RAM budget the least recently used record is written ahead of need, so its blocks can
++//     be given up at once when a chat needs them. One file per record, <pid>-<id>.kv: written as .tmp and renamed when
++//     complete, checked by a sum when read. The files live as long as the process: what a killed one left is removed at the
++//     next start. An outside janitor may delete any file: that record is lost and its chat is read again.
++//   - A pinned record (a request waiting for its turn) is never dropped to make room. FILE.hold with our pid tells the
++//     janitor so. The others go least recently used first.
++#pragma once
++
++#include <condition_variable>
++#include <cstdint>
++#include <deque>
++#include <functional>
++#include <map>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++namespace xenithium::core {
++
++struct SwapConfig {
++  size_t ram_bytes = 0;  // 0 = no swapping
++  std::string dir;       // empty = RAM only
++  size_t disk_bytes = 0;
++  size_t disk_keep_free = size_t{10} << 30;  // nothing is written when it would leave less than this on the drive
++  size_t block_bytes = size_t{16} << 20;
++};
++
++class SwapStore {
++ public:
++  enum class State : uint8_t { lost, loading, ready };
++  using Alloc = std::function<void *(size_t)>;  // a pinned block (4 KiB aligned), nullptr = no memory
++
++  // wake: called from the worker when a load ends (the engine may be asleep)
++  SwapStore(SwapConfig cfg, Alloc alloc, std::function<void(void *)> release, std::function<void()> wake);
++  ~SwapStore();
++  SwapStore(const SwapStore &) = delete;
++  SwapStore &operator=(const SwapStore &) = delete;
++
++  size_t block_bytes() const { return cfg_.block_bytes; }
++  // A new record of n blocks in RAM, the caller fills them and then calls filled(id). 0 = no room (nothing changed but
++  // the unpinned records given up on the way).
++  uint64_t put(size_t n, bool pinned);
++  void filled(uint64_t id);
++  const std::vector<void *> &blocks(uint64_t id) const { return recs_.at(id).blocks; }
++  // The record's blocks are in RAM (ready), on their way (loading: ask again after wake) or gone (lost)
++  State fetch(uint64_t id);
++  [[nodiscard]] bool alive(uint64_t id) const { const auto it = recs_.find(id); return it != recs_.end() && !it->second.dropped; }
++  void drop(uint64_t id);
++  // Harvests finished disk work and starts the next write ahead of need. Cheap; the engine calls it once per loop.
++  void poll();
++  [[nodiscard]] bool loading() const { return loads_ > 0; }
++
++  struct Stats {
++    uint64_t ram_bytes = 0, disk_bytes = 0;  // held now
++    uint64_t written_bytes = 0, read_bytes = 0, lost = 0;
++    uint32_t records = 0;
++  };
++  [[nodiscard]] Stats stats() const;
++  void wait_idle();  // tests: until no disk work is queued or running
++
++ private:
++  enum class Job : uint8_t { none, write, read };
++  struct Rec {
++    std::vector<void *> blocks;  // empty = on disk only
++    size_t n = 0;
++    uint64_t tick = 0, sum = 0;
++    bool pinned = false, full = false, on_disk = false;
++    bool dropped = false;  // dropped while the worker had it: goes when the job ends
++    bool no_write = false;  // a write failed or found no room: not tried again
++    Job job = Job::none;
++    std::string path;
++  };
++  struct Work {
++    uint64_t id = 0;
++    Job job = Job::none;
++    std::vector<void *> blocks;
++    std::string path;
++    uint64_t sum = 0;
++    bool ok = false;
++  };
++  size_t ram_used() const { return used_blocks_ * cfg_.block_bytes; }
++  bool take(size_t n, std::vector<void *> &out, uint64_t keep);  // n free blocks, giving up clean, then unpinned records
++  void give(Rec &r);
++  void erase(uint64_t id);
++  bool disk_room(size_t bytes);
++  bool write_next(bool now);
++  void hold(const Rec &r, bool on) const;
++  void push(uint64_t id, Rec &r, Job job);
++  void work();
++  bool run(Work &w);
++
++  SwapConfig cfg_;
++  Alloc alloc_;
++  std::function<void(void *)> release_;
++  std::function<void()> wake_;
++  std::map<uint64_t, Rec> recs_;
++  std::vector<void *> all_, free_;
++  size_t max_blocks_ = 0, used_blocks_ = 0;
++  uint64_t next_ = 1, tick_ = 0;
++  int loads_ = 0, writes_ = 0;
++  Stats st_;
++
++  mutable std::mutex mu_;  // the queues and quit_
++  std::condition_variable cv_, idle_cv_;
++  std::deque<Work> todo_, done_;
++  bool busy_ = false, quit_ = false;
++  std::thread worker_;
++};
++
++}  // namespace xenithium::core
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 7577aba..a6ccbc2 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -65,7 +65,7 @@ if(XENITHIUM_XGRAMMAR)
+   set_source_files_properties(text/xgrammar_constraint.cpp PROPERTIES COMPILE_DEFINITIONS XENITHIUM_HAVE_XGRAMMAR=1)
+ endif()
+ 
+-add_library(xenithium_serve STATIC core/engine.cpp core/sampler.cpp core/stub_engine.cpp core/batch_engine.cpp server/http.cpp server/server.cpp
++add_library(xenithium_serve STATIC core/engine.cpp core/sampler.cpp core/stub_engine.cpp core/batch_engine.cpp core/swap_store.cpp server/http.cpp server/server.cpp
+             server/placeholder_literals.cpp server/responses.cpp server/messages.cpp  # /v1/responses, /v1/messages
+             server/spec_cache.cpp server/grammar_checker.cpp
+             server/api_keys.cpp server/request_log.cpp server/alerts.cpp server/engine_api.cpp  # the console's /xenithium/v1 endpoints
+diff --git a/src/arch/qwen38/sources.cmake b/src/arch/qwen38/sources.cmake
+index 9bab8c3..1f12632 100644
+--- a/src/arch/qwen38/sources.cmake
++++ b/src/arch/qwen38/sources.cmake
+@@ -2,5 +2,5 @@
+ xenithium_arch_sources(
+   HOST   arch.cpp settings.cpp experts.cpp ple_table.cpp ple_read_ahead.cpp mtp.cpp
+   DEVICE expert_store.cpp head.cpp hc.cpp moe.cpp gdn.cpp qsa.cpp ple.cpp model.cpp expert_cache.cpp expert_stats.cpp expert_verify.cpp runtime_vram.cpp
+-         drafter.cpp prefill.cpp prefix.cpp steer.cpp v_mean.cpp
++         drafter.cpp prefill.cpp prefix.cpp swap.cpp steer.cpp v_mean.cpp
+   SERVE  step_model.cpp serve.cpp)
+diff --git a/src/arch/qwen38/swap.cpp b/src/arch/qwen38/swap.cpp
+new file mode 100644
+index 0000000..0fd8ae2
+--- /dev/null
++++ b/src/arch/qwen38/swap.cpp
+@@ -0,0 +1,196 @@
++// Xenithium · qwen38: a whole sequence out of the card and back (core::StepModel, "swapping").
++//
++// What a slot holds between two calls: its KV pages (every QSA layer's K / V / scales / compressed keys, the MTP layer's),
++// the snapshot's pieces (prefix.cpp), and - unlike a snapshot, which follows a prefill call - the GDN's pending logs: a
++// sequence stopped inside its reply replays the rows its last step accepted. An accepted tree path's KV already sits at its
++// positions (commit_batch). The host part is the slot's Seq. The DFlash drafter's deferred rows are settled into its rings.
++//
++// The bytes go through the snapshot staging buffer in parts: a kernel gathers scattered pages into a part, one transfer
++// takes it to pinned host memory (and back). Every copy waits for the events before it on the same part, and the call
++// waits for all of them: when it returns the slot's pages can be given away.
++#include <algorithm>
++#include <limits>
++#include <memory>
++#include <stdexcept>
++
++#include "model_internal.hpp"
++#include "xenithium/kernels/attention/kv_copy.hpp"
++#include "xenithium/kernels/comm/copy.hpp"
++#include "xenithium/util/host_mem.hpp"
++
++namespace xenithium::arch::qwen38 {
++
++namespace k = xenithium::kernels;
++
++namespace {
++constexpr int kSwapParts = 4;
++constexpr double kSwapHostKeepGib = 6.0;  // host RAM the swap blocks leave available
++
++class SwapPagesK;
++
++// n pages of page_bytes: base's physical pages ids[0, n) <-> the packed part
++sycl::event swap_pages(sycl::queue &q, void *base, size_t page_bytes, const int32_t *ids, size_t n, void *part, bool out, const std::vector<sycl::event> &deps) {
++  const size_t lanes = page_bytes / 16;
++  auto *b = static_cast<sycl::uint4 *>(base);
++  auto *p = static_cast<sycl::uint4 *>(part);
++  return q.parallel_for<SwapPagesK>(sycl::range<1>(n * lanes), deps, [=](sycl::id<1> g) {
++    const size_t i = g / lanes, j = g % lanes;
++    sycl::uint4 &card = b[static_cast<size_t>(ids[i]) * lanes + j];
++    if (out) p[g] = card;
++    else card = p[g];
++  });
++}
++}  // namespace
++
++struct Model::SwapChunk {
++  int card = 0;
++  char *base = nullptr;   // a paged buffer (page_bytes > 0) or the piece's own bytes
++  size_t page_bytes = 0;
++  size_t page0 = 0, bytes = 0;
++  size_t block = 0, off = 0;
++};
++
++size_t Model::swap_part_bytes(size_t block) const {
++  size_t part = block;
++  for (int c = 0; c < nc_; ++c) part = std::min(part, snap_bytes(c) / kSwapParts);
++  return part / 4096 * 4096;
++}
++
++// The chunks of a sequence of `tokens` positions in order: per card its paged buffers, then the slot's state. A chunk
++// never crosses a block or a part, and holds whole pages.
++std::vector<Model::SwapChunk> Model::swap_chunks(int slot, int64_t tokens, size_t block, size_t &blocks) const {
++  const size_t part = swap_part_bytes(block), n = static_cast<size_t>(model::KvPages::pages_for(tokens));
++  std::vector<SwapChunk> v;
++  size_t b = 0, off = 0;
++  auto room = [&](size_t least) {  // bytes left for this chunk; a new block when fewer than `least`
++    if (block - off < least) ++b, off = 0;
++    return std::min(part, block - off);
++  };
++  auto paged = [&](int c, void *base, size_t pb) {
++    if (!base || pb == 0) return;
++    if (pb % 16 || pb > part) throw std::logic_error("qwen38 model: a KV page the swap parts cannot hold");
++    for (size_t p = 0; p < n;) {
++      const size_t m = std::min(n - p, room(pb) / pb);
++      v.push_back({c, static_cast<char *>(base), pb, p, m * pb, b, off});
++      off += m * pb, p += m;
++    }
++  };
++  auto raw = [&](int c, void *base, size_t bytes) {
++    for (size_t at = 0; at < bytes;) {
++      const size_t m = std::min(bytes - at, room(4096));
++      v.push_back({c, static_cast<char *>(base) + at, 0, 0, m, b, off});
++      off += (m + 15) / 16 * 16, at += m;
++    }
++  };
++  const size_t s = static_cast<size_t>(slot);
++  for (int c = 0; c < nc_; ++c) {
++    const Card &K = *cards_[static_cast<size_t>(c)];
++    auto cache = [&](const k::QsaCache &cc, const k::QsaShape &sh) {
++      paged(c, cc.k, k::qsa_page_kv_bytes(sh));
++      paged(c, cc.v, k::qsa_page_v_bytes(sh));
++      paged(c, cc.ks, k::qsa_page_scale_floats(sh) * 4);
++      paged(c, cc.vs, k::qsa_page_vscale_floats(sh) * 4);
++      paged(c, cc.kc, k::qsa_page_kc_elems() * 2);
++    };
++    for (int l : qs_.layers) cache(K.qc[static_cast<size_t>(l)], qs_.shape_of(c));
++    if (mtp_) {
++      auto sh = qs_.shape_of(c);
++      sh.kv = opt_.mtp_kv;
++      cache(mtp_->cards[static_cast<size_t>(c)].qc, sh);
++    }
++    for (const auto &[p, bytes] : snap_pieces(c, slot)) raw(c, p, bytes);
++    for (int l : gs_.layers) {
++      const k::GdnState &st = K.gst[static_cast<size_t>(l)];
++      for (int pr = 0; pr < 2; ++pr) {
++        raw(c, st.y[pr] + s * st.slot_y, st.slot_y * sizeof(float));
++        raw(c, st.ab[pr] + s * st.slot_ab, st.slot_ab * sizeof(float));
++      }
++    }
++  }
++  blocks = b + (off > 0 ? 1 : 0);
++  return v;
++}
++
++size_t Model::swap_blocks(int64_t tokens, size_t block) const {
++  if (!kvp_.shared() || snap_cap_ <= 0 || swap_part_bytes(block) == 0) return 0;
++  size_t n = 0;
++  swap_chunks(0, tokens, block, n);
++  return n;
++}
++
++void *Model::swap_alloc(size_t bytes) {
++  const util::HostMem m = util::host_mem();
++  if (m.ok && static_cast<double>(m.available) < static_cast<double>(bytes) + kSwapHostKeepGib * 1073741824.0) return nullptr;
++  void *p = nullptr;
++  try {
++    p = fab_.alloc_host(bytes);
++  } catch (const std::exception &) {
++    return nullptr;
++  }
++  if (p && reinterpret_cast<uintptr_t>(p) % 4096) {  // the store writes the blocks with O_DIRECT
++    fab_.release(p);
++    return nullptr;
++  }
++  return p;
++}
++
++void Model::swap_release(void *p) { fab_.release(p); }
++
++bool Model::swap_ok(int slot) const {
++  const Seq &sq = seqs_.at(static_cast<size_t>(slot));
++  return kvp_.shared() && !sq.pending && pf_run_slot() != slot;
++}
++
++void Model::swap_copy(int slot, int64_t tokens, const std::vector<void *> &blocks, size_t block, bool out) {
++  size_t need = 0;
++  const auto chunks = swap_chunks(slot, tokens, block, need);
++  const int n = model::KvPages::pages_for(tokens);
++  if (blocks.size() < need) throw std::invalid_argument("qwen38 model: the swap record holds fewer blocks than the sequence needs");
++  if (kvp_.held_pages(slot) < n) throw std::logic_error("qwen38 model: the slot holds no pages for the swapped positions");
++  std::vector<int32_t> ids(static_cast<size_t>(n));
++  for (int i = 0; i < n; ++i) ids[static_cast<size_t>(i)] = kvp_.page(slot, i);
++  const size_t part = swap_part_bytes(block);
++  for (int c = 0; c < nc_; ++c) {
++    auto &q = fab_.compute(c);
++    q.wait();  // the slot's last step, and any snapshot copy still using the staging buffer
++    if (n > 0) q.memcpy(fork_pages_[c], ids.data(), ids.size() * 4).wait();
++    sycl::event last[kSwapParts];
++    int at = 0;
++    for (const SwapChunk &h : chunks) {
++      if (h.card != c) continue;
++      char *stage = static_cast<char *>(snap_stage_[c]) + static_cast<size_t>(at) * part;
++      char *host = static_cast<char *>(blocks[h.block]) + h.off;
++      auto card = [&](const std::vector<sycl::event> &deps) {
++        if (h.page_bytes) return swap_pages(q, h.base, h.page_bytes, fork_pages_[c] + h.page0, h.bytes / h.page_bytes, stage, out, deps);
++        return out ? k::copy_by_kernel(q, stage, h.base, h.bytes, deps) : k::copy_by_kernel(q, h.base, stage, h.bytes, deps);
++      };
++      if (out) {
++        const sycl::event e = card({last[at]});
++        last[at] = q.memcpy(host, stage, h.bytes, e);
++      } else {
++        const sycl::event e = q.memcpy(stage, host, h.bytes, last[at]);
++        last[at] = card({e});
++      }
++      at = (at + 1) % kSwapParts;
++    }
++    q.wait_and_throw();
++  }
++}
++
++std::shared_ptr<void> Model::swap_out(int slot, int64_t tokens, const std::vector<void *> &blocks, size_t block) {
++  if (!swap_ok(slot)) throw std::logic_error("qwen38 model: a swap of a slot inside a call");
++  if (dflash_) dflash_->settle(slot, std::numeric_limits<int64_t>::max());  // its deferred rows into the rings first
++  swap_copy(slot, tokens, blocks, block, true);
++  return std::make_shared<Seq>(seqs_[static_cast<size_t>(slot)]);
++}
++
++void Model::swap_in(int slot, int64_t tokens, const std::vector<void *> &blocks, size_t block, const std::shared_ptr<void> &state) {
++  if (!state) throw std::invalid_argument("qwen38 model: a swap without its state");
++  if (pf_run_slot() == slot) throw std::logic_error("qwen38 model: a swap into a slot inside a call");
++  if (dflash_) dflash_->settle(slot, 0);  // the slot's deferred rows belong to the sequence before
++  swap_copy(slot, tokens, blocks, block, false);
++  seqs_[static_cast<size_t>(slot)] = *static_cast<const Seq *>(state.get());
++  batch_slots_.erase(std::remove(batch_slots_.begin(), batch_slots_.end(), slot), batch_slots_.end());
++}
++
++}  // namespace xenithium::arch::qwen38
+diff --git a/src/core/batch_engine.cpp b/src/core/batch_engine.cpp
+index a28309b..409de63 100644
+--- a/src/core/batch_engine.cpp
++++ b/src/core/batch_engine.cpp
+@@ -150,6 +150,19 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
+     std::fprintf(stderr, "engine: prefix cache policy: mark at the last call start %d, slot reserve %d, forks reserve unshared pages %d\n",
+                  int(cfg_.prefix_mark_last), int(cfg_.prefix_slot_reserve), int(cfg_.prefix_fork_unshared));
+   tiers_ = std::max(1, m_.rope_tiers());
++  if (cfg_.swap_ram_bytes > 0) {
++    const char *why = !kv_shared_ ? "the slots share no KV pool" : !pc_on_ ? "the prefix cache is off" : tiers_ > 1 ? "YaRN tiers are on"
++                      : m_.swap_blocks(cfg_.swap_min_tokens, cfg_.swap_block_bytes) == 0 ? "this model cannot swap" : nullptr;
++    if (why) {
++      std::fprintf(stderr, "engine: swapping off: %s\n", why);
++    } else {
++      SwapConfig sc;
++      sc.ram_bytes = cfg_.swap_ram_bytes, sc.dir = cfg_.swap_dir, sc.disk_bytes = cfg_.swap_disk_bytes, sc.block_bytes = cfg_.swap_block_bytes;
++      swap_ = std::make_unique<SwapStore>(sc, [this](size_t n) { return m_.swap_alloc(n); }, [this](void *p) { m_.swap_release(p); }, [this] { cv_.notify_one(); });
++      std::fprintf(stderr, "engine: swapping on: %.1f GiB of host RAM%s%s, turns of %.0f s\n", static_cast<double>(cfg_.swap_ram_bytes) / 1073741824.0,
++                   cfg_.swap_dir.empty() ? "" : (", then " + std::to_string(cfg_.swap_disk_bytes >> 30) + " GiB in ").c_str(), cfg_.swap_dir.c_str(), cfg_.swap_turn_s);
++    }
++  }
+   if (cfg_.sample_threads > 1) pool_ = std::make_unique<Pool>(std::min(cfg_.sample_threads, m_.max_rows()) - 1);
+ }
+ 
+@@ -160,6 +173,9 @@ BatchEngine::~BatchEngine() {
+   // otherwise find its snapshot pool held by this one's)
+   if (pc_on_)
+     for (int s = 0; s < static_cast<int>(pc_.size()); ++s) pc_free_snaps(s);
++  for (Away &a : away_) swap_free(a.s);
++  for (auto &r : resume_)
++    if (r->sw) swap_free(*r->sw);
+ }
+ 
+ void BatchEngine::start(EventSink *sink) {
+@@ -1900,10 +1916,24 @@ void BatchEngine::inputs_drop(uint64_t id) {
+ void BatchEngine::preempt_now(size_t i) {
+   Req &r = *active_[i];
+   inputs_drop(r.id);
++  bool cut = true;  // a call of its own was dropped: only its snapshots continue it
+   if (pf_group_leave(r.id)) {
+   } else if (pf_pend_.active && pf_pend_.id == r.id) {  // its split prefill call ends here
+     m_.prefill_abort();
+     pf_pend_.active = false;
++  } else {
++    cut = false;
++  }
++  if (swap_ && !r.sw) {
++    Swapped s;
++    if (!cut && !r.aborted && r.pos > 0 && swap_slot(r.slot, r.pos, true, s)) {
++      r.sw = std::move(s);
++    } else if (SlotCache &c = pc_[static_cast<size_t>(r.slot)]; !c.snaps.empty()) {  // what it read so far, as a chat it finds again
++      c.hist.assign(r.prompt.begin(), r.prompt.begin() + static_cast<std::ptrdiff_t>(std::min(r.prompt.size(), r.prefilled + 1)));
++      c.live = -1;
++      pc_stash(r.slot);
++      c.hist.clear();
++    }
+   }
+   m_.kv_release(r.slot);
+   if (pc_on_) pc_free_snaps(r.slot);  // its pages are gone, and every snapshot over them
+@@ -2085,6 +2115,11 @@ void BatchEngine::pc_stats() {
+   std::lock_guard<std::mutex> lk(stats_mu_);
+   stats_.prefix_snapshots = static_cast<uint32_t>(pc_count_);
+   if (snap_host_bytes_) stats_.prefix_host_bytes = static_cast<uint64_t>(pc_count_) * *snap_host_bytes_;
++  if (swap_) {
++    const SwapStore::Stats s = swap_->stats();
++    stats_.swap_lost = s.lost, stats_.swap_ram_bytes = s.ram_bytes, stats_.swap_disk_bytes = s.disk_bytes;
++    stats_.swap_written_bytes = s.written_bytes, stats_.swap_read_bytes = s.read_bytes;
++  }
+ }
+ 
+ void BatchEngine::pc_free_snaps(int slot) {
+@@ -2115,6 +2150,8 @@ void BatchEngine::pc_evict(int slot) {
+ }
+ 
+ void BatchEngine::pc_clear() {
++  for (Away &a : away_) swap_free(a.s);
++  away_.clear();
+   for (int s = 0; s < static_cast<int>(pc_.size()); ++s) {
+     if (busy(s)) continue;
+     pc_evict(s);
+@@ -2200,6 +2237,14 @@ bool BatchEngine::pc_reserved(int slot, size_t k, int current) const {
+ }
+ 
+ bool BatchEngine::pc_free_one(int current, bool mark) {
++  // chats outside the card hold at most half the store: the oldest goes first
++  size_t out = 0;
++  for (const Away &a : away_) out += a.s.snaps.size();
++  if (out * 2 > static_cast<size_t>(std::max(0, m_.snap_capacity()))) {
++    swap_free(away_.front().s);
++    away_.pop_front();
++    return true;
++  }
+   // a full store gives up a plain (unmarked) snapshot first: of the least recently used slot (the asking slot last), not
+   // a slot's newest unless no other is left. A plain snapshot never displaces a marked one (the next turns' resume points)
+   {
+@@ -2281,10 +2326,252 @@ bool BatchEngine::pc_evict_lru(int keep_a, int keep_b) {
+     if (victim < 0 || pc_[static_cast<size_t>(s)].tick < pc_[static_cast<size_t>(victim)].tick) victim = s;
+   }
+   if (victim < 0) return false;
++  pc_stash(victim);
+   pc_evict(victim);
+   return true;
+ }
+ 
++// ---- swapping (BatchConfig::swap_ram_bytes) ----
++//
++// A sequence that must give its pages up goes to the store (swap_store.hpp) whole. A request's record is pinned: it waits in
++// resume_ and continues on any slot with its next step, drafts included. A finished chat's (away_) may be given up; a
++// prompt that continues it brings it back onto a slot, parked as it was, and place() goes on from there.
++
++void BatchEngine::recompute(Req &r) {
++  if (r.sw) swap_free(*r.sw), r.sw.reset();
++  if (r.generated > 0) {  // recompute the prompt + every emitted token; the next token then comes from that prefill
++    r.prompt.resize(r.prompt_len);
++    r.prompt.insert(r.prompt.end(), r.out.begin(), r.out.end());
++    r.resumed = true;
++  }
++  r.prompt_lps.clear();
++  if (!r.resumed && r.params.prompt_logprobs >= 0) {  // preempted inside its prompt: they are computed again
++    r.prompt_lps.resize(r.prompt.size());
++    r.prompt_lps[0].logprob = std::numeric_limits<float>::quiet_NaN();
++  }
++  r.prefilled = 0;
++  r.pos = 0;
++  r.snap_armed = -1;
++  r.drafts.clear();
++  r.tree.clear();
++}
++
++void BatchEngine::swap_free(Swapped &s) {
++  for (const Snap &x : s.snaps) m_.snap_free(x.id);
++  pc_count_ -= static_cast<int>(s.snaps.size());
++  s.snaps.clear();
++  if (swap_) swap_->drop(s.id);
++}
++
++void BatchEngine::swap_gc() {
++  for (auto it = away_.begin(); it != away_.end();) {
++    if (swap_->alive(it->s.id)) {
++      ++it;
++      continue;
++    }
++    swap_free(it->s);
++    it = away_.erase(it);
++  }
++}
++
++bool BatchEngine::swap_slot(int slot, int64_t tokens, bool pinned, Swapped &out) {
++  constexpr size_t kSwapSnaps = 3;  // the resume points a chat takes along
++  if (!swap_ || !m_.swap_ok(slot) || m_.kv_held_tokens(slot) < tokens) return false;
++  const uint64_t id = swap_->put(m_.swap_blocks(tokens, swap_->block_bytes()), pinned);
++  swap_gc();  // (records given up for it)
++  if (!id) return false;
++  const PhaseScope copying(*this, LoopClock::Phase::restore);
++  out.id = id;
++  out.tokens = tokens;
++  out.state = m_.swap_out(slot, tokens, swap_->blocks(id), swap_->block_bytes());
++  swap_->filled(id);
++  SlotCache &c = pc_[static_cast<size_t>(slot)];
++  while (c.snaps.size() > kSwapSnaps) {
++    const size_t k = pc_victim(c);
++    m_.snap_free(c.snaps[k].id);
++    c.snaps.erase(c.snaps.begin() + static_cast<std::ptrdiff_t>(k));
++    --pc_count_;
++  }
++  out.snaps = std::move(c.snaps);  // (pc_count_ still counts them)
++  c.snaps.clear();
++  std::lock_guard<std::mutex> lk(stats_mu_);
++  stats_.swap_outs++;
++  return true;
++}
++
++void BatchEngine::swap_restore(int slot, Swapped &s) {
++  const PhaseScope copying(*this, LoopClock::Phase::restore);
++  m_.swap_in(slot, s.tokens, swap_->blocks(s.id), swap_->block_bytes(), s.state);
++  swap_->drop(s.id);
++  SlotCache &c = pc_[static_cast<size_t>(slot)];
++  c.snaps = std::move(s.snaps);
++  for (const Snap &x : c.snaps) m_.snap_moved(x.id, slot);
++  c.tick = ++pc_tick_;
++  s = Swapped{};
++  std::lock_guard<std::mutex> lk(stats_mu_);
++  stats_.swap_ins++;
++}
++
++int BatchEngine::take_slot(int64_t need, int64_t spare) {
++  int dst = -1;
++  int64_t avail = m_.kv_free_tokens();
++  for (int s : free_slots_) {
++    avail += m_.kv_held_tokens(s);
++    if (dst < 0) {
++      dst = s;
++      continue;
++    }
++    // an empty slot, else the least recently used
++    const SlotCache &c = pc_[static_cast<size_t>(s)], &p = pc_[static_cast<size_t>(dst)];
++    const bool empty = pc_tip(s) < 0, pempty = pc_tip(dst) < 0;
++    if (empty != pempty ? empty : c.tick < p.tick) dst = s;
++  }
++  const int64_t P = std::max(1, m_.kv_page_tokens());
++  if (dst < 0 || avail < (need + P - 1) / P * P + spare) return -1;
++  free_slots_.erase(std::find(free_slots_.begin(), free_slots_.end(), dst));
++  pc_stash(dst);
++  pc_evict(dst);
++  m_.begin(dst);
++  while (!m_.kv_reserve(dst, need))
++    if (!pc_evict_lru(dst, -1)) {  // (pages shared between slots count twice above)
++      m_.kv_release(dst);
++      free_slots_.push_back(dst);
++      return -1;
++    }
++  return dst;
++}
++
++int BatchEngine::swap_resume(Req &r) {
++  auto fetch = [&] { return swap_->fetch(r.sw->id); };
++  SwapStore::State st = fetch();
++  if (st == SwapStore::State::lost) return -1;
++  if (st == SwapStore::State::loading) {
++    swap_wait_ = true;
++    return 0;
++  }
++  const bool reading = r.prefilled < r.prompt.size();
++  const int64_t ahead = m_.kv_ahead(std::max(m_.draft_depth(1), m_.wide_depth()));
++  const int64_t need = std::min<int64_t>(m_.capacity(), reading ? static_cast<int64_t>(r.prompt.size()) + m_.max_rows() : r.pos + ahead);
++  // room for the running ones to grow, or the next page one of them needs would send this one away again
++  const int64_t spare = static_cast<int64_t>(active_.size()) * std::min<int64_t>(8192, m_.kv_pool_tokens() / 32);
++  const int slot = take_slot(need, spare);
++  if (slot < 0) {
++    swap_short_ = true;
++    return 0;
++  }
++  st = fetch();  // (a parked chat moved out meanwhile may have taken its RAM: its file has it)
++  if (st != SwapStore::State::ready) {
++    m_.kv_release(slot);
++    free_slots_.push_back(slot);
++    if (st == SwapStore::State::lost) return -1;
++    swap_wait_ = true;
++    return 0;
++  }
++  swap_restore(slot, *r.sw);
++  r.sw.reset();
++  SlotCache &c = pc_[static_cast<size_t>(slot)];
++  c.tier = r.tier;
++  r.slot = slot;
++  r.t_turn = clock::now();
++  m_.steer_begin(slot, r.id, r.params, r.generated > 0 ? std::span<const int32_t>(r.out) : std::span<const int32_t>());
++  return 1;
++}
++
++void BatchEngine::pc_stash(int slot) {
++  SlotCache &c = pc_[static_cast<size_t>(slot)];
++  const int64_t tip = pc_tip(slot);
++  if (!swap_ || tip < cfg_.swap_min_tokens || static_cast<int64_t>(c.hist.size()) < tip) return;
++  for (auto it = away_.begin(); it != away_.end();) {
++    const int64_t L = lcp2(c.hist, it->meta.hist.data(), it->meta.hist.size(), {});
++    if (L >= tip && it->s.tokens >= tip) return;  // that one continues whatever this one does
++    if (L >= it->s.tokens) {  // an earlier state of this chat
++      swap_free(it->s);
++      it = away_.erase(it);
++    } else {
++      ++it;
++    }
++  }
++  Swapped s;
++  if (!swap_slot(slot, tip, false, s)) return;
++  Away a;
++  a.s = std::move(s);
++  a.meta.hist = std::move(c.hist);
++  a.meta.live = c.live, a.meta.tier = c.tier, a.meta.pend = c.pend, a.meta.head = c.head;
++  c.hist.clear();
++  away_.push_back(std::move(a));
++}
++
++int BatchEngine::swap_find(const std::vector<int32_t> &T, int64_t need, int tier, int64_t have) {
++  const int64_t TN = static_cast<int64_t>(T.size());
++  size_t best = away_.size();
++  int64_t R = have + std::max<int64_t>(1, cfg_.swap_min_tokens / 4) - 1;  // less gained than this is read faster than copied
++  for (size_t i = 0; i < away_.size(); ++i) {
++    const Away &a = away_[i];
++    if (a.meta.tier != tier) continue;
++    const int64_t L = lcp2(T, a.meta.hist.data(), a.meta.hist.size(), {}) - (m_.prefix_strict() ? 1 : 0);
++    auto serves = [&](int64_t p) { return p > R && p <= L && p < TN; };
++    if (serves(a.meta.live)) R = a.meta.live, best = i;
++    for (const Snap &x : a.s.snaps)
++      if (serves(x.pos)) R = x.pos, best = i;
++  }
++  if (best == away_.size()) return 0;
++  const uint64_t id = away_[best].s.id;
++  auto wait = [&](bool drive) {
++    (drive ? swap_wait_ : swap_short_) = true;
++    return -1;
++  };
++  SwapStore::State st = swap_->fetch(id);
++  if (st == SwapStore::State::ready) {
++    const int64_t tokens = away_[best].s.tokens;
++    const int slot = take_slot(tokens, std::max<int64_t>(0, need - tokens));
++    if (slot < 0) return wait(false);
++    free_slots_.push_back(slot);  // parked, as it was
++    const auto it = std::find_if(away_.begin(), away_.end(), [&](const Away &a) { return a.s.id == id; });  // (take_slot may have moved it)
++    if (it == away_.end()) {
++      m_.kv_release(slot);
++      return 0;
++    }
++    st = swap_->fetch(id);
++    if (st == SwapStore::State::ready) {
++      Away a = std::move(*it);
++      away_.erase(it);
++      swap_restore(slot, a.s);
++      SlotCache &c = pc_[static_cast<size_t>(slot)];
++      c.hist = std::move(a.meta.hist);
++      c.live = a.meta.live, c.tier = a.meta.tier, c.pend = a.meta.pend, c.head = a.meta.head;
++      c.parked = clock::now();
++      return 1;
++    }
++    m_.kv_release(slot);
++  }
++  if (st == SwapStore::State::loading) return wait(true);
++  swap_gc();
++  return 0;
++}
++
++bool BatchEngine::swap_turn(const std::vector<std::pair<size_t, Finish>> &done) {
++  const auto now = clock::now();
++  if (now < swap_retry_) return false;
++  size_t best = active_.size();
++  for (size_t i = 0; i < active_.size(); ++i) {
++    const Req &r = *active_[i];
++    if (r.preempt) return false;  // someone leaves in this loop already
++    if (r.pos <= 0 || dsec(now - r.t_turn).count() < cfg_.swap_turn_s || !m_.swap_ok(r.slot)) continue;
++    if (std::any_of(done.begin(), done.end(), [&](const auto &d) { return d.first == i; })) return false;
++    if (pf_pend_.active && (pf_pend_.id == r.id || std::any_of(pf_pend_.group.begin(), pf_pend_.group.end(), [&](const auto &g) { return g.id == r.id; }))) continue;
++    if (best == active_.size() || r.t_turn < active_[best]->t_turn) best = i;
++  }
++  if (best == active_.size()) return false;
++  Swapped s;
++  if (!swap_slot(active_[best]->slot, active_[best]->pos, true, s)) {  // no room: it runs on, never recomputed for a turn
++    swap_retry_ = now + std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(cfg_.swap_turn_s));
++    return false;
++  }
++  active_[best]->sw = std::move(s);
++  preempt_now(best);
++  return true;
++}
++
+ // ---- KV lending vs the prefix cache (BatchConfig::lend_park_s / lend_pressure) ----
+ 
+ void BatchEngine::lend_park_timeout() {
+@@ -2420,8 +2707,14 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
+     m_.note_prompt(slot,static_cast<int64_t>(T.size()),0);
+     return slot;
+   }
+-  // 1. the longest usable cached prefix: a parked slot's live state or any slot's snapshot
++  // 1. the longest usable cached prefix: a parked slot's live state or any slot's snapshot; a longer one outside the card
++  //    comes back onto a slot first
+   PcCand best = use_cache ? pc_find(T, tier) : PcCand{};
++  if (use_cache && !away_.empty()) {
++    const int got = swap_find(T, need, tier, best.src >= 0 ? best.R : 0);
++    if (got < 0) return -1;
++    if (got > 0) best = pc_find(T, tier);
++  }
+   const int64_t TN = static_cast<int64_t>(T.size());
+   // XEN_PC_LCP_LOG=1 (diagnostic): per placement, every slot's common prefix with the prompt and its snapshots
+   // (position, m = a mark), so a re-prefill can be told apart: the snapshot gone (evicted) or the prompt differing earlier
+@@ -2518,6 +2811,7 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
+     if (kv_shared_) m_.kv_trim(dst, best.R);
+     pc_drop(dst, best.R);  // it writes from R on: later snapshots are over pages it overwrites
+   } else {
++    pc_stash(dst);
+     pc_evict(dst);
+     m_.begin(dst);
+     if (tiers_ > 1) m_.set_rope_tier(dst, tier);  // a fork's snapshot brings the same tier
+@@ -2640,6 +2934,7 @@ void BatchEngine::loop() {
+             stats_.waiting--;
+             stats_.finished_by[static_cast<int>(Finish::cancelled)]++;
+             stats_.e2e.observe(dsec(clock::now() - (*it)->t_submit).count());
++            if ((*it)->sw) swap_free(*(*it)->sw);
+             resume_.erase(it);
+             found = true;
+             break;
+@@ -2675,17 +2970,44 @@ void BatchEngine::loop() {
+     // continues a cached prefix of the prompt (prefilled = pos = the tokens already on the slot).
+     auto pf_need = [&](size_t prompt) { return std::min<int64_t>(m_.capacity(), static_cast<int64_t>(prompt) + m_.max_rows()); };
+     bool kv_blocked = false;
+-    while (!resume_.empty() && !free_slots_.empty()) {
++    swap_wait_ = swap_short_ = false;
++    if (swap_) swap_->poll(), swap_gc();
++    // with turns the wait decides: a new request that came before the next one to resume left its slot goes first
++    auto newcomer_first = [&] {
++      return swap_ && !resume_.empty() &&
++             std::any_of(waiting_.begin(), waiting_.end(), [&](const Submit &w) { return !w.held && w.t_submit < resume_.front()->t_wait; });
++    };
++    while (!resume_.empty() && !free_slots_.empty() && !newcomer_first()) {
+       Req &r = *resume_.front();
++      if (r.sw) {
++        const int got = swap_resume(r);
++        if (got == 0) {
++          kv_blocked = true;
++          break;
++        }
++        if (got > 0) {
++          active_.push_back(std::move(resume_.front()));
++          resume_.pop_front();
++          std::lock_guard<std::mutex> lk(stats_mu_);
++          stats_.waiting--;
++          stats_.running = static_cast<uint32_t>(active_.size());
++          continue;
++        }
++        recompute(r);
++        std::lock_guard<std::mutex> lk(stats_mu_);
++        stats_.preemptions++;  // its KV is computed again after all
++      }
+       int64_t start = 0;
+       const bool lps = !r.resumed && r.params.prompt_logprobs >= 0;  // preempted inside its prompt: every row's logprobs again
+       const int tier = tier_for(static_cast<int64_t>(r.prompt.size()), r.params.max_tokens - r.generated);
+       const int slot = place(r.prompt, pf_need(r.prompt.size()), !lps, start, tier);
+       if (slot < 0) {
+         kv_blocked = true;
++        swap_short_ = !swap_wait_;
+         break;
+       }
+       r.slot = slot;
++      r.t_turn = clock::now();
+       r.tier = tier;
+       r.prefilled = static_cast<size_t>(start);
+       r.pos = start;
+@@ -2722,7 +3044,7 @@ void BatchEngine::loop() {
+     } elig{waiting_, {}};
+     for (size_t i = 0; i < waiting_.size(); ++i)
+       if (!waiting_[i].held) elig.idx.push_back(i);
+-    while (!kv_blocked && resume_.empty() && elig.size() > 0 && free_slots_.size() > nheld) {
++    while (!kv_blocked && (resume_.empty() || newcomer_first()) && elig.size() > 0 && free_slots_.size() > nheld) {
+       const auto now = clock::now();
+       const size_t ke = admission_pick(
+           elig, cfg_.admission, [](const Submit &s) { return s.params.max_tokens; },
+@@ -2754,7 +3076,10 @@ void BatchEngine::loop() {
+             continue;
+           }
+           slot = place(w.prompt, pf_need(w.prompt.size()), w.params.prompt_logprobs < 0, start, tier);
+-          if (slot < 0) break;  // waits for pages (the pick stays first)
++          if (slot < 0) {  // waits for pages (the pick stays first)
++            swap_short_ = !swap_wait_;
++            break;
++          }
+         }
+       }
+       Submit s = std::move(waiting_[k]);
+@@ -2817,7 +3142,7 @@ void BatchEngine::loop() {
+         r->lk_used = false;
+       }
+       r->t_submit = s.t_submit;
+-      r->t_admit = now;
++      r->t_admit = r->t_turn = now;
+       active_.push_back(std::move(r));
+       std::lock_guard<std::mutex> lk(stats_mu_);
+       stats_.running = static_cast<uint32_t>(active_.size());
+@@ -3340,6 +3665,8 @@ void BatchEngine::loop() {
+       }
+     }
+ 
++    if (swap_ && swap_short_) swap_turn(done);  // the next in line takes the place of the one that ran longest
++
+     // 5. retire (highest index first so the others stay valid), stats, hand off; the preempted requests leave
+     //    their slots for resume_ (the same pass, so every index stays valid)
+     {
+@@ -3361,20 +3688,8 @@ void BatchEngine::loop() {
+         m_.steer_end(r->slot, true);
+         r->slot = -1;
+         r->preempt = false;
+-        if (r->generated > 0) {  // recompute the prompt + every emitted token; the next token then comes from that prefill
+-          r->prompt.resize(r->prompt_len);
+-          r->prompt.insert(r->prompt.end(), r->out.begin(), r->out.end());
+-          r->resumed = true;
+-        }
+-        r->prompt_lps.clear();
+-        if (!r->resumed && r->params.prompt_logprobs >= 0) {  // preempted inside its prompt: they are computed again
+-          r->prompt_lps.resize(r->prompt.size());
+-          r->prompt_lps[0].logprob = std::numeric_limits<float>::quiet_NaN();
+-        }
+-        r->prefilled = 0;
+-        r->pos = 0;
+-        r->drafts.clear();
+-        r->tree.clear();
++        r->t_wait = clock::now();
++        if (!r->sw) recompute(*r);
+         pre.push_back(std::move(r));
+       }
+       // oldest admitted resumes first
+@@ -3382,7 +3697,7 @@ void BatchEngine::loop() {
+       for (auto &r : pre) resume_.push_back(std::move(r));
+       if (!pre.empty()) {
+         std::lock_guard<std::mutex> lk(stats_mu_);
+-        stats_.preemptions += pre.size();
++        stats_.preemptions += static_cast<uint64_t>(std::count_if(resume_.end() - static_cast<std::ptrdiff_t>(pre.size()), resume_.end(), [](const auto &r) { return !r->sw; }));
+         stats_.waiting += static_cast<uint32_t>(pre.size());
+         stats_.running = static_cast<uint32_t>(active_.size());
+       }
+@@ -3403,6 +3718,11 @@ void BatchEngine::loop() {
+     log_gen_tokens_ += gen_add;
+     if (!events_.empty() && sink_) sink_->on_events(events_.data(), events_.size());
+ 
++    if (swap_ && active_.empty() && swap_wait_) {  // nothing to run until the drive delivers
++      std::unique_lock<std::mutex> lk(mu_);
++      cv_.wait_for(lk, std::chrono::milliseconds(20));
++    }
++
+     if (cfg_.log_interval_s > 0) {
+       const auto now = clock::now();
+       if (dsec(now - log_at_).count() >= cfg_.log_interval_s && (!step_ms_.empty() || log_prefill_tokens_)) {
+diff --git a/src/core/swap_store.cpp b/src/core/swap_store.cpp
+new file mode 100644
+index 0000000..e08ad26
+--- /dev/null
++++ b/src/core/swap_store.cpp
+@@ -0,0 +1,346 @@
++#include "xenithium/core/swap_store.hpp"
++
++#include <algorithm>
++#include <cerrno>
++#include <charconv>
++#include <chrono>
++#include <csignal>
++#include <cstdio>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <stdexcept>
++#include <utility>
++
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <sys/statvfs.h>
++#include <unistd.h>
++
++namespace xenithium::core {
++
++namespace fs = std::filesystem;
++
++namespace {
++// Four lanes of multiply and add over 8-byte words: a flipped or misplaced word changes it
++uint64_t sum_of(uint64_t h, const void *p, size_t bytes) {
++  constexpr uint64_t K = 0x9E3779B97F4A7C15ull;
++  uint64_t a[4] = {h ^ 1, h ^ 2, h ^ 3, h ^ 4};
++  const auto *w = static_cast<const uint64_t *>(p);
++  const size_t n = bytes / 8;
++  for (size_t i = 0; i + 4 <= n; i += 4)
++    for (size_t j = 0; j < 4; ++j) a[j] = (a[j] ^ w[i + j]) * K, a[j] ^= a[j] >> 29;
++  for (uint64_t x : a) h = (h ^ x) * K, h ^= h >> 32;
++  return h;
++}
++
++bool io_all(int fd, char *p, size_t n, off_t at, bool write) {
++  while (n > 0) {
++    const ssize_t k = write ? ::pwrite(fd, p, n, at) : ::pread(fd, p, n, at);
++    if (k < 0 && errno == EINTR) continue;
++    if (k <= 0) return false;
++    p += k, n -= static_cast<size_t>(k), at += k;
++  }
++  return true;
++}
++
++int open_direct(const std::string &path, int flags) {
++  int fd = ::open(path.c_str(), flags | O_CLOEXEC | O_DIRECT, 0600);
++  if (fd < 0 && errno == EINVAL) fd = ::open(path.c_str(), flags | O_CLOEXEC, 0600);  // a file system without O_DIRECT (tmpfs)
++  return fd;
++}
++}  // namespace
++
++SwapStore::SwapStore(SwapConfig cfg, Alloc alloc, std::function<void(void *)> release, std::function<void()> wake)
++    : cfg_(std::move(cfg)), alloc_(std::move(alloc)), release_(std::move(release)), wake_(std::move(wake)) {
++  if (cfg_.block_bytes == 0 || cfg_.block_bytes % 4096) throw std::invalid_argument("swap store: blocks are whole 4 KiB pages");
++  max_blocks_ = cfg_.ram_bytes / cfg_.block_bytes;
++  if (cfg_.dir.empty()) return;
++  std::error_code ec;
++  fs::create_directories(cfg_.dir, ec);
++  if (::access(cfg_.dir.c_str(), W_OK) != 0) {
++    std::fprintf(stderr, "swap: %s is not writable: swapped chats stay in RAM only\n", cfg_.dir.c_str());
++    cfg_.dir.clear();
++    return;
++  }
++  for (const auto &e : fs::directory_iterator(cfg_.dir, ec)) {  // <pid>-<id>.kv[.tmp|.hold] of a process that is gone
++    const std::string n = e.path().filename().string();
++    long pid = 0;
++    const auto [end, err] = std::from_chars(n.data(), n.data() + n.size(), pid);
++    if (err != std::errc{} || end == n.data() + n.size() || *end != '-' || n.find(".kv") == std::string::npos || pid <= 0) continue;
++    if (pid == ::getpid() || (::kill(static_cast<pid_t>(pid), 0) != 0 && errno == ESRCH)) fs::remove(e.path(), ec);
++  }
++  worker_ = std::thread([this] { work(); });
++}
++
++SwapStore::~SwapStore() {
++  if (worker_.joinable()) {
++    {
++      std::lock_guard<std::mutex> lk(mu_);
++      quit_ = true;
++    }
++    cv_.notify_all();
++    worker_.join();
++  }
++  std::error_code ec;
++  for (auto &[id, r] : recs_)
++    if (!r.path.empty()) fs::remove(r.path, ec), fs::remove(r.path + ".hold", ec), fs::remove(r.path + ".tmp", ec);
++  for (void *p : all_) release_(p);
++}
++
++void SwapStore::give(Rec &r) {
++  used_blocks_ -= r.blocks.size();
++  free_.insert(free_.end(), r.blocks.begin(), r.blocks.end());
++  r.blocks.clear();
++}
++
++void SwapStore::hold(const Rec &r, bool on) const {
++  if (r.path.empty()) return;
++  std::error_code ec;
++  if (on) std::ofstream(r.path + ".hold") << ::getpid() << '\n';
++  else fs::remove(r.path + ".hold", ec);
++}
++
++void SwapStore::erase(uint64_t id) {
++  Rec &r = recs_.at(id);
++  if (r.job != Job::none) {  // the worker reads or fills its blocks
++    r.dropped = true;
++    return;
++  }
++  give(r);
++  if (r.on_disk) {
++    std::error_code ec;
++    fs::remove(r.path, ec);
++    st_.disk_bytes -= r.n * cfg_.block_bytes;
++  }
++  hold(r, false);
++  recs_.erase(id);
++}
++
++void SwapStore::drop(uint64_t id) {
++  if (recs_.contains(id)) erase(id);
++}
++
++bool SwapStore::take(size_t n, std::vector<void *> &out, uint64_t keep) {
++  if (n > max_blocks_) return false;
++  // the least recently used record a test accepts (0: none)
++  auto lru = [&](auto &&ok) {
++    uint64_t best = 0;
++    for (const auto &[id, r] : recs_)
++      if (id != keep && !r.dropped && r.job == Job::none && r.full && !r.blocks.empty() && ok(r) && (!best || r.tick < recs_.at(best).tick)) best = id;
++    return best;
++  };
++  while (max_blocks_ - used_blocks_ < n) {
++    if (const uint64_t id = lru([](const Rec &r) { return r.on_disk; })) give(recs_.at(id));  // its file has it
++    else if (const uint64_t old = lru([](const Rec &r) { return !r.pinned; })) ++st_.lost, erase(old);
++    else return false;
++  }
++  while (free_.size() < n) {
++    void *p = alloc_(cfg_.block_bytes);
++    if (!p) return false;
++    all_.push_back(p);
++    free_.push_back(p);
++  }
++  out.assign(free_.end() - static_cast<std::ptrdiff_t>(n), free_.end());
++  free_.resize(free_.size() - n);
++  used_blocks_ += n;
++  return true;
++}
++
++uint64_t SwapStore::put(size_t n, bool pinned) {
++  poll();
++  std::vector<void *> b;
++  if (n == 0 || !take(n, b, 0)) return 0;
++  const uint64_t id = next_++;
++  Rec &r = recs_[id];
++  r.blocks = std::move(b);
++  r.n = n;
++  r.pinned = pinned;
++  r.tick = ++tick_;
++  return id;
++}
++
++void SwapStore::filled(uint64_t id) {
++  recs_.at(id).full = true;
++  poll();
++}
++
++SwapStore::State SwapStore::fetch(uint64_t id) {
++  poll();
++  const auto it = recs_.find(id);
++  if (it == recs_.end() || it->second.dropped) return State::lost;
++  Rec &r = it->second;
++  r.tick = ++tick_;
++  if (r.job == Job::read) return State::loading;
++  if (!r.blocks.empty()) return State::ready;  // (also while it is being written)
++  std::vector<void *> b;
++  if (!take(r.n, b, id)) {
++    if (loads_ > 0 || writes_ > 0 || write_next(true)) return State::loading;  // RAM comes free when that ends
++    ++st_.lost;
++    erase(id);
++    return State::lost;
++  }
++  r.blocks = std::move(b);
++  push(id, r, Job::read);
++  return State::loading;
++}
++
++bool SwapStore::disk_room(size_t bytes) {
++  if (bytes > cfg_.disk_bytes) return false;
++  while (st_.disk_bytes + bytes > cfg_.disk_bytes) {  // the oldest unpinned file goes; a record still in RAM keeps that copy
++    uint64_t best = 0;
++    for (const auto &[id, r] : recs_)
++      if (r.on_disk && r.job == Job::none && (!r.pinned || !r.blocks.empty()) && (!best || r.tick < recs_.at(best).tick)) best = id;
++    if (!best) return false;
++    Rec &r = recs_.at(best);
++    if (r.blocks.empty()) {
++      ++st_.lost;
++      erase(best);
++      continue;
++    }
++    std::error_code ec;
++    fs::remove(r.path, ec);
++    hold(r, false);
++    r.on_disk = false;
++    r.no_write = true;
++    st_.disk_bytes -= r.n * cfg_.block_bytes;
++  }
++  struct statvfs v {};
++  return ::statvfs(cfg_.dir.c_str(), &v) == 0 && static_cast<uint64_t>(v.f_bavail) * v.f_frsize >= bytes + cfg_.disk_keep_free;
++}
++
++void SwapStore::push(uint64_t id, Rec &r, Job job) {
++  r.job = job;
++  (job == Job::read ? loads_ : writes_)++;
++  {
++    std::lock_guard<std::mutex> lk(mu_);
++    Work w{id, job, r.blocks, r.path, r.sum, false};
++    if (job == Job::read) todo_.push_front(std::move(w));  // a chat waits for it
++    else todo_.push_back(std::move(w));
++  }
++  cv_.notify_one();
++}
++
++void SwapStore::poll() {
++  if (!worker_.joinable()) return;
++  std::deque<Work> got;
++  {
++    std::lock_guard<std::mutex> lk(mu_);
++    got.swap(done_);
++  }
++  for (Work &w : got) {
++    Rec &r = recs_.at(w.id);
++    r.job = Job::none;
++    (w.job == Job::read ? loads_ : writes_)--;
++    const size_t bytes = r.n * cfg_.block_bytes;
++    if (w.job == Job::write) {
++      if (w.ok) {
++        r.on_disk = true;
++        r.sum = w.sum;
++        st_.disk_bytes += bytes;
++        st_.written_bytes += bytes;
++        if (r.pinned && !r.dropped) hold(r, true);
++      } else {
++        r.no_write = true;
++      }
++    } else if (w.ok) {
++      st_.read_bytes += bytes;
++    } else {
++      ++st_.lost;
++      r.dropped = true;  // its file is gone or damaged
++    }
++    if (r.dropped) erase(w.id);
++  }
++  write_next(false);
++}
++
++// Starts writing the least recently used record the drive does not have yet; ahead of need only while the RAM that could not
++// be given up at once is past 3/4 of the budget. False: nothing started.
++bool SwapStore::write_next(bool now) {
++  if (!worker_.joinable() || writes_ > 0) return false;
++  uint64_t best = 0;
++  size_t clean = 0;  // blocks that can be given up already
++  for (const auto &[id, r] : recs_) {
++    if (r.blocks.empty() || !r.full || r.job != Job::none) continue;
++    if (r.on_disk) clean += r.blocks.size();
++    else if (!r.no_write && (!best || r.tick < recs_.at(best).tick)) best = id;
++  }
++  if (!best || (!now && (used_blocks_ - clean) * 4 <= max_blocks_ * 3)) return false;
++  Rec &r = recs_.at(best);
++  if (!disk_room(r.n * cfg_.block_bytes)) {
++    r.no_write = true;
++    return false;
++  }
++  if (r.path.empty()) r.path = cfg_.dir + "/" + std::to_string(::getpid()) + "-" + std::to_string(best) + ".kv";
++  push(best, r, Job::write);
++  return true;
++}
++
++bool SwapStore::run(Work &w) {
++  const std::string tmp = w.path + ".tmp";
++  const bool wr = w.job == Job::write;
++  const int fd = wr ? open_direct(tmp, O_WRONLY | O_CREAT | O_TRUNC) : open_direct(w.path, O_RDONLY);
++  if (fd < 0) return false;
++  uint64_t h = 0;
++  bool ok = true;
++  for (size_t i = 0; ok && i < w.blocks.size(); ++i) {
++    {
++      std::lock_guard<std::mutex> lk(mu_);
++      if (quit_) ok = false;
++    }
++    auto *p = static_cast<char *>(w.blocks[i]);
++    if (ok && wr) h = sum_of(h, p, cfg_.block_bytes);
++    ok = ok && io_all(fd, p, cfg_.block_bytes, static_cast<off_t>(i * cfg_.block_bytes), wr);
++    if (ok && !wr) h = sum_of(h, p, cfg_.block_bytes);
++  }
++  if (!wr) {
++    ::futimens(fd, nullptr);  // used now: the janitor removes the longest unused first
++    ::close(fd);
++    if (ok && h != w.sum) std::fprintf(stderr, "swap: %s is damaged: its chat is read again\n", w.path.c_str());
++    return ok && h == w.sum;
++  }
++  ok = ::fdatasync(fd) == 0 && ok;
++  ok = ::close(fd) == 0 && ok;
++  ok = ok && ::rename(tmp.c_str(), w.path.c_str()) == 0;
++  if (!ok) ::unlink(tmp.c_str());
++  w.sum = h;
++  return ok;
++}
++
++void SwapStore::work() {
++  std::unique_lock<std::mutex> lk(mu_);
++  while (true) {
++    cv_.wait(lk, [&] { return quit_ || !todo_.empty(); });
++    if (quit_) return;
++    Work w = std::move(todo_.front());
++    todo_.pop_front();
++    busy_ = true;
++    lk.unlock();
++    w.ok = run(w);
++    lk.lock();
++    done_.push_back(std::move(w));
++    busy_ = false;
++    idle_cv_.notify_all();
++    lk.unlock();
++    if (wake_) wake_();
++    lk.lock();
++  }
++}
++
++void SwapStore::wait_idle() {
++  if (!worker_.joinable()) return;
++  {
++    std::unique_lock<std::mutex> lk(mu_);
++    idle_cv_.wait(lk, [&] { return todo_.empty() && !busy_; });
++  }
++  poll();
++}
++
++SwapStore::Stats SwapStore::stats() const {
++  Stats s = st_;
++  s.ram_bytes = ram_used();
++  s.records = static_cast<uint32_t>(recs_.size());
++  return s;
++}
++
++}  // namespace xenithium::core
+diff --git a/src/server/server.cpp b/src/server/server.cpp
+index a71d9ac..c05d6f2 100644
+--- a/src/server/server.cpp
++++ b/src/server/server.cpp
+@@ -2060,6 +2060,13 @@ struct Server::Impl final : core::EventSink {
+     if (st.kv_pool_tokens > 0) {  // the shared KV pool
+       metric("vllm:kv_cache_usage_perc", "gauge", "KV pool usage (1 = full).", static_cast<double>(st.kv_used_tokens) / static_cast<double>(st.kv_pool_tokens));
+       metric("vllm:num_preemptions_total", "counter", "Requests preempted to free KV pages.", static_cast<double>(st.preemptions));
++      metric("xenithium:swap_outs_total", "counter", "Sequences moved out of the card (XEN_SWAP_RAM_GIB).", static_cast<double>(st.swap_outs));
++      metric("xenithium:swap_ins_total", "counter", "Sequences moved back onto the card.", static_cast<double>(st.swap_ins));
++      metric("xenithium:swap_lost_total", "counter", "Swapped sequences given up or damaged: their tokens are read again.", static_cast<double>(st.swap_lost));
++      metric("xenithium:swap_ram_bytes", "gauge", "Host RAM the swapped sequences hold.", static_cast<double>(st.swap_ram_bytes));
++      metric("xenithium:swap_disk_bytes", "gauge", "Drive space the swapped sequences hold.", static_cast<double>(st.swap_disk_bytes));
++      metric("xenithium:swap_written_bytes_total", "counter", "Bytes of swapped sequences written to the drive.", static_cast<double>(st.swap_written_bytes));
++      metric("xenithium:swap_read_bytes_total", "counter", "Bytes of swapped sequences read from the drive.", static_cast<double>(st.swap_read_bytes));
+       metric("xenithium:kv_pool_tokens", "gauge", "Tokens of KV in the shared pool.", static_cast<double>(st.kv_pool_tokens));
+       metric("xenithium:kv_used_tokens", "gauge", "Pool tokens held by running requests (and parked prefix-cache sequences).", static_cast<double>(st.kv_used_tokens));
+     }
+diff --git a/src/settings/catalog/diagnostics.cpp b/src/settings/catalog/diagnostics.cpp
+index c8060fc..17ed444 100644
+--- a/src/settings/catalog/diagnostics.cpp
++++ b/src/settings/catalog/diagnostics.cpp
+@@ -166,6 +166,32 @@ constexpr Setting kEntries[] = {
+         "text looks like one (`<tool_call>`, `<function=` or `<parameter=` in it, call markup the parser saw, or an answer that ends on `:` at a "
+         "stop), and one `TOOL_PARSE_RECOVERED` line when a call was read from a malformed form. Each line names the reason and carries the last "
+         "600 bytes of the generated text.<br><br>Takes: nothing measurable. The log holds part of the replies."},
++    {.key = "XEN_SWAP_RAM_GIB", .label = "Swap host memory", .group = Group::diagnostics, .kind = Kind::text, .bounds = {.empty_ok = true},
++     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
++     .brief = "GiB of host RAM for whole chats moved out of a full KV pool; they continue where they stopped instead of being read again. Needs a shared "
++         "pool (`XEN_KV_POOL_TOKENS`) and the prefix cache.\n"
++         "\n"
++         "`empty`  off (the default)\n"
++         "\n"
++         "Gives: + chats that together exceed the pool take turns without reading a token twice.\n"
++         "Takes: - host RAM, pinned as it is used. The other chats pause while one is copied."},
++    {.key = "XEN_SWAP_DIR", .label = "Swap folder", .group = Group::diagnostics, .kind = Kind::text, .bounds = {.empty_ok = true},
++     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
++     .brief = "Folder for swapped chats once `XEN_SWAP_RAM_GIB` fills up. Files are written in the background and removed when the server ends.\n"
++         "\n"
++         "`empty`  host RAM only (the default)\n"
++         "\n"
++         "Takes: - writes on that drive. 100K tokens of Qwen4-35B-A3B are about 0.9 GB."},
++    {.key = "XEN_SWAP_DISK_GIB", .label = "Swap folder size", .group = Group::diagnostics, .kind = Kind::text, .bounds = {.empty_ok = true},
++     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
++     .brief = "GiB the files in `XEN_SWAP_DIR` may take (`empty` = 16). The least recently used go first. Nothing is written that would leave less than 10 GiB "
++         "free on the drive."},
++    {.key = "XEN_SWAP_TURN_S", .label = "Swap turn", .group = Group::diagnostics, .kind = Kind::text, .bounds = {.empty_ok = true},
++     .delivery = Delivery::environment, .needs = {Capability::layer_pipeline}, .hidden = true,
++     .brief = "Seconds a chat runs before one that waits for its pages may take its place (`empty` = 30).\n"
++         "\n"
++         "Gives (more): + fewer copies.\n"
++         "Takes (more): - waiting chats stand still longer."},
+     {.key = "XEN_PC_LCP_LOG", .label = "Prefix cache placement log", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+      .delivery = Delivery::environment, .hidden = true,
+      .brief = "Diagnostic for the prefix cache: one log line per request placement with every slot's common prefix with the prompt and its snapshots. "
+diff --git a/tests/data/settings_catalog.json b/tests/data/settings_catalog.json
+index f25c798..63c2152 100644
+--- a/tests/data/settings_catalog.json
++++ b/tests/data/settings_catalog.json
+@@ -182,6 +182,10 @@
+ {"key":"XEN_GRAPH_ROOM_MIB","flag":"","group":"diagnostics","kind":"integer","default":"","bounds":{"lo":0,"empty_ok":true},"delivery":"environment","needs":["dense_step"],"output":"same","hidden":true},
+ {"key":"XEN_REQ_LOG","flag":"","group":"diagnostics","kind":"toggle","default":"","bounds":{"empty_ok":true},"delivery":"environment","needs":[],"output":"same","hidden":true},
+ {"key":"XEN_TOOL_PARSE_LOG","flag":"","group":"diagnostics","kind":"toggle","default":"","bounds":{"empty_ok":true},"delivery":"environment","needs":[],"output":"same","hidden":true},
++{"key":"XEN_SWAP_RAM_GIB","flag":"","group":"diagnostics","kind":"text","default":"","bounds":{"empty_ok":true},"delivery":"environment","needs":["layer_pipeline"],"output":"same","hidden":true},
++{"key":"XEN_SWAP_DIR","flag":"","group":"diagnostics","kind":"text","default":"","bounds":{"empty_ok":true},"delivery":"environment","needs":["layer_pipeline"],"output":"same","hidden":true},
++{"key":"XEN_SWAP_DISK_GIB","flag":"","group":"diagnostics","kind":"text","default":"","bounds":{"empty_ok":true},"delivery":"environment","needs":["layer_pipeline"],"output":"same","hidden":true},
++{"key":"XEN_SWAP_TURN_S","flag":"","group":"diagnostics","kind":"text","default":"","bounds":{"empty_ok":true},"delivery":"environment","needs":["layer_pipeline"],"output":"same","hidden":true},
+ {"key":"XEN_PC_LCP_LOG","flag":"","group":"diagnostics","kind":"toggle","default":"","bounds":{"empty_ok":true},"delivery":"environment","needs":[],"output":"same","hidden":true},
+ {"key":"XEN_DEPTH_TRACE","flag":"","group":"diagnostics","kind":"toggle","default":"","bounds":{"empty_ok":true},"delivery":"environment","needs":[],"output":"same","hidden":true},
+ {"key":"XEN_QSA_TRIAL_ROUTE_LOG","flag":"","group":"diagnostics","kind":"toggle","default":"","bounds":{"empty_ok":true},"delivery":"environment","needs":["trained_select"],"output":"same","hidden":true},
+@@ -198,7 +202,7 @@
+ {"key":"XEN_STEERING","flag":"--steering","group":"adapters","kind":"path","default":"","bounds":{"empty_ok":true},"delivery":"flag","needs":["arch_listed"],"output":"numerics","hidden":false,"path":"file"}
+ ],
+ "applies": {
+-"qwen38": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_VISION","XEN_VISION_MAX_PIXELS","XEN_VISION_IMAGES","XEN_MEDIA_URLS","XEN_MEDIA_DOMAINS","XEN_VISION_FFMPEG","XEN_AUDIO","XEN_VIDEO_MAX_PIXELS","XEN_VIDEO_FPS","XEN_MEDIA_TIMEOUT","XEN_SLOTS","XEN_CONTEXT","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_Q38_TP","XEN_Q38_CARD","XEN_KV_POOL_TOKENS","XEN_KV","XEN_KV_V4_CENTRE","XEN_KV_SPLIT","XEN_HOT","XEN_RESERVE","XEN_HOT_RANK","XEN_MOE_CPU","XEN_MOE_CPU_THREADS","XEN_MOE_CPU_CORES","XEN_MOE_CPU_PCT","XEN_MOE_CPU_MIN_ROWS","XEN_MOE_CPU_MIN_COLD","XEN_MOE_CPU_TIMEOUT_MS","XEN_KV_LEND","XEN_KV_LEND_KEEP","XEN_KV_LEND_PARK_S","XEN_KV_LEND_PRESSURE","XEN_KV_LEND_GRACE_S","XEN_EXPERT_EXCHANGE","XEN_EXPERT_CACHE","XEN_EXPERT_CACHE_KEEP","XEN_MTP","XEN_DRAFTER_MODEL","XEN_DRAFTER_FEATURE","XEN_DRAFTER_MTP_FROM","XEN_DRAFTER_DEFER","XEN_DRAFTER_CUT","XEN_DRAFTER_TREE","XEN_DRAFTER_TREE_SEQS","XEN_STEP_ROWS","XEN_DRAFTER_INT4","XEN_DRAFT_VOCAB","XEN_ADAPTIVE_DEPTH","XEN_UNEQUAL_SEGMENTS","XEN_LOOKUP","XEN_LOOKUP_DEEP","XEN_JUMP_FORWARD","XEN_GRAMMAR_DRAFT_PICK","XEN_CONF_ROWS","XEN_MTP_DEPTH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFILL_COLD_STAGE","XEN_PREFILL_FETCH","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_PREFILL_MOE","XEN_PREFILL_DENSE","XEN_DECODE_MOE","XEN_GDN_W4","XEN_PREFILL_WIRE","XEN_TP_SPLIT","XEN_YARN_TIERS","XEN_PREFILL_W4","XEN_PREFILL_GEMM","XEN_LM_HEAD","XEN_GRAPHS","XEN_PREFILL_GRAPHS","XEN_PREFILL_OWNER_ROWS","XEN_PLE_READ_AHEAD","XEN_PLE_DIR","XEN_PLE_RAM","XEN_QSA_PREFILL","XEN_QSA_PREFILL_ROWS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_VISION_PROFILE","XEN_PF_PROFILE","XEN_QSA_PF_TILES","XEN_DEC_PROFILE","XEN_MOE_DEC_KS","XEN_HC_DEC_KS","XEN_GDN_DEC_KS","XEN_EXPERT_STATS","XEN_GRAMMAR_DRAFT_LOG","XEN_DRAFT_GRAPHS","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_DENSE_ONEDNN_LOG","XEN_PF_DENSE_ONEDNN_SLOTS","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_PF_DENSE_ONEDNN","XEN_LAUNCH_FORMS","XEN_STEERING"],
++"qwen38": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_VISION","XEN_VISION_MAX_PIXELS","XEN_VISION_IMAGES","XEN_MEDIA_URLS","XEN_MEDIA_DOMAINS","XEN_VISION_FFMPEG","XEN_AUDIO","XEN_VIDEO_MAX_PIXELS","XEN_VIDEO_FPS","XEN_MEDIA_TIMEOUT","XEN_SLOTS","XEN_CONTEXT","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_Q38_TP","XEN_Q38_CARD","XEN_KV_POOL_TOKENS","XEN_KV","XEN_KV_V4_CENTRE","XEN_KV_SPLIT","XEN_HOT","XEN_RESERVE","XEN_HOT_RANK","XEN_MOE_CPU","XEN_MOE_CPU_THREADS","XEN_MOE_CPU_CORES","XEN_MOE_CPU_PCT","XEN_MOE_CPU_MIN_ROWS","XEN_MOE_CPU_MIN_COLD","XEN_MOE_CPU_TIMEOUT_MS","XEN_KV_LEND","XEN_KV_LEND_KEEP","XEN_KV_LEND_PARK_S","XEN_KV_LEND_PRESSURE","XEN_KV_LEND_GRACE_S","XEN_EXPERT_EXCHANGE","XEN_EXPERT_CACHE","XEN_EXPERT_CACHE_KEEP","XEN_MTP","XEN_DRAFTER_MODEL","XEN_DRAFTER_FEATURE","XEN_DRAFTER_MTP_FROM","XEN_DRAFTER_DEFER","XEN_DRAFTER_CUT","XEN_DRAFTER_TREE","XEN_DRAFTER_TREE_SEQS","XEN_STEP_ROWS","XEN_DRAFTER_INT4","XEN_DRAFT_VOCAB","XEN_ADAPTIVE_DEPTH","XEN_UNEQUAL_SEGMENTS","XEN_LOOKUP","XEN_LOOKUP_DEEP","XEN_JUMP_FORWARD","XEN_GRAMMAR_DRAFT_PICK","XEN_CONF_ROWS","XEN_MTP_DEPTH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFILL_COLD_STAGE","XEN_PREFILL_FETCH","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_PREFILL_MOE","XEN_PREFILL_DENSE","XEN_DECODE_MOE","XEN_GDN_W4","XEN_PREFILL_WIRE","XEN_TP_SPLIT","XEN_YARN_TIERS","XEN_PREFILL_W4","XEN_PREFILL_GEMM","XEN_LM_HEAD","XEN_GRAPHS","XEN_PREFILL_GRAPHS","XEN_PREFILL_OWNER_ROWS","XEN_PLE_READ_AHEAD","XEN_PLE_DIR","XEN_PLE_RAM","XEN_QSA_PREFILL","XEN_QSA_PREFILL_ROWS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_VISION_PROFILE","XEN_PF_PROFILE","XEN_QSA_PF_TILES","XEN_DEC_PROFILE","XEN_MOE_DEC_KS","XEN_HC_DEC_KS","XEN_GDN_DEC_KS","XEN_EXPERT_STATS","XEN_GRAMMAR_DRAFT_LOG","XEN_DRAFT_GRAPHS","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_SWAP_RAM_GIB","XEN_SWAP_DIR","XEN_SWAP_DISK_GIB","XEN_SWAP_TURN_S","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_DENSE_ONEDNN_LOG","XEN_PF_DENSE_ONEDNN_SLOTS","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_PF_DENSE_ONEDNN","XEN_LAUNCH_FORMS","XEN_STEERING"],
+ "qwen35": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_VISION","XEN_VISION_MAX_PIXELS","XEN_VISION_IMAGES","XEN_MEDIA_URLS","XEN_MEDIA_DOMAINS","XEN_VISION_FFMPEG","XEN_AUDIO","XEN_VIDEO_MAX_PIXELS","XEN_VIDEO_FPS","XEN_MEDIA_TIMEOUT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_KV_LEND","XEN_KV_LEND_KEEP","XEN_DRAFTER","XEN_DRAFTER_MODEL","XEN_DRAFTER_MTP_FROM","XEN_DRAFTER_DEFER","XEN_DRAFTER_CUT","XEN_DRAFTER_TREE","XEN_DRAFTER_TREE_SEQS","XEN_DRAFTER_TREE_NOISE","XEN_STEP_ROWS","XEN_SEG_ROWS","XEN_DRAFT_DEPTHS","XEN_DRAFTER_WIDE","XEN_DRAFTER_INT4","XEN_DRAFTER_TREE_WIDE","XEN_DRAFT_VOCAB","XEN_DRAFT_HEAD","XEN_ADAPTIVE_DEPTH","XEN_UNEQUAL_SEGMENTS","XEN_LOOKUP","XEN_LOOKUP_DEEP","XEN_JUMP_FORWARD","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFILL_MERGE","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_TP_SPLIT","XEN_YARN_TIERS","XEN_W4_ITEMS","XEN_ATTN_SELECT","XEN_SELECT_HEADS","XEN_PREFILL_SELECT","XEN_DECODE_W4","XEN_DECODE_ATTN","XEN_PREFILL_ATTN","XEN_PREFILL_W4","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_PREFILL_SHORT","XEN_PREFILL_GEMM","XEN_PREFILL_GEMM_ROWS","XEN_PREFILL_A8_BODY","XEN_PREFILL_A8_KEEP","XEN_LM_HEAD","XEN_LM_HEAD_TILES","XEN_STEP_GRAPHS","XEN_TRAINED_QSA_DELTA_DIR","XEN_TRAINED_QSA_TILED_SCORE","XEN_TRAINED_QSA_POOL_FP16","XEN_TRAINED_QSA_TREE","XEN_QSA_XMX_SCORE","XEN_QSA_GATHER","XEN_QSA_RESIDENT_SNAPSHOTS","XEN_QSA_RESIDENT_FORK_COPY","XEN_QSA_RESIDENT_KEEP","XEN_QSA_TRACK_SHORT","XEN_TRAINED_QSA_DECODE_MIN_POS","XEN_TRAINED_QSA_PREFILL_XMX","XEN_TRAINED_QSA_PREFILL_MIN_POS","XEN_TRAINED_QSA_PREFILL_4SLOT_SINGLE_SEG","XEN_TRAINED_QSA_PREFILL_MERGED","XEN_PF_SUBTILE_SKIP","XEN_TRAINED_QSA_SHARE_SCRATCH","XEN_TRAINED_QSA_STREAM_PROJECTION","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_VISION_PROFILE","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_QSA_TRIAL_ROUTE_LOG","XEN_QSA_PACK_CHECK","XEN_QSA_SCORE_CHECK","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS","XEN_LORA_ADAPTER"],
+ "llama": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_STEP_ROWS","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_YARN_TIERS","XEN_W4_ITEMS","XEN_PREFILL_ATTN","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_LM_HEAD","XEN_STEP_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS","XEN_LORA_ADAPTER"],
+ "flint": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_DRAFTER","XEN_DRAFTER_MODEL","XEN_DRAFTER_DEFER","XEN_DRAFTER_CUT","XEN_STEP_ROWS","XEN_DRAFT_DEPTHS","XEN_ADAPTIVE_DEPTH","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_W4_ITEMS","XEN_PREFILL_ATTN","XEN_PREFILL_W4","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_GRAPHS","XEN_STEP_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS"],
+diff --git a/tests/test_server.cpp b/tests/test_server.cpp
+index 24374b1..d0876ce 100644
+--- a/tests/test_server.cpp
++++ b/tests/test_server.cpp
+@@ -741,6 +741,55 @@ class FakeModel final : public core::StepModel {
+     return pool_pages <= 0 || static_cast<size_t>(s) >= held_pages_.size() ? 0 : static_cast<int64_t>(held_pages_[static_cast<size_t>(s)]) * kPage;
+   }
+   int kv_page_tokens() const override { return kPage; }
++  // Swapping: the slot's rows travel through the blocks (so a lost or mixed-up block changes them), the rest is the host
++  // state. swap_on false = a model that cannot.
++  bool swap_on = false;
++  int swaps_out = 0, swaps_in = 0;
++  std::atomic<int> swap_blocks_live{0};
++  struct FSwap {
++    std::vector<int32_t> hist;
++    size_t rows = 0, drows = 0;
++    int64_t chk = -1;
++    int tier = -1;
++    bool dirty = false;
++  };
++  size_t swap_blocks(int64_t tokens, size_t block) const override { return swap_on ? (static_cast<size_t>(tokens + 64) * 8 + block - 1) / block : 0; }
++  void *swap_alloc(size_t n) override { ++swap_blocks_live; return ::operator new(n, std::align_val_t{4096}); }
++  void swap_release(void *p) override { --swap_blocks_live; ::operator delete(p, std::align_val_t{4096}); }
++  bool swap_ok(int s) const override { return swap_on && !(pend_ && pend_slot_ == s); }
++  static int32_t &word(const std::vector<void *> &b, size_t block, size_t i) { return static_cast<int32_t *>(b.at(i * 4 / block))[i * 4 % block / 4]; }
++  std::shared_ptr<void> swap_out(int s, int64_t tokens, const std::vector<void *> &b, size_t block) override {
++    const size_t n = static_cast<size_t>(tokens);
++    if (!swap_ok(s) || kv_held_tokens(s) < tokens || rows_of(s).size() < n) ++errors;
++    auto st = std::make_shared<FSwap>();
++    st->hist = hist_.at(static_cast<size_t>(s));
++    st->rows = std::min(n, rows_of(s).size()), st->drows = std::min(n, drows_of(s).size());
++    for (size_t i = 0; i < st->rows; ++i) word(b, block, i) = rows_of(s)[i];
++    for (size_t i = 0; i < st->drows; ++i) word(b, block, n + i) = drows_of(s)[i];
++    st->tier = tier_of(s), st->dirty = dirty(s);
++    ++swaps_out;
++    return st;
++  }
++  void swap_in(int s, int64_t tokens, const std::vector<void *> &b, size_t block, const std::shared_ptr<void> &state) override {
++    const auto &st = *static_cast<const FSwap *>(state.get());
++    const size_t n = static_cast<size_t>(tokens);
++    if (kv_held_tokens(s) < tokens || (pend_ && pend_slot_ == s)) ++errors, ++kv_misses;
++    auto &r = rows_of(s), &d = drows_of(s);
++    r.clear(), d.clear();
++    for (size_t i = 0; i < st.rows; ++i) r.push_back(word(b, block, i));
++    for (size_t i = 0; i < st.drows; ++i) d.push_back(word(b, block, n + i));
++    auto &h = hist_.at(static_cast<size_t>(s));
++    h = st.hist;
++    if (h.size() <= n && !std::equal(h.begin(), h.end(), r.begin())) ++errors;  // the KV that came back is the sequence's
++    begun_[static_cast<size_t>(s)] = true;
++    chk_.resize(hist_.size(), -1);
++    chk_[static_cast<size_t>(s)] = -1;
++    tier_of(s) = st.tier;
++    clean(s);
++    dirty_[static_cast<size_t>(s)] = st.dirty;
++    ++swaps_in;
++  }
++  void snap_moved(int id, int s) override { fsnaps.at(static_cast<size_t>(id)).slot = s; }
+   int snap_errors = 0, strict_errors = 0;
+   std::vector<std::vector<int32_t>> rows_, drows_;
+   std::vector<int64_t> chk_;
+@@ -1281,6 +1330,7 @@ class FakeModel final : public core::StepModel {
+     return uneq && verify_us > 0 ? verify_us + static_cast<double>(verify_us_row) * rows + (drafting ? 0 : -1) + 0 * n : 0;
+   }
+   void verify(const std::vector<SpecSeg> &segs) override {
++    if (swap_on && step_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(step_us));
+     step_hold.pass();
+     many_pick_.clear();  // the head is the step's now
+     const int sr = segs.empty() ? 0 : segs[0].rows;
+@@ -7268,6 +7318,204 @@ void test_kv_pool() {
+   }
+ }
+ 
++// Swapping: a request whose pages go to another continues where it stopped (no token is read twice), chats that do not fit
++// together take turns, a finished chat that lost its slot comes back for its next turn, and every output is that of the
++// request alone; in RAM, through files, with files missing, and with no room at all.
++void test_swap() {
++  const int V = kVocab;
++  namespace fs = std::filesystem;
++  const std::string dir = (fs::temp_directory_path() / ("xen-swap-" + std::to_string(::getpid()))).string();
++  struct Out {
++    std::map<uint64_t, std::vector<int32_t>> toks;
++    core::Stats st;
++    int errors = 0, live = 0;
++    bool ok = false, clean = true;
++  };
++  struct Opt {
++    int slots = 4, pages = 40, depth = 0, split = 0;
++    bool sampled = false, sabotage = false;
++    size_t ram = 0, disk = 0;
++    double turn = 1000;
++    int us = 0;
++  };
++  auto config = [&](const Opt &o) {
++    core::BatchConfig bc;
++    bc.eos_ids = {0};
++    bc.log_interval_s = 0;
++    bc.prefix_min_tokens = 16;
++    bc.swap_ram_bytes = o.ram, bc.swap_block_bytes = 4096, bc.swap_min_tokens = 16, bc.swap_turn_s = o.turn;
++    if (o.disk) bc.swap_dir = dir, bc.swap_disk_bytes = o.disk;
++    return bc;
++  };
++  auto model = [&](FakeModel &fm, const Opt &o) {
++    fm.pool_pages = o.pages, fm.depth = o.depth, fm.snap_cap = 32, fm.swap_on = true, fm.step_us = o.us;
++    if (o.split) fm.split_layers = o.split;
++  };
++  const int N = 8, lens[N] = {5, 40, 17, 90, 3, 61, 120, 33};
++  auto run = [&](const Opt &o) {
++    Out r;
++    FakeModel fm(o.slots, 256, 16, V);
++    model(fm, o);
++    {
++      core::BatchEngine e(fm, config(o));
++      Collect c;
++      e.start(&c);
++      for (int i = 0; i < N; ++i) {
++        core::SamplingParams p;
++        p.temperature = o.sampled ? 0.8f : 0.0f;
++        p.has_seed = o.sampled;
++        p.seed = 7 + static_cast<uint64_t>(i);
++        p.ignore_eos = true;
++        p.max_tokens = 60 + 11 * i;
++        e.submit(static_cast<uint64_t>(i + 1), prompt_of(i, lens[i]), p);
++      }
++      if (o.sabotage)  // an outside janitor
++        for (int k = 0; k < 400 && !c.wait(N, 0); ++k) {
++          std::error_code ec;
++          std::vector<fs::path> gone;
++          for (const auto &f : fs::directory_iterator(dir, ec))
++            if (f.path().extension() == ".kv") gone.push_back(f.path());
++          for (const auto &f : gone) fs::remove(f, ec);
++          std::this_thread::sleep_for(std::chrono::milliseconds(1));
++        }
++      r.ok = c.wait(N, 60);
++      e.stop();
++      r.toks = c.toks, r.st = e.stats(), r.errors = fm.errors;
++    }
++    int used = 0;
++    for (const auto &s : fm.fsnaps) used += s.used;
++    r.live = fm.swap_blocks_live + used;
++    std::error_code ec;
++    r.clean = !o.disk || fs::is_empty(dir, ec);
++    return r;
++  };
++  uint64_t lens_sum = 0;
++  for (int l : lens) lens_sum += static_cast<uint64_t>(l);
++  uint64_t written = 0, read = 0;
++  for (const int depth : {0, 3})
++    for (const bool sampled : {false, true}) {
++      if (depth && sampled) continue;
++      const Out ref = run({.slots = 1, .pages = 32, .depth = depth, .sampled = sampled});
++      const std::string tag = std::string("swap (") + (depth ? "drafter, " : "plain, ") + (sampled ? "sampled" : "greedy") + "): ";
++      const Out ram = run({.depth = depth, .sampled = sampled, .ram = 1 << 20});
++      expect(ref.ok && ram.ok && ram.toks == ref.toks && ram.errors == 0, tag + "every output == the request alone");
++      expect(ram.st.swap_outs > 0 && ram.st.swap_ins > 0 && ram.st.preemptions == 0 && ram.st.prompt_tokens_computed == lens_sum,
++             tag + std::to_string(ram.st.swap_outs) + " out, " + std::to_string(ram.st.swap_ins) + " back, no token read twice (" +
++                 std::to_string(ram.st.prompt_tokens_computed) + " of " + std::to_string(lens_sum) + ")");
++      expect(ram.live == 0, tag + "no block or snapshot left behind");
++      const Out turns = run({.depth = depth, .sampled = sampled, .ram = 1 << 20, .turn = 0, .us = 100});
++      expect(turns.ok && turns.toks == ref.toks && turns.errors == 0 && turns.st.preemptions == 0 && turns.st.swap_outs > ram.st.swap_outs && turns.live == 0,
++             tag + "short turns: the same outputs (" + std::to_string(turns.st.swap_outs) + " swaps)");
++      const Out disk = run({.depth = depth, .sampled = sampled, .ram = 2 * 4096, .disk = 1 << 20, .turn = 0, .us = 400});
++      expect(disk.ok && disk.toks == ref.toks && disk.errors == 0 && disk.live == 0 && disk.clean,
++             tag + "little RAM and files: the same outputs, no file left (" + std::to_string(disk.st.swap_written_bytes >> 10) + " KiB written, " +
++                 std::to_string(disk.st.swap_read_bytes >> 10) + " read, " + std::to_string(disk.st.preemptions) + " read again)");
++      written += disk.st.swap_written_bytes, read += disk.st.swap_read_bytes;  // (how many depends on the drive's speed)
++      const Out lost = run({.depth = depth, .sampled = sampled, .sabotage = true, .ram = 2 * 4096, .disk = 1 << 20, .turn = 0, .us = 100});
++      expect(lost.ok && lost.toks == ref.toks && lost.errors == 0 && lost.live == 0, tag + "files deleted by another program: read again, the same outputs");
++      const Out none = run({.depth = depth, .sampled = sampled, .ram = 4096, .turn = 0, .us = 100});
++      expect(none.ok && none.toks == ref.toks && none.errors == 0 && none.live == 0, tag + "a store too small for most chats: the same outputs");
++      const Out split = run({.depth = depth, .split = 4, .sampled = sampled, .ram = 1 << 20, .turn = 0, .us = 100});
++      expect(split.ok && split.toks == ref.toks && split.errors == 0 && split.live == 0, tag + "with split prompt calls: the same outputs");
++    }
++  expect(written > 0 && read > 0, "swap: the files were used (" + std::to_string(written >> 10) + " KiB written, " + std::to_string(read >> 10) + " read)");
++  {  // finished chats: six conversations on two slots, two rounds; the second round reads only what is new
++    auto chats = [&](size_t ram, size_t disk) {
++      Out r;
++      FakeModel fm(2, 512, 16, V);
++      const Opt o{.slots = 2, .pages = 128, .depth = 3, .ram = ram, .disk = disk};
++      model(fm, o);
++      core::BatchEngine e(fm, config(o));
++      Collect c;
++      e.start(&c);
++      core::SamplingParams p;
++      p.temperature = 0, p.ignore_eos = true, p.max_tokens = 8;
++      std::vector<std::vector<int32_t>> h;
++      for (int i = 0; i < 6; ++i) h.push_back(prompt_of(i, 160 + 16 * i));
++      r.ok = true;
++      for (int round = 0; round < 2; ++round)
++        for (int i = 0; i < 6; ++i) {
++          const uint64_t id = static_cast<uint64_t>(10 * round + i + 1);
++          p.prefix_mark = static_cast<int32_t>(h[static_cast<size_t>(i)].size()) - 4;
++          std::this_thread::sleep_for(std::chrono::milliseconds(disk ? 40 : 0));  // the time a file takes
++          e.submit(id, h[static_cast<size_t>(i)], p);
++          r.ok = r.ok && c.wait(6 * round + i + 1, 30);
++          std::lock_guard<std::mutex> lk(c.mu);
++          auto &t = h[static_cast<size_t>(i)];
++          t.insert(t.end(), c.toks[id].begin(), c.toks[id].end());
++          for (int k = 0; k < 20; ++k) t.push_back(1 + (i + k) % 7);
++        }
++      e.stop();
++      r.toks = c.toks, r.st = e.stats(), r.errors = fm.errors;
++      return r;
++    };
++    const Out off = chats(0, 0), ram = chats(1 << 20, 0), disk = chats(3 * 4096, 1 << 20);
++    expect(off.ok && ram.ok && disk.ok && ram.toks == off.toks && disk.toks == off.toks && ram.errors == 0 && disk.errors == 0, "swap chats: the same replies");
++    expect(ram.st.prompt_tokens_computed + 600 < off.st.prompt_tokens_computed && ram.st.swap_ins >= 4,
++           "swap chats: the second round reads what is new (" + std::to_string(ram.st.prompt_tokens_computed) + " tokens against " +
++               std::to_string(off.st.prompt_tokens_computed) + ")");
++    expect(disk.st.prompt_tokens_computed < off.st.prompt_tokens_computed && disk.st.swap_read_bytes > 0,
++           "swap chats: also through files (" + std::to_string(disk.st.prompt_tokens_computed) + " tokens, " + std::to_string(disk.st.swap_read_bytes >> 10) + " KiB read)");
++  }
++  {  // cancels of running and swapped requests
++    const Opt o{.ram = 2 * 4096, .disk = 1 << 20, .turn = 0, .us = 200};
++    FakeModel fm(4, 256, 16, V);
++    model(fm, o);
++    core::Stats st;
++    bool ok = false;
++    {
++      core::BatchEngine e(fm, config(o));
++      Collect c;
++      e.start(&c);
++      core::SamplingParams p;
++      p.temperature = 0, p.ignore_eos = true, p.max_tokens = 1000;
++      for (int i = 0; i < 8; ++i) e.submit(static_cast<uint64_t>(50 + i), prompt_of(i, 60), p);
++      std::this_thread::sleep_for(std::chrono::milliseconds(60));
++      for (int i = 0; i < 8; ++i) e.cancel(static_cast<uint64_t>(50 + i));
++      ok = c.wait(8, 20);
++      e.stop();
++      st = e.stats();
++    }
++    expect(ok && fm.errors == 0 && st.running == 0 && st.waiting == 0 && fm.swap_blocks_live == 0, "swap: cancels end running and swapped requests, nothing held after");
++  }
++  std::error_code ec;
++  {  // what a killed server left; other files stay
++    fs::create_directories(dir, ec);
++    for (const char *n : {"999999999-3.kv", "999999999-4.kv.tmp", "notes.txt"}) std::ofstream(fs::path(dir) / n) << "x";
++    core::SwapStore s({.ram_bytes = 4096, .dir = dir, .disk_bytes = 4096, .block_bytes = 4096}, [](size_t) { return nullptr; }, [](void *) {}, {});
++    expect(!fs::exists(fs::path(dir) / "999999999-3.kv") && !fs::exists(fs::path(dir) / "999999999-4.kv.tmp") && fs::exists(fs::path(dir) / "notes.txt"),
++           "swap: a dead server's files are removed at the start, others stay");
++    expect(s.put(1, true) == 0, "swap: no memory is no room");
++  }
++  {  // waiting chats (pinned) are never given up while the drive has room: four of them through RAM for two
++    int blocks = 0;
++    core::SwapStore s({.ram_bytes = 5 * 4096, .dir = dir, .disk_bytes = 64 * 4096, .disk_keep_free = 0, .block_bytes = 4096},
++                      [&](size_t n) { ++blocks; return ::operator new(n, std::align_val_t{4096}); }, [&](void *p) { --blocks; ::operator delete(p, std::align_val_t{4096}); }, {});
++    std::vector<uint64_t> id;
++    for (int i = 0; i < 4; ++i) {
++      uint64_t x = 0;
++      for (int k = 0; !(x = s.put(2, true)) && k < 1000; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(1));
++      if (!x) break;
++      for (void *b : s.blocks(x)) std::memset(b, 10 + i, 4096);
++      s.filled(x);
++      id.push_back(x);
++    }
++    bool same = id.size() == 4;
++    int waits = 0;
++    for (int round = 0; same && round < 30; ++round) {
++      const size_t i = static_cast<size_t>(round * 7 + round / 3) % 4, j = (i + 1 + static_cast<size_t>(round) % 3) % 4;
++      s.fetch(id[j]);  // another one asked for at the same time
++      auto st = s.fetch(id[i]);
++      for (int k = 0; st == core::SwapStore::State::loading && k < 2000; ++k, ++waits, st = s.fetch(id[i])) std::this_thread::sleep_for(std::chrono::microseconds(500));
++      same = st == core::SwapStore::State::ready;
++      if (same)
++        for (void *b : s.blocks(id[i])) same &= static_cast<const char *>(b)[0] == static_cast<char>(10 + i) && static_cast<const char *>(b)[4095] == static_cast<char>(10 + i);
++    }
++    expect(same && s.stats().lost == 0 && waits > 0, "swap store: waiting chats through RAM for two and files: none lost, every byte back (" + std::to_string(id.size()) + " stored, " + std::to_string(waits) + " waits)");
++  }
++  fs::remove_all(dir, ec);
++}
++
+ // the prefix cache. Sessions of turns (a turn's prompt = the previous prompt + its output + new
+ // tokens; or with the last tokens before the output re-rendered, like a chat template's generation prompt; or an edit that
+ // keeps two thirds) run through an engine with the cache and through one without: every output must be the same (the
+@@ -9337,6 +9585,7 @@ int main() {
+   test_join_step();
+   test_prefill_merge();
+   test_kv_pool();
++  test_swap();
+   test_kv_lend_park();
+   test_yarn_tiers();
+   test_prefix_cache();
+diff --git a/tools/server/main.cpp b/tools/server/main.cpp
+index a06e09f..ef48d42 100644
+--- a/tools/server/main.cpp
++++ b/tools/server/main.cpp
+@@ -189,6 +189,12 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
+   bc.prefix_slot_reserve = o.pc_slot_reserve != 0;
+   bc.prefix_mark_head = o.pc_mark_head != 0;  // the shared head's snapshot (system message + tools)
+   bc.prefix_fork_unshared = xenithium::util::env_flag("XEN_PC_FORK_UNSHARED");  // a switch the server reads (unset = off)
++  // whole chats out of a full KV pool, to host RAM and files (off unless XEN_SWAP_RAM_GIB is set)
++  auto number = [](std::optional<std::string_view> text, double unset) { return text.value_or("").empty() ? unset : std::atof(std::string(*text).c_str()); };
++  bc.swap_ram_bytes = static_cast<size_t>(std::max(0.0, number(xenithium::util::env_text("XEN_SWAP_RAM_GIB"), 0)) * 1073741824.0);
++  bc.swap_dir = std::string(xenithium::util::env_text("XEN_SWAP_DIR").value_or(""));
++  bc.swap_disk_bytes = static_cast<size_t>(std::max(0.0, number(xenithium::util::env_text("XEN_SWAP_DISK_GIB"), 16)) * 1073741824.0);
++  bc.swap_turn_s = std::max(1.0, number(xenithium::util::env_text("XEN_SWAP_TURN_S"), 30));
+   bc.lend_park_s = o.kv_lend_park_s;  // KV lending vs the prefix cache (qwen38; other archs report no lent pages)
+   bc.lend_pressure = o.kv_lend_pressure;
+   bc.lend_grace_s = o.kv_lend_grace_s;

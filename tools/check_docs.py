@@ -122,6 +122,10 @@ def main():
         if f in ("tools/check_docs.py", "tools/test_check_docs.py", "AGENTS.md", "CLAUDE.md"):
             continue
         for n, line in enumerate(text.splitlines(), 1):
+            if line.startswith("Co-Authored-By: "):  # a patch's credit line
+                continue
+            if ext == ".patch" and line.startswith(" "):  # a patch's context: upstream's text, not ours
+                continue
             for pat, why in BANNED:
                 if re.search(pat, line):
                     problems.append(f"{f}:{n}: {why}: {line.strip()[:100]}")

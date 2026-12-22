@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Treggat <taggert2222@gmail.com>
+Date: Tue, 22 Dec 2026 16:36:45 -0700
+Subject: [PATCH 6/8] qwen4 chat: reasoning_effort max is taken as xhigh
+
+Clients that know "max" got a 400.
+
+Co-Authored-By: Claude <claude@treggat.us>
+---
+ src/text/chat/template_qwen4.cpp |  8 ++++----
+ tests/test_chat.cpp              | 16 ++++++++++++++--
+ 2 files changed, 18 insertions(+), 6 deletions(-)
+
+diff --git a/src/text/chat/template_qwen4.cpp b/src/text/chat/template_qwen4.cpp
+index 372393b..4c9d615 100644
+--- a/src/text/chat/template_qwen4.cpp
++++ b/src/text/chat/template_qwen4.cpp
+@@ -154,20 +154,20 @@ std::string qwen4_effort(const text::ChatOptions &opt, std::string &err) {
+     for (std::string_view x : kEfforts)
+       if (e->is_string() && e->str == x) effort = x;
+     // OpenAI's values the reference encoder rejects, as Qwen4's levels: medium = the default (high), minimal = low,
+-    // none = off (OpenAI-style clients send medium)
+-    static constexpr std::pair<std::string_view, std::string_view> kAliases[] = {{"medium", "high"}, {"minimal", "low"}, {"none", "off"}};
++    // none = off (OpenAI-style clients send medium); max, the top level of other clients = xhigh (as /v1/messages takes it)
++    static constexpr std::pair<std::string_view, std::string_view> kAliases[] = {{"medium", "high"}, {"minimal", "low"}, {"none", "off"}, {"max", "xhigh"}};
+     if (effort.empty() && e->is_string())
+       for (const auto &[from, to] : kAliases)
+         if (e->str == from) {
+           effort = to;
+           static std::once_flag logged;
+           std::call_once(logged, [&] {
+-            std::fprintf(stderr, "qwen4 chat: reasoning_effort '%s' taken as '%s' (and medium / minimal / none as high / low / off from now on)\n",
++            std::fprintf(stderr, "qwen4 chat: reasoning_effort '%s' taken as '%s' (and medium / minimal / none / max as high / low / off / xhigh from now on)\n",
+                          std::string(from).c_str(), std::string(to).c_str());
+           });
+         }
+     if (effort.empty()) {
+-      err = "unsupported reasoning_effort value: " + repr(e) + ", expected one of ('xhigh', 'high', 'low', 'off') or 'medium', 'minimal', 'none'";
++      err = "unsupported reasoning_effort value: " + repr(e) + ", expected one of ('xhigh', 'high', 'low', 'off') or 'medium', 'minimal', 'none', 'max'";
+       return {};
+     }
+   }
+diff --git a/tests/test_chat.cpp b/tests/test_chat.cpp
+index 91dcc0c..1364b34 100644
+--- a/tests/test_chat.cpp
++++ b/tests/test_chat.cpp
+@@ -384,10 +384,22 @@ Qwen4Counts test_qwen4(const json::Value &golden, const std::string &model) {
+   std::string terr;
+   const bool have_tok = !model.empty() && tok.load(model, terr);
+   if (!have_tok) std::printf("chat: [SKIP] qwen4 token ids: no tokenizer (%s)\n", model.empty() ? "XENITHIUM_TOKENIZER_MODEL_QWEN4 unset" : terr.c_str());
++  {  // max (no golden case: the reference does not know it) = xhigh, the level above high
++    json::Value msgs;
++    json::parse(R"([{"role":"user","content":"Hi"}])", msgs);
++    std::string out[3], e;
++    bool ok = true;
++    for (int i = 0; i < 3; ++i) {
++      json::Value o, kw;
++      json::parse(std::string("{\"reasoning_effort\":\"") + (i == 0 ? "max" : i == 1 ? "xhigh" : "high") + "\"}", o);
++      ok = fmt->render(msgs, nullptr, options_of(o, kw), out[i], e) && ok;
++    }
++    check(ok && out[0] == out[1] && out[0] != out[2], "qwen4: reasoning_effort max renders as xhigh " + e);
++  }
+   for (const auto &c : golden.get_array("render")->arr) {
+     // reasoning_effort values the reference rejects but the engine takes as aliases (OpenAI clients send them):
+-    // medium / minimal / none render as high / low / off
+-    static const std::pair<const char *, const char *> kAlias[] = {{"medium", "high"}, {"minimal", "low"}, {"none", "off"}};
++    // medium / minimal / none / max render as high / low / off / xhigh
++    static const std::pair<const char *, const char *> kAlias[] = {{"medium", "high"}, {"minimal", "low"}, {"none", "off"}, {"max", "xhigh"}};
+     const json::Value *eff = c.get("options") ? c.get("options")->get("reasoning_effort") : nullptr;
+     const char *alias_to = nullptr;
+     for (const auto &a : kAlias)
