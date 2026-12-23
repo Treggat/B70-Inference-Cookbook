@@ -1,6 +1,7 @@
 # Recipe
 
-> **Preview.** The steps are complete, but the whole recipe has not been run from a clean start yet.
+> **Preview.** Steps 1 to 3 have been run from a clean download, and the image accepts the settings of step 5. The server has not run on a card from this
+> image yet.
 
 Every command runs in this recipe's folder, `fusion/qwen4-35b-a3b/`.
 

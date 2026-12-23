@@ -15,10 +15,12 @@ groups=()
 for gid in $(stat -c %g /dev/dri/renderD* /dev/dri/card* | sort -u); do groups+=(--group-add "$gid"); done
 swap=()
 if [ -n "${SWAP_DIR:-}" ]; then mkdir -p "$SWAP_DIR"; swap=(-v "$(realpath "$SWAP_DIR"):/swap"); fi
+# the server reads its settings from the file; the swap and kernel settings are read from the environment, so it gets both
 tty=(); [ -t 0 ] && tty=(-it)
 exec docker run --rm "${tty[@]}" --name "${NAME:-fusion-qwen4}" --init \
   --device /dev/dri "${groups[@]}" --user "$(id -u):$(id -g)" --ulimit memlock=-1 \
   -p "${PORT:-8000}:8000" --env-file "$ENV_FILE" -e ZE_AFFINITY_MASK="${CARD:-0}" \
   -e HOME=/cache -e XDG_CACHE_HOME=/cache -e XDG_STATE_HOME=/cache/state \
-  -v "$(realpath "$MODEL"):/models/model:ro" -v "$(realpath "$DRAFTER"):/models/drafter:ro" -v "$(realpath "$CACHE"):/cache" "${swap[@]}" \
-  "${IMAGE:-fusion:latest}" xenithium-server --model /models/model --drafter-model /models/drafter --host 0.0.0.0 --port 8000 "$@"
+  -v "$(realpath "$MODEL"):/models/model:ro" -v "$(realpath "$DRAFTER"):/models/drafter:ro" -v "$(realpath "$CACHE"):/cache" \
+  -v "$(realpath "$ENV_FILE"):/config/qwen4.env:ro" "${swap[@]}" \
+  "${IMAGE:-fusion:latest}" xenithium-server --settings /config/qwen4.env --model /models/model --drafter-model /models/drafter --host 0.0.0.0 --port 8000 "$@"
