@@ -1,0 +1,21 @@
+{
+ "model": "glimmer",
+ "effort": "low",
+ "date": "2026-12-23",
+ "runs": [
+  {
+   "tokens": 123434,
+   "cached": 0,
+   "seconds_to_first_word": 59.4,
+   "codes_found": 5,
+   "codes": 5
+  },
+  {
+   "tokens": 490634,
+   "cached": 0,
+   "seconds_to_first_word": 471.6,
+   "codes_found": 5,
+   "codes": 5
+  }
+ ]
+}

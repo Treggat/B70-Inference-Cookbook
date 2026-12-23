@@ -1,0 +1,11 @@
+{
+ "model": "glimmer",
+ "effort": "low",
+ "date": "2026-12-22",
+ "runs": 24,
+ "count": {
+  "without its last line": 21,
+  "lost, stray": 1,
+  "without its last line, stray": 2
+ }
+}

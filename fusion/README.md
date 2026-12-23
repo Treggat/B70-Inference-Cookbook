@@ -10,7 +10,7 @@ recipe's folder, and build.
 **Xenithium** is the engine: a C++ and SYCL server written for the Arc Pro B70, with its own kernels, scheduler, prefix cache, speculative decoding, image input
 and OpenAI-compatible API.
 
-**Our patches** add, for Qwen4-35B-A3B on one card:
+**Our patches** come per recipe, because the two recipes start from different commits of Xenithium. For Qwen4-35B-A3B on one card:
 
 | patch | what it adds |
 |---|---|
@@ -23,15 +23,24 @@ and OpenAI-compatible API.
 | 7. tool calls | a real tool call is told from a quoted one by its token, so a file about tool calls is not cut short |
 | 8. Docker image | builds the image with xgrammar, and makes the number of build jobs a setting |
 
+For Muse Glimmer 1.5, which Xenithium itself supports (the work of [munikor](https://github.com/Niluthon/xenithium/pull/96) and others):
+
+| patch | what it adds |
+|---|---|
+| 1. memory plan | plans one card's context pool at its real size: it had counted all 52 layers for every token instead of 13 |
+| 2. formats and quoted tool calls | a JSON format or a forced tool works with thinking on; a file that quotes tool calls is not cut short |
+| 3. Docker image | as patch 8 above |
+
 ## Recipes
 
 | recipe | model | format | what's in it | speed on one B70 |
 |---|---|---|---|---|
 | [**Qwen4-35B-A3B**](qwen4-35b-a3b/README.md) | Alibaba Qwen4-35B-A3B, image input on | AutoRound W4A16 (int4 g128), fp8 n-gram table | chats of up to 500,032 tokens and four slots on a shared pool of 850,816; chats that do not fit together take turns through 7 GiB of RAM; and a [results sheet](qwen4-35b-a3b/README.md#results-sheet) against our best vLLM setup | 399-423 t/s one stream on code, 180-186 behind 28.6k of context, 448 across 4 |
+| [**Muse Glimmer 1.5 30B**](muse-glimmer-1.5-30b/README.md) | Meta Muse Glimmer 1.5 30B (dense), image input on | GPTQ W4A16 (int4 g128) | thinking with JSON formats and forced tools; eight remembered chats of up to 524,288 tokens on a shared pool of about 1.26M; a [results sheet](muse-glimmer-1.5-30b/README.md#results-sheet), the vLLM side still to come | 180 t/s one stream on code, 55-59 behind 25.9k of context, 188 across 4 |
 
 ## Choose it when
 
-- you run Qwen4-35B-A3B on one B70
+- you run Qwen4-35B-A3B or Muse Glimmer 1.5 on one B70
 - your chats are long, or several long ones take turns
 
 For any other model, use [vLLM](../vllm/README.md).
