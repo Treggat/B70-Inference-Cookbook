@@ -2,6 +2,11 @@
 
 The summary is the [results sheet](../README.md#results-sheet) on the recipe page. Newest first.
 
+## 2026-12-23: the patched public engine, CPU tests
+
+Xenithium `f1cdf12` with only this recipe's three patches, built without Docker with the compiler and libraries of our own build, xgrammar on: no compiler warnings, 47 of 47
+CPU tests pass. Not run on a card, so the numbers below are still those of our own build.
+
 ## 2026-12-23: Fusion, before the vLLM side
 
 Xenithium `f1cdf12` with this recipe's patches and our Qwen4 patches, which Glimmer does not use. Settings as in `serve/glimmer.env.example`. One Arc Pro B70 (PCIe 3.0 x4),
