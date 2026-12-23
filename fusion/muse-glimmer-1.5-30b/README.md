@@ -37,7 +37,7 @@ Speeds are tokens per second after the first token, thinking included.
 cannot load, so perplexity and right answers will compare engine and weights together.
 
 **Measured on our own build** of the engine: the same Xenithium commit with these patches, and with our Qwen4 patches, which Glimmer does not use.
-The image this recipe builds has not been built or measured yet.
+Xenithium with only these three patches compiles without a warning and passes its 47 CPU tests; we have not run it on a card, and have not built the Docker image.
 
 Do not compare the perplexity with another model's: each splits the text into different tokens. [docs/RESULTS.md](docs/RESULTS.md) has the conditions and raw files.
 
