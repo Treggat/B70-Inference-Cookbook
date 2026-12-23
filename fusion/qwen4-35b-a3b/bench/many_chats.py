@@ -1,5 +1,6 @@
-"""More long chats than fit. python bench/many_chats.py [chats] [lines]      default 6 chats of 5200 lines, about 128k tokens each
-All at once, then a second message in each. A chat that lost its place would be read again: its second first word would take as long as the first."""
+"""More long chats than slots. python bench/many_chats.py [chats] [lines]      default 6 chats of 5200 lines, about 128k tokens each
+All at once, then a second message in each. A chat that lost its place would be read again: its second first word would take as long as the first. The default
+fits the pool of the shipped config (850,816 tokens); 8 chats of 5200 lines, about 1.02M tokens, do not."""
 import random
 import sys
 from concurrent.futures import ThreadPoolExecutor

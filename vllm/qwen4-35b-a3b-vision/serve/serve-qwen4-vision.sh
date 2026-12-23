@@ -37,7 +37,10 @@ if [ -n "$EARS_ADAPTER" ]; then
   # vLLM inspects the model class in a subprocess: the plug-in must be on PYTHONPATH, sys.path alone is not enough
   export PYTHONPATH="$HERE" QWEN4_EARS_ADAPTER="$EARS_ADAPTER"
 fi
-[ -n "$DENSE_FP8" ] && export B70_DENSE_FP8="$DENSE_FP8"
+if [ -n "$DENSE_FP8" ]; then
+  [ -n "$EARS_ADAPTER" ] || { echo "DENSE_FP8 needs EARS_ADAPTER: the 8-bit plug-in builds on the audio one" >&2; exit 1; }
+  export B70_DENSE_FP8="$DENSE_FP8"
+fi
 export PATH="$V/venv/bin:$PATH"
 export LD_LIBRARY_PATH="$V/venv/lib:$LD_LIBRARY_PATH"
 export VLLM_TARGET_DEVICE=xpu ZE_FLAT_DEVICE_HIERARCHY=COMPOSITE PYTORCH_ALLOC_CONF=expandable_segments:True

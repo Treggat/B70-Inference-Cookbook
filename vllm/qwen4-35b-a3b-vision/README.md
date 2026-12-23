@@ -1,11 +1,11 @@
 # Qwen4-35B-A3B with image and audio input and a 700k window on one Intel Arc Pro B70 (vLLM main, XPU)
 
-[← B70 vLLM Cookbook](../README.md)
+[← vLLM on the B70](../README.md)
 
 **Qwen4-35B-A3B** (a 35B mixture-of-experts hybrid, about 3B active per token) on **one Arc Pro B70 (32 GB)**:
 4 streams, image input, audio input through an adapter we trained ourselves, one request may be up to 700,000
 tokens (850,000 without the audio encoder), and a context pushed off the card comes back from an SSD in seconds.
-This is the seat for the agent a person talks to.
+It was our main server until 2026-12-21, when [Fusion](../../fusion/qwen4-35b-a3b/README.md) took over; the recipe works as written.
 
 This recipe is self-contained: it builds the engine, the checkpoint, the base patch and the draft head itself
 ([docs/RECIPE.md](docs/RECIPE.md)). The archived [10-stream Qwen4 recipe](../qwen4-35b-a3b/README.md) is an older
@@ -76,8 +76,8 @@ What it costs: the engine holds about 19.5 GB of host RAM with the 7 GiB offload
 very large contexts at once (4 × 172-186k) were about a third slower with offload on. We did not find the cause.
 
 **8-bit dense layers, 2026-12-21: our best setup of this recipe.** The int4 checkpoint leaves attention, hyper-connections and the shared expert in 16 bits. Converting
-them to 8 bits at load gives about 14-20% more speed and a 902,880-token pool with audio, so one request may be up to 850,000 tokens, with the same graded score (623 of
-700; 625 before). It needs an audio adapter: [docs/RESULTS.md](docs/RESULTS.md#8-bit-dense-layers). On the [Fusion Engine](../../fusion/qwen4-35b-a3b/README.md) this
+them to 8 bits at load gives about 14-20% more speed and a pool of about 900,000 tokens with audio, so one request may be up to 850,000 tokens. Perplexity did not change, and it graded 623
+of 700. It needs an audio adapter: [docs/RESULTS.md](docs/RESULTS.md#8-bit-dense-layers). On the [Fusion Engine](../../fusion/qwen4-35b-a3b/README.md) this
 model is about twice as fast again.
 
 ## Quick start
@@ -110,6 +110,11 @@ cp serve/qwen4-ears.extra.example serve/qwen4-ears.extra
 EARS_ADAPTER=/opt/b70/qwen4-ears/adapter EXTRA_FILE=$PWD/serve/qwen4-ears.extra \
   VENV=/opt/b70/vllm-qwen4 MODEL=/models/Qwen4-35B-A3B-W4A16-G128-FP8PLE sh serve/serve-qwen4-vision.sh 8000
 
+# 3c. our best setup: audio input plus 8-bit dense layers (needs the adapter of 3b)
+cp serve/qwen4-ears-8bit.extra.example serve/qwen4-ears-8bit.extra && mkdir -p /kvcache/dense8
+DENSE_FP8=gdn,qsa,hc,shared EARS_ADAPTER=/opt/b70/qwen4-ears/adapter EXTRA_FILE=$PWD/serve/qwen4-ears-8bit.extra \
+  VENV=/opt/b70/vllm-qwen4 MODEL=/models/Qwen4-35B-A3B-W4A16-G128-FP8PLE sh serve/serve-qwen4-vision.sh 8000
+
 # 4. check it before trusting it: sane text, eight hidden notes at 200k, engine counters
 /opt/b70/vllm-qwen4/venv/bin/python bench/kvsanity.py --model qwen4 --base http://localhost:8000
 /opt/b70/vllm-qwen4/venv/bin/python bench/needle.py needles 200000
@@ -135,7 +140,7 @@ projector on one or two B70s, the data, the results, the plug-in, and what the n
 |---|---|
 | `serve/serve-qwen4-vision.sh` | launcher: venv, card, stream count, the patch switches and the compile cache as variables, with image input on, 4 streams, the draft trim switch and the offload helpers |
 | `serve/qwen4-vision.extra.example` | the flags without audio input: graphs, nvfp4 KV, prefix caching, MTP-4, float32 state, 850k limit, KV offload (copy to `qwen4-vision.extra`) |
-| `serve/qwen4-ears.extra.example` | the flags we run: the same plus audio input (16 clips per prompt, the plug-in class) and a 700k limit (copy to `qwen4-ears.extra`) |
+| `serve/qwen4-ears.extra.example` | the same plus audio input (16 clips per prompt, the plug-in class) and a 700k limit (copy to `qwen4-ears.extra`) |
 | `serve/qwen4-ears-8bit.extra.example`, `serve/vllm_b70_dense8/` | the same with 8-bit dense layers and an 850k limit (start with `DENSE_FP8=gdn,qsa,hc,shared`), and the plug-in that converts the layers at load |
 | `serve/vllm_qwen4_ears/` | the vLLM plug-in that adds audio input to the stock Qwen4 XPU model: the Qwen3-Omni audio encoder, the trained projector and an audio processor; selected by `--model-class-overrides`, no change to the vLLM tree |
 | `serve/build_adapter.py` | writes the adapter folder the plug-in loads (encoder in bf16 + projector in fp32, configs) from a training checkpoint |

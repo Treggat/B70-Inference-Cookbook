@@ -26,15 +26,17 @@ RECIPE_PAGES = ["README.md", "docs/RECIPE.md", "docs/PITFALLS.md"]
 # (pattern, why). Matched against every text file, case-sensitive unless (?i).
 BANNED = [
     (r"\b192\.168\.\d+\.\d+|\b10\.\d+\.\d+\.\d+\b", "private IP address"),
-    (r"(?i)\b[A-Z]:\\(Users|AI)\\|/mnt/user/|/appdata/|/pc/workspace|/root/\.dsh", "local path"),
-    (r"(?i)\bAI\.Tower\b|\bBIGBOI\b", "private host name"),
-    (r"(?i)\bhearth\b", "internal tool name (say 'our router', or link the project and explain it)"),
-    (r"\bDSH\b", "internal tool name (say 'our agent harness')"),
-    (r"(?i)\bcard[- ][AB]\b", "internal card name (say 'the first card' / 'the second card')"),
-    (r"\bqwen4-(exp|xen)\b|\bLLM:[A-Z]|(?i:treggat\.us)|b70-(hybrid|scratch)", "name of our own setup"),
+    (r"(?i)\b[A-Z]:\\Users\\|/home/[a-z]+/|/root/\.", "local path"),
     (r"(?i)\bour scratch dir", "a file the reader can't get (ship it in bench/ or drop the reference)"),
     (r"\bhf_[A-Za-z0-9]{30,}|\bsk-[A-Za-z0-9_-]{20,}|\bgh[pousr]_[A-Za-z0-9]{30,}", "token or API key"),
 ]
+# Names of our own machines, folders and tools are in tools/private_names.txt, which stays out of the repo: one "pattern<TAB>why" per line.
+_private = os.path.join(ROOT, "tools", "private_names.txt")
+if os.path.exists(_private):
+    with open(_private, encoding="utf-8") as _f:
+        BANNED += [tuple(line.rstrip("\n").split("\t")) for line in _f if "\t" in line]
+else:
+    print("note: no tools/private_names.txt, our own names are not checked", file=sys.stderr)
 
 
 def files():

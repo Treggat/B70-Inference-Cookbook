@@ -150,15 +150,16 @@ expert stay in 16 bits and are read on every step. `serve/vllm_b70_dense8/` conv
 
 | | 16-bit dense | 8-bit dense |
 |---|---|---|
-| prose behind 24k of context | 74-83 t/s | 84-94 t/s |
+| prose behind a prompt of about 24k tokens | 74-83 t/s | 84-94 t/s |
 | code | 166-177 | 201-208 |
 | whole-file edit | 199-206 | 228-237 |
 | weights on the card | 22.32 GiB | 20.68 GiB |
-| pool, audio on | 734,520 tokens | 902,880 tokens |
-| graded, of 700 | 625 (text-only build, 2026-12-11) | 623 |
+| pool, audio on | 734,520 tokens | 884,109 to 918,548 tokens, from start to start |
 | perplexity | | +0.03% (+/- 0.44%) |
 
-The graded runs agree: one was right alone on 12 questions, the other on 14 (p = 0.85). One 845,898-token prompt: 5 of 5 notes found, first word after 262 s, then 119 t/s.
+Graded: 623 of 700 at temperature 0.1. The 615 and 625 below were sampled at 1.0 and are not a like-for-like comparison; perplexity is the clean one. The
+speeds are from other prompts than the [Fusion comparison](../../../fusion/qwen4-35b-a3b/docs/RESULTS.md), where this setup writes code at 181-184 t/s. Weights, pools, perplexity and
+the next line are from server logs and test output we did not keep in the repo. One 845,898-token prompt: 5 of 5 notes found, first word after 262 s, then 119 t/s.
 Raw speed runs: `results/2026-12-21/dense8/`. The graded run is in the Fusion recipe, which compares against this setup:
 [`graded-6-at-once.jsonl`](../../../fusion/qwen4-35b-a3b/results/2026-12-22/vllm-8bit/graded-6-at-once.jsonl).
 

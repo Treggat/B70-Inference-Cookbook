@@ -1,6 +1,6 @@
 # Nemotron 3.5 Lightning 30B-A3B on one Intel Arc Pro B70 (vLLM XPU)
 
-[← B70 vLLM Cookbook](../README.md)
+[← vLLM on the B70](../README.md)
 
 A recipe for serving NVIDIA's **Nemotron 3.5 Lightning 30B-A3B** (a hybrid Mamba2 / attention / MoE model) on **one
 Arc Pro B70 (32 GB)**, at 10 concurrent streams with a 400k window, a 2.7M-token KV pool and KV offload to a drive.

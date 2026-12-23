@@ -1,6 +1,6 @@
 # Qwen3.8-27B 709-L on one Intel Arc Pro B70 (vLLM 0.32 XPU)
 
-[← B70 vLLM Cookbook](../README.md)
+[← vLLM on the B70](../README.md)
 
 A reproducible recipe for serving a **merged Qwen3.8-27B fine-tune** ([DavidAU](https://huggingface.co/DavidAU)'s [*TWIN-TURBO Fable Cold-Fusion 709-L*](https://huggingface.co/DavidAU/Qwen3.8-27B-TWIN-TURBO-Fable-Cold-Fusion-709-L-Uncensored-NM-DAU-NEO-MTP-GGUF))
 as an **AWQ W4A16** checkpoint on **one Arc Pro B70 (32 GB)**, with MTP speculative decoding, vision, the model's full

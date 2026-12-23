@@ -10,7 +10,7 @@ from client import DATA, save, stream, user
 with open(os.path.join(DATA, "speed_prompts.json"), encoding="utf-8") as f:
     P = json.load(f)
 GREEDY, SAMPLED = {"temperature": 0}, {"temperature": 1.0, "top_p": 0.95, "top_k": 20}
-KINDS = {"prose behind 24k of context": ([P["prose"]], 1100), "code": ([P["code"]], 900), "whole-file edit": ([P["edit"]], 3000), "short chats": (P["chats"], 800)}
+KINDS = {"prose behind 28.6k of context": ([P["prose"]], 1100), "code": ([P["code"]], 900), "whole-file edit": ([P["edit"]], 3000), "short chats": (P["chats"], 800)}
 rate = lambda rs: sum(r["out"] for r in rs) / sum(r["last"] - r["first"] for r in rs)
 for ps, n in KINDS.values():  # warm-up: caches and recorded steps
     stream(user(ps[0]), max_tokens=min(n, 300), **SAMPLED, seed=99)

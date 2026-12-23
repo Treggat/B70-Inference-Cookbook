@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Rules for any AI agent (Claude, Codex, DSH, Copilot, ...) that edits this repo. Humans are welcome to follow them too.
+Rules for any AI agent (Claude, Codex, Copilot, ...) that edits this repo. Humans are welcome to follow them too.
 This is a **public** cookbook: people copy its commands onto their own B70s and quote its numbers. Keep it correct
 first, then tidy.
 
@@ -72,7 +72,7 @@ absolute GitHub URLs to this repo.
 - Plain, short, factual. Say what happened and what to do. No hype words ("blazing", "massive", "game-changing"), no
   emoji, no "we're excited".
 - Write for a stranger with a B70 who has never seen our setup. Don't use names they can't look up: no private hosts,
-  IP addresses, home paths, container or seat names, internal tool names ("hearth", "DSH", "card A") or "our scratch
+  IP addresses, home paths, container or seat names, internal tool names, or "our scratch
   dir". Say "our router", "our agent harness", "the first card", or link the public project once and explain it.
 - Every command block says where it runs (which folder, which venv) in the sentence before it.
 - Headings in sentence case. One topic per section. Tables for comparisons, bullets for lists of independent facts,
@@ -109,7 +109,7 @@ absolute GitHub URLs to this repo.
 - Never push to `main`. Never merge a PR yourself unless the owner asked you to in this conversation.
 - A change to serving flags, patches or weights isn't done until its recipe's sanity tests pass on real hardware
   (`bench/crossing.py` and `bench/bench.py` for the 709-L, `plugin/selftest.py`, `bench/tool_flow.py` and
-  `bench/ptc_probe.py` for gpt-oss). Put the results in the PR.
+  `bench/ptc_probe.py` for gpt-oss, `bench/sanity.py` for Fusion). Put the results in the PR.
 - Docs-only changes: run `tools/check_docs.py`, and re-read every page you touched as rendered Markdown.
 
 ## Before you commit

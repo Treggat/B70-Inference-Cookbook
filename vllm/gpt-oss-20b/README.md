@@ -1,6 +1,6 @@
 # gpt-oss-20b on one Intel Arc Pro B70 (vLLM 0.32 XPU), plus an anti-loop fine-tune
 
-[← B70 vLLM Cookbook](../README.md)
+[← vLLM on the B70](../README.md)
 
 **We no longer serve this model.** [Nemotron 3.5 Lightning](../nemotron-3.5-lightning/README.md) replaced it behind our
 agents on 2026-10-26. The page is kept as it is and is no longer updated.

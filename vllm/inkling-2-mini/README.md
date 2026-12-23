@@ -1,6 +1,6 @@
 # Inkling 2 Mini on one Intel Arc Pro B70 (vLLM XPU, tested and not adopted)
 
-[← B70 vLLM Cookbook](../README.md)
+[← vLLM on the B70](../README.md)
 
 A record of bringing up Thinking Machines' **Inkling 2 Mini** (26B MoE, 128 experts, top-8, about 3.4B active, 24
 layers of which the middle 12 run three times) on **one Arc Pro B70 (32 GB)** at 16 concurrent streams, with its

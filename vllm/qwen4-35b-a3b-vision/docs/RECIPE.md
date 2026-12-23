@@ -173,6 +173,12 @@ class, 16 audio clips per prompt and a 700k limit, because the encoder costs abo
 the launcher with `EARS_ADAPTER=<adapter folder>`. [EARS.md](EARS.md) has the training, the data and the serving
 steps; the adapter weights are not published.
 
+### 8-bit dense layers
+
+With an adapter, use `serve/qwen4-ears-8bit.extra.example` instead and start the launcher with `DENSE_FP8=gdn,qsa,hc,shared` (step 3c of the
+[quick start](../README.md#quick-start)). It converts attention, hyper-connections and the shared expert to 8 bits at load: 14-20% faster, and the limit rises to 850k.
+[RESULTS.md](RESULTS.md#8-bit-dense-layers) has the numbers. Its flags keep the offloaded cache in `/kvcache/dense8`, because the two formats must not share one.
+
 ## KV offload to a drive (optional)
 
 Without it, a context pushed off the card is recomputed the next time it is used: 212 s for 736k tokens. The

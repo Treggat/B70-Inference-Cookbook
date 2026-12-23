@@ -61,7 +61,7 @@ if you port the patches to a newer tag, expect conflicts in `ggml-sycl` and `too
 ## Licence
 
 The patches are derived from [llama.cpp](https://github.com/ggml-org/llama.cpp) and carry its MIT
-licence. The text of this recipe is MIT as well.
+licence ([LICENSE](patches/LICENSE)). The text of this recipe is MIT as well.
 
 ## Layout
 

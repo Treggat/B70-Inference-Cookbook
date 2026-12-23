@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B Heavy Deckard (DavidAU's fine-tune) on one Intel Arc Pro B70 (vLLM main, XPU)
 
-[← B70 vLLM Cookbook](../README.md)
+[← vLLM on the B70](../README.md)
 
 **DavidAU's Heavy Deckard** fine-tune of Qwen4-35B-A3B, an abliterated (uncensored) model, served the same way as
 the [Qwen4-35B-A3B vision recipe](../qwen4-35b-a3b-vision/README.md) on **one Arc Pro B70 (32 GB)**: image input,

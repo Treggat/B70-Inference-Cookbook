@@ -38,10 +38,17 @@ line. We have not tested that route.
 
 ## 4. Download the model and the drafter
 
-| what | where |
-|---|---|
-| checkpoint | [chwar102145/Qwen4-35B-A3B-W4A16-G128-AutoRound-FP8PLE](https://huggingface.co/chwar102145/Qwen4-35B-A3B-W4A16-G128-AutoRound-FP8PLE) |
-| drafter | [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) |
+| what | where | version we tested | size |
+|---|---|---|---|
+| checkpoint | [chwar102145/Qwen4-35B-A3B-W4A16-G128-AutoRound-FP8PLE](https://huggingface.co/chwar102145/Qwen4-35B-A3B-W4A16-G128-AutoRound-FP8PLE) | `f4322b88` | 45.5 GB |
+| drafter | [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | `162f0a55` | 0.8 GB |
+
+```bash
+hf download chwar102145/Qwen4-35B-A3B-W4A16-G128-AutoRound-FP8PLE --revision f4322b88fca77605e650378866362ff287e672eb --local-dir /path/to/checkpoint
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --revision 162f0a55c9d0649a91eaf7d4514df15f6c5c95c8 --local-dir /path/to/drafter
+```
+
+Keep the checkpoint on a local drive: the engine reads its n-gram table from it while it answers.
 
 ## 5. Start the server
 
@@ -50,15 +57,16 @@ cp serve/qwen4.env.example serve/qwen4.env
 MODEL=/path/to/checkpoint DRAFTER=/path/to/drafter serve/serve-qwen4.sh
 ```
 
-It listens on port 8000 with an OpenAI-compatible API. On a two-card box, `CARD=1` picks the second card. The other options are at the top of
+It listens on port 8000 with an OpenAI-compatible API, for this machine only. `BIND=0.0.0.0` opens it to your network. It has no key then: anyone who can reach the port
+can use it. On a two-card box, `CARD=1` picks the second card. The other options are at the top of
 [the launcher](../serve/serve-qwen4.sh).
 
 ## 6. Check it before you trust it
 
 ```bash
-python bench/sanity.py            # six checks; stop here if one fails
-python bench/speed.py             # about 2 minutes
-python bench/perplexity.py        # about 20 seconds: 5.243 / 8.416 / 3.150 is our build
+python3 bench/sanity.py            # six checks; stop here if one fails
+python3 bench/speed.py             # about 2 minutes
+python3 bench/perplexity.py        # about 20 seconds: 5.243 / 8.416 / 3.150 is our build
 ```
 
 Set `URL` if the server is not on `http://localhost:8000`. `long_prompt.py`, `many_chats.py` and `quoted_calls.py` are the rest of the

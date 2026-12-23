@@ -14,6 +14,8 @@ GOOD = {
     "eng/rec/run.sh": "echo hi\n",
     "eng/rec/docs/RECIPE.md": "# Recipe\n",
     "eng/rec/docs/PITFALLS.md": "# Pitfalls\n",
+    "tools/private_names.txt": "\\bour-box\\b\tname of our own setup\n",
+    ".gitignore": "tools/private_names.txt\n",
 }
 
 
@@ -43,7 +45,7 @@ class CheckDocs(unittest.TestCase):
         self.expect("private IP address", {"eng/rec/run.sh": "curl http://192.168.1.7:80\n"})
 
     def test_private_name_in_a_patch(self):
-        self.expect("local path", {"eng/rec/run.sh": "ls /mnt/user/x\n"})
+        self.expect("local path", {"eng/rec/run.sh": "ls /home/someone/x\n"})
 
     def test_patch_context_is_upstreams_but_added_lines_are_ours(self):
         self.assertEqual(self.check({"docs/x.patch": " see 192.168.1.7\n"})[0], 0)
@@ -53,7 +55,7 @@ class CheckDocs(unittest.TestCase):
         self.assertEqual(self.check({"docs/x.patch": "Co-Authored-By: DSH Local Build <x@example.com>\n"})[0], 0)
 
     def test_our_seat_name(self):
-        self.expect("name of our own setup", {"docs/x.md": "load qwen4-exp\n"})
+        self.expect("name of our own setup", {"docs/x.md": "load it on our-box\n"})
 
     def test_broken_link(self):
         self.expect("broken link", {"eng/rec/docs/RECIPE.md": "[x](../gone.md)\n"})

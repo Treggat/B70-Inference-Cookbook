@@ -9,6 +9,7 @@ DIR=${1:-xenithium}
 git -c core.autocrlf=false -c core.eol=lf clone --no-checkout https://github.com/Niluthon/xenithium.git "$DIR"
 git -C "$DIR" config core.autocrlf false
 git -C "$DIR" config core.eol lf
+git -C "$DIR" fetch origin "$PIN"   # by name: the branch it was on may move
 git -C "$DIR" -c advice.detachedHead=false checkout "$PIN"
 git -c advice.detachedHead=false clone --depth 1 --branch v0.2.9 https://github.com/mlc-ai/xgrammar.git "$DIR/third_party/xgrammar"
 [ "$(git -C "$DIR/third_party/xgrammar" rev-parse HEAD)" = "$XGRAMMAR" ] || { echo "xgrammar v0.2.9 is not the commit we tested" >&2; exit 1; }

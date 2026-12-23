@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B on one Intel Arc Pro B70 (vLLM main, XPU)
 
-[← B70 vLLM Cookbook](../README.md)
+[← vLLM on the B70](../README.md)
 
 **We no longer run this setup.** [Nemotron 3.5 Lightning](../nemotron-3.5-lightning/README.md) took the many-agents seat
 back on 2026-12-13. The same checkpoint still runs as our [main-agent seat](../qwen4-35b-a3b-vision/README.md), and

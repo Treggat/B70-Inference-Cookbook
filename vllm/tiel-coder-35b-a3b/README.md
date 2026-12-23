@@ -1,6 +1,6 @@
 # Tiel-Coder 35B-A3B on one Intel Arc Pro B70 (vLLM 0.32 XPU, tested and not adopted)
 
-[← B70 vLLM Cookbook](../README.md)
+[← vLLM on the B70](../README.md)
 
 **Tiel-Coder 35B-A3B** (the Ornith 1.5 35B-A3B weights with another chat template: a Qwen3.6-35B-A3B class MoE,
 256 experts, top-8, about 3B active, 30 of its 40 layers Gated DeltaNet) on **one Arc Pro B70 (32 GB)** at

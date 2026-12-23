@@ -27,7 +27,7 @@ and OpenAI-compatible API.
 
 | recipe | model | format | what's in it | speed on one B70 |
 |---|---|---|---|---|
-| [**Qwen4-35B-A3B**](qwen4-35b-a3b/README.md) | Alibaba Qwen4-35B-A3B, image input on | AutoRound W4A16 (int4 g128), fp8 n-gram table | chats of up to 500,032 tokens, four at once, swapped to RAM when they do not fit together, and a [results sheet](qwen4-35b-a3b/README.md#results-sheet) against our best vLLM setup | 399-423 t/s one stream on code, 180-186 behind 24k of context, 448 across 4 |
+| [**Qwen4-35B-A3B**](qwen4-35b-a3b/README.md) | Alibaba Qwen4-35B-A3B, image input on | AutoRound W4A16 (int4 g128), fp8 n-gram table | chats of up to 500,032 tokens and four slots on a shared pool of 850,816; chats that do not fit together take turns through 7 GiB of RAM; and a [results sheet](qwen4-35b-a3b/README.md#results-sheet) against our best vLLM setup | 399-423 t/s one stream on code, 180-186 behind 28.6k of context, 448 across 4 |
 
 ## Choose it when
 

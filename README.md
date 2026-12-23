@@ -15,7 +15,7 @@ an engine, then a recipe. Every recipe was run on the same box, and every number
 
 | model | vLLM | Fusion Engine | llama.cpp |
 |---|---|---|---|
-| Qwen4-35B-A3B | [recipe](vllm/qwen4-35b-a3b-vision/README.md): 181-184 t/s, code, same prompts as Fusion | [recipe](fusion/qwen4-35b-a3b/README.md): 399-423 t/s, code, same prompts as vLLM | |
+| Qwen4-35B-A3B | [recipe](vllm/qwen4-35b-a3b-vision/README.md): 181-184 t/s, code, same prompts as Fusion, with 8-bit layers that need an audio adapter you train yourself | [recipe](fusion/qwen4-35b-a3b/README.md): 399-423 t/s, code, same prompts as vLLM | |
 | Qwen4-35B-A3B, 10 streams (archived) | [recipe](vllm/qwen4-35b-a3b/README.md): 110 t/s, short prompts | | |
 | Qwen4-35B-A3B Heavy Deckard | [recipe](vllm/qwen4-35b-a3b-heavy-deckard/README.md): 161 t/s, short prompts | | |
 | Qwen3.8-27B | [recipe](vllm/qwen38-709l/README.md): 135 t/s, code | | [recipe](llama.cpp/qwen38-27b/README.md): ~75-80 t/s, agent traffic at 30-75k of context |
@@ -47,4 +47,5 @@ each recipe says which.
 
 ## History
 
-This book joins two older ones, with their full history: the B70 vLLM Cookbook and the B70 llama.cpp Cookbook.
+This book joins two older ones, with their full history: the B70 vLLM Cookbook and the B70 llama.cpp Cookbook. A pull request number in a commit from before
+2026-12-23 belongs to the old vLLM book, even if GitHub links it to one here.

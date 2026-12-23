@@ -1,4 +1,4 @@
-"""What the tests share: requests to an OpenAI-compatible server, with plain Python. URL and MODEL from the environment
+"""What the tests share: requests to an OpenAI-compatible server, with plain Python. URL and MODEL_NAME from the environment
 (default http://localhost:8000 and qwen4); OUT = a folder for the raw numbers (no generated text is saved)."""
 import json
 import os
