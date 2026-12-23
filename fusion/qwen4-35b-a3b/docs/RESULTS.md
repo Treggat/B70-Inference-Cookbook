@@ -47,7 +47,7 @@ Fusion only, a fresh start of the same image and config: a pool of 850,816 token
 
 | | tokens in all | codes, first / second message | all first answers after | second message, first word |
 |---|---|---|---|---|
-| eight chats of 128k | 1,022,809 | 8 / 8 of 8 | 196 s | 3.3-7.9 s |
+| eight chats of 128k | 1,022,729 | 8 / 8 of 8 | 196 s | 3.3-7.9 s |
 | four chats of 252k, all active | 1,007,999 | 4 / 4 of 4 | 188 s | 1.7-3.7 s |
 
 No chat was read twice: by the server's counters it computed 1,025,250 and 1,009,190 prompt tokens in the two tests, second messages included. `many_chats.py 8 5200` and
