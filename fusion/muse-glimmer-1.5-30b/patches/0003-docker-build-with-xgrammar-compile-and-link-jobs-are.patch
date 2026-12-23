@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Treggat <taggert2222@gmail.com>
+Date: Tue, 22 Dec 2026 16:38:03 -0700
+Subject: [PATCH] docker: build with xgrammar; compile and link jobs are
+ settings
+
+The image is built with structured output through xgrammar, from a
+checkout at third_party/xgrammar. XEN_BUILD_JOBS (6) and XEN_LINK_JOBS
+(4) keep the build within about 32 GB of memory.
+
+Co-Authored-By: Claude <claude@treggat.us>
+---
+ docker/Dockerfile | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/docker/Dockerfile b/docker/Dockerfile
+index a190c4b..2b31f63 100644
+--- a/docker/Dockerfile
++++ b/docker/Dockerfile
+@@ -45,6 +45,9 @@ RUN npm run build && test -f dist/THIRD-PARTY-NOTICES.txt
+ # ---------------------------------------------------------------- build
+ FROM deps AS build
+ ARG XEN_BUILD_REV=
++# compile jobs, and device-code compiles at once while linking: each takes a few GB of memory
++ARG XEN_BUILD_JOBS=6
++ARG XEN_LINK_JOBS=4
+ COPY . /opt/xenithium
+ COPY --from=console /opt/console/dist/ /opt/console-dist/
+ ENV XEN_ONEAPI=/opt/intel/oneapi/2026.2
+@@ -52,8 +55,9 @@ ENV XEN_ONEAPI=/opt/intel/oneapi/2026.2
+ # gates need the cards: run scripts/test.sh on the host or in the container).
+ RUN bash -c 'set -euo pipefail; source scripts/oneapi-env.sh; \
+       cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=icpx -DCMAKE_BUILD_TYPE=Release -DXENITHIUM_BUILD_REV="${XEN_BUILD_REV}" \
+-        -DXENITHIUM_CONSOLE_DIST=/opt/console-dist; \
+-      cmake --build build -j "$(nproc)"; \
++        -DXENITHIUM_CONSOLE_DIST=/opt/console-dist -DXENITHIUM_LINK_JOBS="${XEN_LINK_JOBS}" \
++        -DXENITHIUM_XGRAMMAR=ON -DXENITHIUM_XGRAMMAR_SOURCE=/opt/xenithium/third_party/xgrammar; \
++      cmake --build build -j "${XEN_BUILD_JOBS}"; \
+       ctest --test-dir build -L host --output-on-failure'
+ # What the runtime image takes: the tools (not the test binaries) and the kernel library they load from build/.
+ RUN mkdir -p /stage/build && \
+-- 
+2.51.0.windows.2
+

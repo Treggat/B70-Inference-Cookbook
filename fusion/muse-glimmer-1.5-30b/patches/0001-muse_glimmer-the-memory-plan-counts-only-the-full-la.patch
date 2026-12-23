@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Treggat <taggert2222@gmail.com>
+Date: Tue, 22 Dec 2026 21:48:40 -0700
+Subject: [PATCH] muse_glimmer: the memory plan counts only the full layers per
+ token
+
+budget() charged all 52 layers for every token of the pool and the plan then booked the 39 sliding layers' rings again, so
+one card planned a pool of 341,120 tokens instead of 1,048,576 and more (4 slots; 16 slots: 1,055,808). The load itself
+(Model::kv_page_bytes) was right. Same rule as arch flint.
+
+Co-Authored-By: Claude <claude@treggat.us>
+---
+ src/arch/muse_glimmer/arch.cpp | 2 +-
+ tests/test_muse_glimmer.cpp    | 4 ++++
+ 2 files changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/src/arch/muse_glimmer/arch.cpp b/src/arch/muse_glimmer/arch.cpp
+index 319c530..da954eb 100644
+--- a/src/arch/muse_glimmer/arch.cpp
++++ b/src/arch/muse_glimmer/arch.cpp
+@@ -155,7 +155,7 @@ class Muse final : public model::Arch {
+     const double per_token_slide = per_layer_token * sliding_layers;
+     const int64_t window = std::min<int64_t>(kv_tokens, c_.sliding_window);
+     const double kv_resident = per_token_full * kv_tokens + per_token_slide * window;
+-    b.kv_bytes_per_token = per_token_full + per_token_slide;
++    b.kv_bytes_per_token = per_token_full;  // as flint: the sliding layers' rings are booked apart (sliding_ring_bytes), not per token
+     b.rows.push_back({"dense weights", weights, weights,
+                       "every dense Linear is read each step (TP over the cards)"});
+     b.rows.push_back({"KV cache", kv_resident, kv_resident,
+diff --git a/tests/test_muse_glimmer.cpp b/tests/test_muse_glimmer.cpp
+index 573dcbe..0ae86d1 100644
+--- a/tests/test_muse_glimmer.cpp
++++ b/tests/test_muse_glimmer.cpp
+@@ -134,6 +134,10 @@ int main() {
+     p.context = 8192;
+     const auto b = arch->budget(empty, p);
+     expect(b.rows.size() == 2 && b.kv_bytes_per_token > 0, "budget: dense weights + KV rows");
++    auto one = p;
++    one.cards = 1, one.kv_bytes = 1;
++    expect(arch->budget(empty, one).kv_bytes_per_token == 13 * (2 * 2 * 128 + 2 * 2 * 4),
++           "budget: only the 13 full layers keep every token (int8 KV: 6,864 B); the sliding layers' rings are booked apart");
+     p.cards = 3;
+     throws([&] { arch->budget(empty, p); }, "do not split", "budget refuses 3 cards for 32 q heads");
+     p.cards = 2;
+-- 
+2.51.0.windows.2
+

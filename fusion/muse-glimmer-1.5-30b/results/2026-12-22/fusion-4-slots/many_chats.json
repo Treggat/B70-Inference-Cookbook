@@ -1,0 +1,56 @@
+{
+ "model": "glimmer",
+ "effort": "low",
+ "date": "2026-12-22",
+ "chats": [
+  {
+   "tokens": 128360,
+   "code": true,
+   "first_word": 142.2,
+   "again_code": true,
+   "again_first_word": 193.2,
+   "again_cached": 0
+  },
+  {
+   "tokens": 128360,
+   "code": true,
+   "first_word": 386.4,
+   "again_code": true,
+   "again_first_word": 256.8,
+   "again_cached": 0
+  },
+  {
+   "tokens": 128360,
+   "code": true,
+   "first_word": 62.0,
+   "again_code": true,
+   "again_first_word": 67.3,
+   "again_cached": 0
+  },
+  {
+   "tokens": 128360,
+   "code": true,
+   "first_word": 300.4,
+   "again_code": true,
+   "again_first_word": 1.8,
+   "again_cached": 126976
+  },
+  {
+   "tokens": 128360,
+   "code": true,
+   "first_word": 471.5,
+   "again_code": true,
+   "again_first_word": 3.9,
+   "again_cached": 126976
+  },
+  {
+   "tokens": 128360,
+   "code": true,
+   "first_word": 223.9,
+   "again_code": true,
+   "again_first_word": 130.4,
+   "again_cached": 0
+  }
+ ],
+ "seconds_all": 492.2
+}
