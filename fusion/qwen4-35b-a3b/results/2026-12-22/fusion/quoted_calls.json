@@ -1,0 +1,10 @@
+{
+ "model": "qwen4",
+ "date": "2026-12-22",
+ "runs": 24,
+ "count": {
+  "whole": 18,
+  "without its last line": 1,
+  "no call": 5
+ }
+}

@@ -4,25 +4,32 @@
 
 Alibaba's Qwen4-35B-A3B on one Intel Arc Pro B70: text, images, video and tool calls, with up to 500,032 tokens in one chat.
 
-> **Preview.** Nothing here has been measured on the build a reader makes. Every cell is filled from that build, or stays "not measured".
+In short: about twice as fast as our best vLLM setup or better at writing, 1.5 to 3 times as fast at reading a long prompt, and as often right. vLLM keeps
+a small edge in perplexity on prose, takes chats of up to 850,000 tokens, and restores a chat from a drive after a restart.
 
 ## Results sheet
 
 What each test is, and how to run it: [the results sheet](../../docs/results-sheet.md).
 
-| test | Fusion | vLLM, same prompts |
+| test | Fusion | vLLM, our best setup |
 |---|---|---|
-| prose behind 24k of context, one stream | not measured | not measured |
-| code, one stream | not measured | not measured |
-| whole-file edit, one stream | not measured | not measured |
-| short chats, one / two / three / four at once | not measured | not measured |
-| fresh long prompt: read time, codes found | not measured | not measured |
-| six 128k chats on four slots | not measured | not run |
-| tool calls that quote tool calls, 24 runs | not measured | not run |
-| graded questions, of 700 | not measured | 615 ([run](../../vllm/qwen4-35b-a3b-vision/docs/RESULTS.md)) |
-| request seconds per right answer | not measured | not measured |
-| tokens written per right answer | not measured | not measured |
-| perplexity: prose / docs / code | not measured | not measured |
+| prose behind 24k of context, one stream | **180-186 t/s** | 84-95 t/s |
+| code, one stream | **399-423 t/s** | 181-184 t/s |
+| whole-file edit, one stream | **569 t/s** | 223-230 t/s |
+| short chats, one stream | **231-245 t/s** | 108-110 t/s |
+| two / three / four chats at once, together | **292 / 366 / 448 t/s** | 137 / 192 / 217 t/s |
+| fresh 123k prompt | **first word after 19 s**, 5 of 5 codes | 53 s, 5 of 5 |
+| fresh 491k prompt | **92 s**, 5 of 5 codes | 139 s, 5 of 5 |
+| six 128k chats on four slots | all answered after **149 s**, 6 of 6 codes | 259 s, 6 of 6 |
+| files that quote tool calls, whole, of 24 | **18**, none damaged | 0 |
+| graded questions, of 700 | 619 (88.4%) | 623 (89.0%): no proven difference |
+| request seconds per right answer | **5.6 s** | 10.8 s |
+| tokens written per right answer | 550 | 558 |
+| perplexity: prose / docs / code | 5.243 / 8.416 / 3.150 | **5.106** / 8.429 / 3.158 |
+
+2026-12-22, one Arc Pro B70, the image this recipe builds, against vLLM main `0b77a0f7` with our
+[8-bit dense layers](../../vllm/qwen4-35b-a3b-vision/docs/RESULTS.md#8-bit-dense-layers). Same prompts, same box, same checkpoint. A range is greedy and sampled
+runs. Single runs: read a difference under about 10% as noise. [docs/RESULTS.md](docs/RESULTS.md) has the conditions and the raw files.
 
 Speeds are tokens per second after the first token.
 
@@ -64,7 +71,9 @@ MODEL=/path/to/checkpoint DRAFTER=/path/to/drafter serve/serve-qwen4.sh
 
 | path | what it is |
 |---|---|
+| `bench/` | the tests of the results sheet, plain Python: `sanity.py` first, then `speed.py`, `long_prompt.py`, `many_chats.py`, `quoted_calls.py`, `perplexity.py`; `client.py` is what they share, `data/` their fixed prompts |
 | `docs/` | the recipe, the results and the pitfalls |
+| `results/` | raw numbers of every run, without the generated text |
 | `patches/` | eight patches for the pinned commit, with Xenithium's `LICENSE` and `NOTICE`; the message at the top of each says what it changes |
 | `scripts/` | fetch, apply, build |
 | `serve/` | the launcher and its settings |

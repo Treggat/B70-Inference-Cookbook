@@ -5,8 +5,6 @@
 Fusion is [Xenithium](https://github.com/Niluthon/xenithium) by Niluthon, plus our patches. You download Xenithium from its author, apply the patches in the
 recipe's folder, and build.
 
-> **Preview.** The patches and scripts are here. The measurements are not.
-
 ## Who made what
 
 **Xenithium** is the engine: a C++ and SYCL server written for the Arc Pro B70, with its own kernels, scheduler, prefix cache, speculative decoding, image input
@@ -29,7 +27,7 @@ and OpenAI-compatible API.
 
 | recipe | model | format | what's in it | speed on one B70 |
 |---|---|---|---|---|
-| [**Qwen4-35B-A3B**](qwen4-35b-a3b/README.md) | Alibaba Qwen4-35B-A3B, image input on | AutoRound W4A16 (int4 g128), fp8 n-gram table | chats of up to 500,032 tokens, four at once, swapped to RAM when they do not fit together | not measured yet |
+| [**Qwen4-35B-A3B**](qwen4-35b-a3b/README.md) | Alibaba Qwen4-35B-A3B, image input on | AutoRound W4A16 (int4 g128), fp8 n-gram table | chats of up to 500,032 tokens, four at once, swapped to RAM when they do not fit together, and a [results sheet](qwen4-35b-a3b/README.md#results-sheet) against our best vLLM setup | 399-423 t/s one stream on code, 180-186 behind 24k of context, 448 across 4 |
 
 ## Choose it when
 

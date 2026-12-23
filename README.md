@@ -8,14 +8,14 @@ an engine, then a recipe. Every recipe was run on the same box, and every number
 | engine | choose it when | models | state |
 |---|---|---|---|
 | [**vLLM**](vllm/README.md) | you want the widest choice of models, or many streams at once | 8 recipes | current |
-| [**Fusion Engine**](fusion/README.md) | you run Qwen4-35B-A3B on one card with long chats. [Xenithium](https://github.com/Niluthon/xenithium) by Niluthon, plus our patches | 1 recipe | preview |
+| [**Fusion Engine**](fusion/README.md) | you run Qwen4-35B-A3B on one card with long chats. [Xenithium](https://github.com/Niluthon/xenithium) by Niluthon, plus our patches | 1 recipe | current |
 | [**llama.cpp**](llama.cpp/README.md) | you have a GGUF file and want one binary | 1 recipe | finished, October 2026 |
 
 ## Or start from the model
 
 | model | vLLM | Fusion Engine | llama.cpp |
 |---|---|---|---|
-| Qwen4-35B-A3B | [recipe](vllm/qwen4-35b-a3b-vision/README.md): 92-124 t/s, real agent sessions | [recipe](fusion/qwen4-35b-a3b/README.md): not measured yet | |
+| Qwen4-35B-A3B | [recipe](vllm/qwen4-35b-a3b-vision/README.md): 181-184 t/s, code, same prompts as Fusion | [recipe](fusion/qwen4-35b-a3b/README.md): 399-423 t/s, code, same prompts as vLLM | |
 | Qwen4-35B-A3B, 10 streams (archived) | [recipe](vllm/qwen4-35b-a3b/README.md): 110 t/s, short prompts | | |
 | Qwen4-35B-A3B Heavy Deckard | [recipe](vllm/qwen4-35b-a3b-heavy-deckard/README.md): 161 t/s, short prompts | | |
 | Qwen3.8-27B | [recipe](vllm/qwen38-709l/README.md): 135 t/s, code | | [recipe](llama.cpp/qwen38-27b/README.md): ~75-80 t/s, agent traffic at 30-75k of context |
@@ -24,7 +24,8 @@ an engine, then a recipe. Every recipe was run on the same box, and every number
 | Inkling 2 Mini (archived) | [recipe](vllm/inkling-2-mini/README.md): 51 t/s, code | | |
 | Tiel-Coder 35B-A3B (archived) | [recipe](vllm/tiel-coder-35b-a3b/README.md): 178 t/s, short prompts | | |
 
-One stream on one card. **The speeds come from different tests, so do not compare them with each other.** From December 2026 on, new recipes fill in the same
+One stream on one card. **The speeds come from different tests, so do not compare them with each other,** except in the first row, where both engines got the same prompts
+([the whole comparison](fusion/qwen4-35b-a3b/README.md#results-sheet)). From December 2026 on, new recipes fill in the same
 [results sheet](docs/results-sheet.md), which can be compared. An archived recipe still works as written but is no longer kept up to date.
 
 ## Before you cook

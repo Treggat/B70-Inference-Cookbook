@@ -18,6 +18,7 @@
 #   EXTRA_FILE   default ./qwen4-vision.extra (copy qwen4-vision.extra.example)
 #   EARS_ADAPTER audio input (docs/EARS.md): the adapter folder from build_adapter.py. When set, the plug-in in this
 #                folder (vllm_qwen4_ears/) goes on PYTHONPATH and the flags file must select it (qwen4-ears.extra.example).
+#   DENSE_FP8    8-bit dense layers with qwen4-ears-8bit.extra.example: gdn,qsa,hc,shared (default empty = off). Needs EARS_ADAPTER.
 #
 # Measured 2026-12-12 with qwen4-vision.extra.example (docs/RESULTS.md): 92-124 tok/s on one stream in real
 # agent sessions, KV pool 936,175 tokens, a 736k context restored from an SSD in 18 s.
@@ -36,6 +37,7 @@ if [ -n "$EARS_ADAPTER" ]; then
   # vLLM inspects the model class in a subprocess: the plug-in must be on PYTHONPATH, sys.path alone is not enough
   export PYTHONPATH="$HERE" QWEN4_EARS_ADAPTER="$EARS_ADAPTER"
 fi
+[ -n "$DENSE_FP8" ] && export B70_DENSE_FP8="$DENSE_FP8"
 export PATH="$V/venv/bin:$PATH"
 export LD_LIBRARY_PATH="$V/venv/lib:$LD_LIBRARY_PATH"
 export VLLM_TARGET_DEVICE=xpu ZE_FLAT_DEVICE_HIERARCHY=COMPOSITE PYTORCH_ALLOC_CONF=expandable_segments:True

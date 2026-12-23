@@ -1,0 +1,20 @@
+{
+ "model": "qwen4",
+ "date": "2026-12-22",
+ "runs": [
+  {
+   "tokens": 122824,
+   "cached": 0,
+   "seconds_to_first_word": 18.8,
+   "codes_found": 5,
+   "codes": 5
+  },
+  {
+   "tokens": 491448,
+   "cached": 0,
+   "seconds_to_first_word": 92.2,
+   "codes_found": 5,
+   "codes": 5
+  }
+ ]
+}

@@ -1,0 +1,2 @@
+{"label": "16-bit dense", "rows (run, t/s, drafts accepted per step)": [["prose@24K t0", 82.7, 2.3], ["prose@24K t1", 76.3, 2.16], ["prose@24K t1", 73.9, 2.09], ["code      t0", 176.9, 4.32], ["code      t1", 166.0, 4.11], ["edit      t0", 206.1, 4.99], ["edit      t1", 199.0, 4.98]]}
+{"label": "8-bit dense", "rows (run, t/s, drafts accepted per step)": [["prose@24K t0", 94.4, 2.3], ["prose@24K t1", 83.8, 2.09], ["prose@24K t1", 88.1, 2.2], ["code      t0", 208.3, 4.43], ["code      t1", 200.8, 4.28], ["edit      t0", 237.2, 5.0], ["edit      t1", 227.8, 4.99]]}

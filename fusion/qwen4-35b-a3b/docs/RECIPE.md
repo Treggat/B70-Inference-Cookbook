@@ -1,8 +1,5 @@
 # Recipe
 
-> **Preview.** Steps 1 to 3 have been run from a clean download, and the image accepts the settings of step 5. The server has not run on a card from this
-> image yet.
-
 Every command runs in this recipe's folder, `fusion/qwen4-35b-a3b/`.
 
 ## 1. Fetch Xenithium
@@ -56,7 +53,18 @@ MODEL=/path/to/checkpoint DRAFTER=/path/to/drafter serve/serve-qwen4.sh
 It listens on port 8000 with an OpenAI-compatible API. On a two-card box, `CARD=1` picks the second card. The other options are at the top of
 [the launcher](../serve/serve-qwen4.sh).
 
-## 6. Swap to a drive as well (optional)
+## 6. Check it before you trust it
+
+```bash
+python bench/sanity.py            # six checks; stop here if one fails
+python bench/speed.py             # about 2 minutes
+python bench/perplexity.py        # about 20 seconds: 5.243 / 8.416 / 3.150 is our build
+```
+
+Set `URL` if the server is not on `http://localhost:8000`. `long_prompt.py`, `many_chats.py` and `quoted_calls.py` are the rest of the
+[results sheet](../../../docs/results-sheet.md). `OUT=some/folder` saves the raw numbers.
+
+## 7. Swap to a drive as well (optional)
 
 By default a chat that does not fit on the card waits in 7 GiB of RAM. To let it go on to a drive, uncomment the two `XEN_SWAP_DIR` lines in
 `serve/qwen4.env` and give the launcher a folder: `SWAP_DIR=/path/on/a/spare/drive`. The files are gone when the server stops.

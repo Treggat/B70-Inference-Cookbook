@@ -143,6 +143,27 @@ Answers match the offline listen test nearly word for word: 5 of 7 public clips 
 miscaptioned, one word wrong in a 43-word LibriSpeech sentence. The tables, the training numbers and what the
 model still hears badly are in [EARS.md](EARS.md#results).
 
+## 8-bit dense layers
+
+2026-12-21, vLLM main `0b77a0f7`, one B70, audio adapter loaded. The checkpoint quantizes the routed experts only; 3.4 GiB of attention, hyper-connections and shared
+expert stay in 16 bits and are read on every step. `serve/vllm_b70_dense8/` converts them to 8 bits (one scale per row) right after the load.
+
+| | 16-bit dense | 8-bit dense |
+|---|---|---|
+| prose behind 24k of context | 74-83 t/s | 84-94 t/s |
+| code | 166-177 | 201-208 |
+| whole-file edit | 199-206 | 228-237 |
+| weights on the card | 22.32 GiB | 20.68 GiB |
+| pool, audio on | 734,520 tokens | 902,880 tokens |
+| graded, of 700 | 625 (text-only build, 2026-12-11) | 623 |
+| perplexity | | +0.03% (+/- 0.44%) |
+
+The graded runs agree: one was right alone on 12 questions, the other on 14 (p = 0.85). One 845,898-token prompt: 5 of 5 notes found, first word after 262 s, then 119 t/s.
+Raw speed runs: `results/2026-12-21/dense8/`. The graded run is in the Fusion recipe, which compares against this setup:
+[`graded-6-at-once.jsonl`](../../../fusion/qwen4-35b-a3b/results/2026-12-22/vllm-8bit/graded-6-at-once.jsonl).
+
+**It needs an audio adapter.** The plug-in builds on the audio one. A version without audio is not written, so without an adapter use the 16-bit flags.
+
 ## Bake-off
 
 The same sets we run on every model, on two builds of this model. The vision build is this recipe. The text build

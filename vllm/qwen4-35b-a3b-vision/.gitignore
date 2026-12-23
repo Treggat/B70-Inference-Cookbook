@@ -2,3 +2,4 @@ serve/qwen4-vision.extra
 __pycache__/
 *.pyc
 serve/qwen4-ears.extra
+serve/qwen4-ears-8bit.extra

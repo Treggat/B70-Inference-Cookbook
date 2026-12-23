@@ -1,0 +1,11 @@
+{
+ "model": "qwen4",
+ "date": "2026-12-22",
+ "runs": 24,
+ "count": {
+  "without its last line, stray": 10,
+  "lost, stray": 10,
+  "no call, stray": 2,
+  "without its last line": 2
+ }
+}
