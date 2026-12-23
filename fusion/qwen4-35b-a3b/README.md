@@ -4,7 +4,7 @@
 
 Alibaba's Qwen4-35B-A3B on one Intel Arc Pro B70: text, images, video and tool calls, with up to 500,032 tokens in one chat.
 
-In short: about twice as fast as our best vLLM setup or better at writing, about 1.5 times as fast at reading a very long prompt, and as often right. vLLM keeps
+In short: about twice as fast as our best vLLM setup or better at writing, 1.5 to 1.9 times as fast at reading a long prompt, and as often right. vLLM keeps
 a small edge in perplexity on prose, takes chats of up to 850,000 tokens, and restores a chat from a drive after a restart.
 
 ## Results sheet
@@ -18,9 +18,10 @@ What each test is: [the results sheet](../../docs/results-sheet.md). How to run 
 | whole-file edit, one stream | **569 t/s** | 223-230 t/s |
 | short chats, one stream | **231-245 t/s** | 108-110 t/s |
 | two / three / four chats at once, together | **292 / 366 / 448 t/s** | 137 / 192 / 217 t/s |
-| fresh 123k prompt | **first word after 19 s**, 5 of 5 codes | 53 s, 5 of 5; the first long prompt after its load, see below |
-| fresh 491k prompt | **92 s**, 5 of 5 codes | 139 s, 5 of 5 |
+| fresh 123k prompt | **first word after 19 s**, 5 of 5 codes | 32-36 s, 5 of 5 |
+| fresh 491k prompt | **92 s**, 5 of 5 codes | 139-165 s, 5 of 5 |
 | six 128k chats on four slots | all answered after **149 s**, 6 of 6 codes | 259 s, 6 of 6 |
+| more than the pool holds: eight 128k chats, or four of 252k at once | nothing read twice, every code found | not run |
 | files that quote tool calls, whole, of 24 | **18**, one more without its last line | 0 |
 | graded questions, of 700 | 619 (88.4%) | 623 (89.0%): no proven difference |
 | request seconds per right answer | **5.6 s** | 10.8 s |
@@ -29,8 +30,7 @@ What each test is: [the results sheet](../../docs/results-sheet.md). How to run 
 
 2026-12-22, one Arc Pro B70, the image this recipe builds, against vLLM main `0b77a0f7` with our
 [8-bit dense layers](../../vllm/qwen4-35b-a3b-vision/docs/RESULTS.md#8-bit-dense-layers). Same prompts, same box, same checkpoint. A range is greedy and sampled
-runs. Single runs: read a difference under about 10% as noise. vLLM's 53 s is far slower than its own other reads and probably includes a one-time cost; at its
-usual rate it would be 31-38 s.
+runs. Single runs: read a difference under about 10% as noise.
 
 **The vLLM column needs an audio adapter you train yourself:** its 8-bit layers are built on the audio plug-in, and our adapter is not published. They are
 14-20% faster than the 16-bit setup anyone can build. [docs/RESULTS.md](docs/RESULTS.md) has the conditions and the raw files.

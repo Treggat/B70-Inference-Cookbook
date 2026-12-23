@@ -26,21 +26,32 @@ Raw files: `results/2026-12-22/fusion/` and `results/2026-12-22/vllm-8bit/`.
 
 At once, all chats together: 291.9 / 365.7 / 448.1 t/s for two, three and four on Fusion, 136.7 / 191.9 / 217.2 on vLLM.
 
-### Long prompts (`long_prompt.json`)
+### Long prompts (`long_prompt*.json`)
 
-| fresh prompt | Fusion | vLLM |
-|---|---|---|
-| 122,824 tokens | 18.8 s (6,545 t/s), 5 of 5 codes | 53.2 s (2,307 t/s), 5 of 5 |
-| 491,448 tokens | 92.2 s (5,332 t/s), 5 of 5 | 139.3 s (3,528 t/s), 5 of 5 |
+| fresh prompt | Fusion | vLLM, warm, two runs | vLLM, first after its load |
+|---|---|---|---|
+| about 123k tokens | 18.8 s (6,545 t/s) | 32.2 and 35.6 s (3,820 and 3,449 t/s) | 53.2 s |
+| about 491k tokens | 92.2 s (5,332 t/s) | 154.3 and 164.5 s (3,184 and 2,987 t/s) | 139.3 s (3,528 t/s) |
 
-The 53.2 s was the first long prompt after vLLM's load. Everything else we have measured on it reads at 3,200-4,000 t/s, and 128k in the next test took 38 s with other
-chats waiting. Take 31-38 s as its usual time; we have not repeated the run.
+All five codes came back every time. The first long prompt after a vLLM load is slower, so the sheet uses the warm runs for 123k. Each run has its own text
+(`SEED`), so nothing comes from a cache.
 
 ### Six chats of 128k on four slots (`many_chats.json`)
 
-767k tokens in all. They fit the pool of either engine; what is short is the slots. So this tests that a chat keeps its place, not a pool that overflows. (The live copy of
-this engine has held 955k tokens in the same pool without reading one twice, but that was not measured with this image.) Every code came back, in the first answer and in the second message of each chat. All first answers were done after 149 s on Fusion and 259 s
+767k tokens in all. They fit the pool of either engine; what is short is the slots. Every code came back, in the first answer and in the second message of each chat. All first answers were done after 149 s on Fusion and 259 s
 on vLLM. The second message found its chat in the cache every time: first word after 2.6-5.0 s on Fusion, 5.6-22.1 s on vLLM, with all six asking at once.
+
+### More than the pool holds (`many_chats-8x128k.json`, `many_chats-4x252k.json`)
+
+Fusion only, a fresh start of the same image and config: a pool of 850,816 tokens, 7 GiB of RAM for chats that do not fit, no drive.
+
+| | tokens in all | codes, first / second message | all first answers after | second message, first word |
+|---|---|---|---|---|
+| eight chats of 128k | 1,022,809 | 8 / 8 of 8 | 196 s | 3.3-7.9 s |
+| four chats of 252k, all active | 1,007,999 | 4 / 4 of 4 | 188 s | 1.7-3.7 s |
+
+No chat was read twice: by the server's counters it computed 1,025,250 and 1,009,190 prompt tokens in the two tests, second messages included. `many_chats.py 8 5200` and
+`many_chats.py 4 10200` repeat them.
 
 ### Files that quote tool calls (`quoted_calls.json`)
 

@@ -1,0 +1,39 @@
+{
+ "model": "qwen4",
+ "date": "2026-12-22",
+ "chats": [
+  {
+   "tokens": 252075,
+   "code": true,
+   "first_word": 186.9,
+   "again_code": true,
+   "again_first_word": 3.7,
+   "again_cached": 251968
+  },
+  {
+   "tokens": 251962,
+   "code": true,
+   "first_word": 93.2,
+   "again_code": true,
+   "again_first_word": 3.4,
+   "again_cached": 251904
+  },
+  {
+   "tokens": 251983,
+   "code": true,
+   "first_word": 46.3,
+   "again_code": true,
+   "again_first_word": 3.5,
+   "again_cached": 251904
+  },
+  {
+   "tokens": 251979,
+   "code": true,
+   "first_word": 139.8,
+   "again_code": true,
+   "again_first_word": 1.7,
+   "again_cached": 251904
+  }
+ ],
+ "seconds_all": 188.2
+}

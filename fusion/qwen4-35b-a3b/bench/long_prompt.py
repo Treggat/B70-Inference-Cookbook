@@ -1,5 +1,7 @@
 """A fresh long prompt with planted codes. python bench/long_prompt.py [lines ...]      default 4600 and 18000 lines, about 115k and 450k tokens
-Prints how long the first word took and how many codes came back."""
+Prints how long the first word took and how many codes came back. SEED=1 (2, ...) makes another text of the same length, so a second run is
+fresh again. The first long prompt after a server starts can be slower: run it twice."""
+import os
 import random
 import sys
 
@@ -7,7 +9,7 @@ from client import save, stream, user
 
 res = []
 for lines in [int(x) for x in sys.argv[1:]] or [4600, 18000]:
-    r = random.Random(lines)
+    r = random.Random(lines + int(os.environ.get("SEED", "0")))
     text = [f"Record {i}: shelf {r.randint(1, 99)} holds {r.randint(100, 999)} units of part {r.randint(10000, 99999)}." for i in range(lines)]
     codes = {}
     for vault, share in zip((11, 22, 33, 44, 55), (.05, .27, .5, .73, .95)):
