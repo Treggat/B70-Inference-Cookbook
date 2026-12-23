@@ -24,10 +24,10 @@ What each test is: [the results sheet](../../docs/results-sheet.md). How to run 
 | files that quote tool calls, whole, of 24 | 24 | TBD |
 | JSON and forced tools with thinking on, right, of 48 | 48 | TBD |
 | graded questions, of 700, low thinking | 629 (89.9%) | TBD |
-| graded questions, of 700, default thinking | running | TBD |
-| the same, with the cut-off questions asked again at 32,000 tokens | running | TBD |
-| request seconds per right answer, low / default thinking | 5.2 s / running | TBD |
-| tokens written per right answer, low / default thinking | 276 / running | TBD |
+| graded questions, of 700, default thinking | 593 (84.7%), 46 cut off at 4,000 tokens | TBD |
+| the same, with the cut-off questions asked again at 32,000 tokens | 626 (89.4%): no proven difference from low | TBD |
+| request seconds per right answer, low / default thinking | 5.2 s / 30.0 s | TBD |
+| tokens written per right answer, low / default thinking | 276 / 1,604 | TBD |
 | perplexity: prose / docs / code | 8.051 / 8.406 / 3.038 | TBD |
 
 2026-12-22 and 23, one Arc Pro B70, thinking low unless said. A range is greedy and sampled runs. Single runs: read a difference under about 10% as noise.
@@ -43,8 +43,16 @@ Do not compare the perplexity with another model's: each splits the text into di
 
 ## Which thinking level
 
-The model thinks at `xhigh` unless a request says otherwise. **Low** answered 629 of 700 questions right and never ran out of tokens. The run at the default level is not
-finished; its scores and a comparison go here.
+The model thinks at `xhigh` unless a request says otherwise. For questions like the graded ones, **use low**: it is as often right, and it writes about a sixth of the tokens.
+
+| | low | default (`xhigh`) |
+|---|---|---|
+| right of 700, at most 4,000 tokens | **629** | 593, with 46 cut off |
+| the 46 asked again with 32,000 tokens | none were cut off | 33 more right: 626 |
+| tokens written per right answer | **276** | 1,604 |
+
+The second try can only add right answers, so 626 flatters the default a little. The questions are short. Long coding or agent work may still gain from more thinking;
+we have not tested that. If you use the default level, allow 10,000 tokens or more for an answer.
 
 ## Quick start
 

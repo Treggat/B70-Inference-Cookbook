@@ -1,0 +1,47 @@
+{
+ "model": "glimmer",
+ "effort": "low",
+ "date": "2026-12-23",
+ "cases": {
+  "JSON schema": {
+   "right": 6,
+   "thought": 6,
+   "runs": 6
+  },
+  "JSON schema, harder": {
+   "right": 6,
+   "thought": 6,
+   "runs": 6
+  },
+  "JSON object": {
+   "right": 6,
+   "thought": 6,
+   "runs": 6
+  },
+  "named tool": {
+   "right": 6,
+   "thought": 6,
+   "runs": 6
+  },
+  "required tool": {
+   "right": 6,
+   "thought": 6,
+   "runs": 6
+  },
+  "own choice of tool": {
+   "right": 6,
+   "thought": 6,
+   "runs": 6
+  },
+  "schema beside tools": {
+   "right": 6,
+   "thought": 6,
+   "runs": 6
+  },
+  "plain chat": {
+   "right": 6,
+   "thought": 6,
+   "runs": 6
+  }
+ }
+}
