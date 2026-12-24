@@ -29,6 +29,9 @@ One stream on one card. **The speeds come from different tests, so do not compar
 ([the whole comparison](fusion/qwen4-35b-a3b/README.md#results-sheet)). From December 2026 on, new recipes fill in the same
 [results sheet](docs/results-sheet.md), which can be compared. An archived recipe still works as written but is no longer kept up to date.
 
+The table lists recipes only. Models we ran on llama.cpp without writing a recipe, with their speeds, are in
+[earlier models on llama.cpp](llama.cpp/EARLIER-MODELS.md).
+
 ## Before you cook
 
 - [Hardware checklist](docs/hardware.md): the three things to check on any B70 box.
