@@ -69,6 +69,10 @@ class CheckDocs(unittest.TestCase):
     def test_recipe_missing_from_the_front_page(self):
         self.expect("README.md: no front-page row linking eng/rec", {"README.md": "[e](eng/README.md)\n"})
 
+    def test_archived_recipe_may_be_off_the_front_page(self):
+        self.assertEqual(self.check({"README.md": "[e](eng/README.md)\n",
+                                     "eng/README.md": "## Archive\n\n[r](rec/README.md)\n"})[0], 0)
+
     def test_engine_missing_from_the_front_page(self):
         self.expect("linking eng/README.md", {"README.md": "[r](eng/rec/README.md)\n"})
 

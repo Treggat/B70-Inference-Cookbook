@@ -36,8 +36,9 @@ tools/check_docs.py   link, layout and hygiene checks (tools/test_check_docs.py 
 | a new patch, script or bench | its folder | a row in the recipe README's **Layout** table |
 | a new patch set with its own design | `patches/<name>/README.md` beside the code | link it from the recipe README |
 | a new model | a new `<engine>/<recipe>/` folder following the tree above, with the [results sheet](docs/results-sheet.md) filled in | one row on the chapter page, one cell on the front page |
+| a model we measured but wrote no recipe for | one notes page `<engine>/<model>.md`, a file and not a folder | one row on the chapter page; nothing on the front page |
 | a new engine | a new `<engine>/` folder with a chapter page | one row in the front page's engine table |
-| a recipe we stop running | move its row to the chapter page's **Archive** section and mark it on the front page; the folder stays where it is | say on the recipe page that it is no longer run, and since when |
+| a recipe we stop running | move its row to the chapter page's **Archive** section and take it off the front page; the folder stays where it is | say on the recipe page that it is no longer run, and since when |
 | something the recipes share (engine pins, card pinning) | the chapter page; if it holds for every engine, `docs/` | |
 
 Paths in a recipe are relative to that recipe's folder. Link between files with relative Markdown links, never with
@@ -117,5 +118,6 @@ absolute GitHub URLs to this repo.
 1. `python tools/check_docs.py` prints `OK`.
 2. Every new file is in a Layout table; every removed file is out of it.
 3. The front-page cell, the chapter row, the recipe README and RECIPE.md agree on the current config and headline speeds.
+   The front page lists current recipes only; archived recipes and notes pages are in their chapter.
 4. New numbers name their raw file and conditions.
 5. `git status` shows no local config, outputs or `.bak` files staged.

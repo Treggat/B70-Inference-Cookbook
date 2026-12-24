@@ -35,7 +35,7 @@ the noise.
 
 One folder per model, named after it, holding `README.md` (the page), `docs/`, and whichever of `patches/`,
 `scripts/`, `serve/`, `bench/` and `results/` it needs. Paths in a recipe are relative to its own folder. Add one row
-to the table above and a cell on the [front page](../README.md). When we stop running a recipe, its row moves to the Archive section and its folder stays. [AGENTS.md](../AGENTS.md) has the full house rules (for people and AI agents alike), and
+to the table above and a cell on the [front page](../README.md). When we stop running a recipe, its row moves to the Archive section, it leaves the front page and its folder stays. [AGENTS.md](../AGENTS.md) has the full house rules (for people and AI agents alike), and
 `python tools/check_docs.py` checks links, layout tables and hygiene before a commit.
 
 ## Archive
