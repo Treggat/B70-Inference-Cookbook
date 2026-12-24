@@ -8,7 +8,10 @@ llama.cpp runs GGUF files with one server program and few moving parts. Its SYCL
 needs is in its folder. The same patches as git commits are in our archived fork,
 [Treggat/llama.cpp-b70-patches](https://github.com/Treggat/llama.cpp-b70-patches).
 
-## Recipes
+## Archive
+
+The chapter's one recipe. We no longer run it: the model moved to vLLM in October 2026. Its page and patches stay as
+they were.
 
 | recipe | model | format | what's in it | speed on one B70 |
 |---|---|---|---|---|

@@ -2,6 +2,9 @@
 
 [← vLLM on the B70](../README.md)
 
+**We no longer serve this model.** [Qwen4-35B-A3B](../qwen4-35b-a3b-vision/README.md) replaced it behind our
+agents on 2026-12-18. The page is kept as it is and is no longer updated.
+
 A reproducible recipe for serving a **merged Qwen3.8-27B fine-tune** ([DavidAU](https://huggingface.co/DavidAU)'s [*TWIN-TURBO Fable Cold-Fusion 709-L*](https://huggingface.co/DavidAU/Qwen3.8-27B-TWIN-TURBO-Fable-Cold-Fusion-709-L-Uncensored-NM-DAU-NEO-MTP-GGUF))
 as an **AWQ W4A16** checkpoint on **one Arc Pro B70 (32 GB)**, with MTP speculative decoding, vision, the model's full
 262k context and 4 concurrent streams. vLLM 0.32.0 (XPU, built from source; the 0.31 recipe is in this folder's git history), the
