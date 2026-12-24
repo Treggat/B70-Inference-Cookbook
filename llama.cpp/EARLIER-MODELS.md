@@ -1,4 +1,4 @@
-# Earlier models on llama.cpp
+# Findings from the earlier models on llama.cpp
 
 [Back to the llama.cpp chapter](README.md)
 
@@ -18,30 +18,10 @@ Read it as a lab notebook, not as a recipe:
 - One stream, one card, `-ngl 99 -fa on -np 1` unless a row says otherwise. Decode is at a shallow context unless a
   depth is given.
 
-## What ran
+## The models
 
-| model | quant, KV | decode | prefill | date, build | verdict |
-|---|---|---|---|---|---|
-| Magistral Small 2509 (dense 24B) | Q4_K_M, q8_0 KV, `-np 2` | 31-33 t/s | 768 / 583 / 411 t/s at 2k / 10k / 20k | 2026-07-21, b10066 | ran for weeks; prefill falls with depth |
-| Magistral Small 2509 | Q4_K_M, f16 KV | 32.9 t/s shallow, 17.5 at 35k | 870 / 827 t/s at 17.6k / 35k | 2026-08-01, b10200 | text is right; image input returns garbage (see [KV cache type](#kv-cache-type-decides-the-speed-at-depth)) |
-| Devstral Small 2 (dense 24B) | q8_0 KV | ~29-33 t/s | not measured | 2026-07-30, b10143 | works; its template rejects a second system message |
-| Dolphin Mistral 24B Venice Edition | Q4_K_M, q8_0 KV | 31.5 t/s | not measured | 2026-07-30, b10143 | works, text only |
-| Qwen3-Coder-30B-A3B (MoE) | Q5_K_M, f16 KV | 91 t/s at 1k, 25.4 at 60k, 17.6 at 101k | 1,414 / 1,155 / 857 t/s at 10k / 30k / 60k | 2026-07-28, b10133 | works; the full table is [below](#kv-cache-type-decides-the-speed-at-depth) |
-| Qwen3-Coder-30B-A3B | IQ4_XS, f16 KV, 150k context | 23.2 t/s at 45k | 945 t/s at 45k | 2026-07-28, b10143 | works; the smaller quant buys the longer context |
-| Qwen3.6-35B-A3B (MoE) | UD-Q4_K_XL, f16 KV | 79-81 t/s | not measured | 2026-07-30, b10143 | works |
-| gpt-oss-20b | MXFP4, f16 KV | 54.3 t/s | not measured | 2026-07-31, b10143 | works; MXFP4 is fine on SYCL |
-| GLM-4.7-Flash (30B-A3B MoE) | UD-Q4_K_XL, f16 KV | 35 t/s | not measured | 2026-07-31, b10143 | coherent, slow and wordy; a cold prefill and a cached one give different greedy output |
-| Agents-A1 (hybrid MoE, vision) | Q4_K_M, f16 KV | 80 t/s warm (58 cold), 73 at 28k | 826 t/s at 28k | 2026-08-02, b10200 | works with images and tools; q8_0 KV corrupts its output |
-| Qwen3.6-27B Fable Fusion 711 (dense hybrid, vision) | Q4_K_M, f16 KV | 23.7 t/s; 30.8 with MTP | ~623 t/s | 2026-08-11, b10357 | works; MTP adds 29% at 91.4% draft acceptance |
-| Qwen3.6-27B Fable Fusion 711 | Q4_K_M, 204,800 context | 7.9 t/s at 186k | 486 t/s at 186k (6.4 minutes) | 2026-08-07, b10290 | recalls a marker from the top of a 185,666-token prompt |
-| Muse Glimmer (version not recorded) | Q6_K_XL with its DFlash drafter | 29.3 and 33.2 t/s, same config | ~349 t/s | 2026-08-11, b10357 | works; 94.6% of VRAM at 131k of context |
-| Qwen3.8-27B Fable 735 | Q4_K_M, f16 KV, no MTP | 25.3 / 18.8 / 14.9 / 12.4 t/s at 1k / 30k / 60k / 90k | 934-1,119 t/s | 2026-09-04, b10816 | the recipe's model family before MTP was on |
-| Seed-OSS-36B (dense) | f16 KV, 32k context | 19.5 t/s | not measured | 2026-07-31, b10143 | **garbage on long output**; our notes say b10200 fixed it, speed not measured again |
-| GLM-4-32B-0414 (dense) | f16 KV | not measured | not measured | 2026-07-31 and 08-01, b10143 and b10200 | **garbage on SYCL** on both builds |
-| Laguna XS 2.1 | not recorded | not measured | not measured | 2026-07-29, b10143 | **garbage on SYCL**; the architecture was a week old upstream |
-| bge-m3 (embeddings) | 1.00 GiB of VRAM | 5,475 tokens in 0.70 s | | 2026-10-05, build not recorded | the same GGUF on the host CPU took 28.1 s |
-
-Seed-OSS-36B needs about 256 KB of f16 KV per token, so 32k of context is the ceiling on one 32 GB card.
+Each model has its own page with what we ran and measured. They are listed, with one speed each, on the
+[chapter page](README.md#models-without-a-recipe). This page keeps what holds across them.
 
 ## KV cache type decides the speed at depth
 
