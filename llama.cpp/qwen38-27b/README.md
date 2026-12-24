@@ -44,6 +44,11 @@ Finished, October 2026. We moved our main server to vLLM (the [vLLM chapter](../
 so neither tier gets new work. Upstream has moved on;
 if you port the patches to a newer tag, expect conflicts in `ggml-sycl` and `tools/server`.
 
+The same 27 patches exist as git history, one commit each, on branch `build/b11095-seats-cachefix` of our
+archived fork [Treggat/llama.cpp-b70-patches](https://github.com/Treggat/llama.cpp-b70-patches) (last commit
+`14964cee31`). Start there for a port; the [recipe](docs/RECIPE.md#or-clone-the-patched-tree) shows the clone.
+The patch files in this folder and that branch give the same source tree.
+
 ## Credits
 
 - **[llama.cpp](https://github.com/ggml-org/llama.cpp)** (ggml-org and its contributors): everything here is a patch on top of it.
