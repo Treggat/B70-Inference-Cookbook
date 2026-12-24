@@ -1,5 +1,10 @@
 # Qwen3.8-27B on llama.cpp
 
+[Back to the llama.cpp chapter](../README.md)
+
+**We no longer run this recipe.** We moved this model to vLLM in October 2026 ([Status](#status)). The page is kept
+as it is and is no longer updated.
+
 How to run a dense 27B hybrid (the Qwen3.8-27B family, any GGUF that ships the MTP tensors) on one **Intel Arc Pro B70 (32 GB)** with llama.cpp
 SYCL, with fast prefill, image and video input, and MTP speculative decoding in the same `llama-server`.
 

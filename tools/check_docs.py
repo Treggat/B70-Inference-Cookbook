@@ -2,8 +2,8 @@
 """Checks the cookbook against the rules in AGENTS.md. Run from anywhere: python tools/check_docs.py
 
 - every relative Markdown link (and #anchor) resolves
-- every engine folder has its row on the front page; every recipe has its row on the chapter page, a cell on the front page,
-  and the standard pages
+- every engine folder has its row on the front page; every recipe has its row on the chapter page and the standard pages;
+  every recipe outside its chapter's Archive section has a cell on the front page
 - every file in a recipe is covered by its README's Layout table (docs/ is linked from the page itself)
 - no private hosts, local paths, internal names, secrets, .bak files or big binaries
 - the real copy of every *.example config is gitignored
@@ -142,10 +142,12 @@ def main():
                 problems.append(f"{f}: {real} is not gitignored")
 
     for r in recipes:
-        if f"]({r}/README.md)" not in front:
-            problems.append(f"README.md: no front-page row linking {r}/README.md")
         engine, name = r.split("/")
         chapter = open(os.path.join(ROOT, engine, "README.md"), encoding="utf-8").read()
+        archive = re.search(r"^## Archive\s*\n(.*?)(?=^## |\Z)", chapter, flags=re.S | re.M)
+        archived = bool(archive) and f"]({name}/README.md)" in archive.group(1)
+        if not archived and f"]({r}/README.md)" not in front:
+            problems.append(f"README.md: no front-page row linking {r}/README.md")
         if f"]({name}/README.md)" not in chapter:
             problems.append(f"{engine}/README.md: no row linking {name}/README.md")
         for page in RECIPE_PAGES:
