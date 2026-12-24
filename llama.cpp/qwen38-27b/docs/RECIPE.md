@@ -69,6 +69,26 @@ cmake --build build-sycl --config Release
 (`libggml-sycl-xmxd.so`); ship it next to `libggml-sycl.so`. Run Tier B with the oneAPI **2026.1** runtime
 libraries on `LD_LIBRARY_PATH`.
 
+### Or clone the patched tree
+
+The 27 patches are also a branch of our llama.cpp fork,
+[Treggat/llama.cpp-b70-patches](https://github.com/Treggat/llama.cpp-b70-patches): one commit per patch, in the
+same order, on top of `b11095`. The fork is archived (read-only) and still clones. Use it instead of `git am`
+if you want the history, for example to rebase the work onto a newer tag.
+
+Run this where you want the source tree:
+
+```bash
+git clone --single-branch -b build/b11095-seats-cachefix \
+  https://github.com/Treggat/llama.cpp-b70-patches llama.cpp
+cd llama.cpp
+git log --oneline 58367713a6..HEAD | wc -l    # 27; 58367713a6 is upstream b11095
+```
+
+That is the Tier B tree, last commit `14964cee31`. For Tier A, check out the third commit instead
+(`git checkout e896907dfc`). Then start the container for your tier and build as above. The fork's `master`
+branch is only an upstream mirror; the work is on `build/b11095-seats-cachefix`.
+
 ### Tips
 
 - **On Windows, clone with `git -c core.autocrlf=false clone ...`.** With CRLF conversion on, `git am` fails

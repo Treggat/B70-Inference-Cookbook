@@ -5,7 +5,8 @@
 llama.cpp runs GGUF files with one server program and few moving parts. Its SYCL backend drives the B70.
 
 **State: finished, October 2026.** We moved to other engines and this chapter gets no new work. The recipe stays because it is complete: every patch it
-needs is in its folder.
+needs is in its folder. The same patches as git commits are in our archived fork,
+[Treggat/llama.cpp-b70-patches](https://github.com/Treggat/llama.cpp-b70-patches).
 
 ## Recipes
 
