@@ -1,0 +1,385 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Treggat <taggert2222@gmail.com>
+Date: Wed, 23 Dec 2026 23:24:01 -0700
+Subject: [PATCH] nemotron: thinking budgets
+
+The model's template knows only thinking on or off, and left alone it thinks for up to about 22,000 tokens.
+reasoning_effort is now a budget: minimal / low / medium / high = 512 / 2,048 / 4,096 / 8,192 thinking tokens, 8,192
+when none is sent, none = thinking off. A request's thinking_token_budget wins. At the budget the engine writes </think>
+in place of the model's pick, in plain and drafted steps alike, and the answer follows.
+
+Off for every other model (ChatFormat::think_budget). Counter: xenithium:thinking_budget_stops_total.
+
+Co-Authored-By: Claude <claude@treggat.us>
+---
+ include/xenithium/core/batch_engine.hpp |  9 ++++
+ include/xenithium/core/engine.hpp       |  7 +++
+ include/xenithium/text/chat.hpp         |  6 +++
+ src/core/batch_engine.cpp               | 39 +++++++++++---
+ src/server/engine_api.cpp               |  1 +
+ src/server/server.cpp                   | 23 ++++++++
+ src/text/chat/formats.cpp               |  7 +++
+ tests/test_chat.cpp                     |  3 ++
+ tests/test_server.cpp                   | 71 +++++++++++++++++++++++++
+ 9 files changed, 158 insertions(+), 8 deletions(-)
+
+diff --git a/include/xenithium/core/batch_engine.hpp b/include/xenithium/core/batch_engine.hpp
+index d1596fb..81641ef 100644
+--- a/include/xenithium/core/batch_engine.hpp
++++ b/include/xenithium/core/batch_engine.hpp
+@@ -628,6 +628,10 @@ class BatchEngine final : public Engine {
+     int64_t pos = 0;                   // tokens on the slot
+     int32_t next = -1;                 // the last emitted token (fed by the next decode step)
+     int32_t generated = 0;
++    // a thinking budget (SamplingParams::think_budget): 0 = before the block, 1 = inside it, 2 = past it or no budget; the
++    // block's tokens so far
++    int8_t think = 2;
++    int32_t thought = 0;
+     bool host = false;                 // needs logits on the host
+     std::vector<TokenLogprob> prompt_lps;  // prompt logprobs, sent with the first event
+     std::vector<int32_t> drafts;           // speculative: the drafts for the next step
+@@ -727,6 +731,11 @@ class BatchEngine final : public Engine {
+   static void cand_observe(const Req &r, bool decided);
+   // Emits token `tok` for r (appends to ev); returns the finish reason (none = continues).
+   Finish emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev);
++  // The token a request emits where the model picked `tok`: its thinking block's end once the block holds the request's budget
++  // (the step's later rows then fail their drafts, as after any other pick the drafter missed).
++  int32_t budgeted(const Req &r, int32_t tok) const {
++    return r.think == 1 && r.thought >= r.params.think_budget ? r.params.think_close : tok;
++  }
+   // Logprobs on the model's side (device_logprobs) for the rows of the last step / verify:
+   // row i belongs to reqs[i] (null: no logprobs wanted) and emitted toks[i]. Fills lps[i] (one model call).
+   void device_lps(const std::vector<const Req *> &reqs, const int32_t *toks, std::vector<TokenLogprob> &lps);
+diff --git a/include/xenithium/core/engine.hpp b/include/xenithium/core/engine.hpp
+index 3164496..9eb3f09 100644
+--- a/include/xenithium/core/engine.hpp
++++ b/include/xenithium/core/engine.hpp
+@@ -105,6 +105,12 @@ struct SamplingParams {
+   // where a chat request's generation prompt starts: the conversation's next turn shares everything before it). -1 = none.
+   int32_t prefix_mark = -1;
+   SteerParams steer;
++  // A thinking budget (a chat format that has one: ChatFormat::think_budget): once the reply's thinking block holds think_budget
++  // tokens, its next token is think_close whatever the model picks, and the answer follows. -1 = none. think_open / think_close: the
++  // block's tokens (-1: the tokenizer has none); think_inside: the prompt ends inside an open block (else it starts at think_open).
++  int32_t think_budget = -1;
++  int32_t think_open = -1, think_close = -1;
++  bool think_inside = false;
+   // Prefix cache: where the conversation's fixed head ends (the server: the system message with the tools, when the
+   // prompt starts with one). Every conversation with the same head renders the same tokens up to here, so a snapshot
+   // here is continued by the next one (a new chat of the same agent, the next step of a stateless agent). -1 = none.
+@@ -258,6 +264,7 @@ struct Stats {
+   // tokens of those drafts accepted (included in the spec_* counters above).
+   uint64_t lookup_steps = 0, lookup_accepted_tokens = 0;
+   uint64_t lookup_image_stops = 0;   // lookup proposals that stopped before a prompt's image
++  uint64_t think_budget_stops = 0;   // replies whose thinking block was ended at its budget (SamplingParams::think_budget)
+   uint64_t drafts_out_of_vocab = 0;  // drafts outside the vocabulary dropped before a step (a drafter's bug; logged)
+   // Jump-forward (BatchConfig::jump_forward): steps whose drafts were a grammar's forced tokens, and those accepted.
+   uint64_t jf_steps = 0, jf_accepted_tokens = 0;
+diff --git a/include/xenithium/text/chat.hpp b/include/xenithium/text/chat.hpp
+index fbd01d1..0cd48a7 100644
+--- a/include/xenithium/text/chat.hpp
++++ b/include/xenithium/text/chat.hpp
+@@ -159,6 +159,12 @@ class ChatFormat {
+   virtual bool system_turns_anywhere() const { return false; }
+   // Whether reasoning_effort sets a reasoning level (qwen4: low, high, xhigh), beyond turning thinking on or off.
+   virtual bool effort_levels() const { return false; }
++  // The thinking tokens a reply may write under this reasoning effort ("" = the request gave none), after which the server
++  // ends the block (core::SamplingParams::think_budget); -1 = no budget (every format but nemotron's).
++  virtual int think_budget(std::string_view effort) const {
++    (void)effort;
++    return -1;
++  }
+   // Whether it renders audio parts (ChatOptions::audio); a format that does not refuses them.
+   virtual bool audio_parts() const { return false; }
+   // The xgrammar structural tag that constrains a tool call the model starts (XEN_TOOL_GRAMMAR); text outside a call
+diff --git a/src/core/batch_engine.cpp b/src/core/batch_engine.cpp
+index 7f52c3d..29e59c7 100644
+--- a/src/core/batch_engine.cpp
++++ b/src/core/batch_engine.cpp
+@@ -552,6 +552,19 @@ Finish BatchEngine::emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev) {
+   if (lp) ev.logprobs.push_back(std::move(*lp));
+   if (r.sampler) r.sampler->accept(tok);
+   if (r.constraint) r.constraint->accept(tok);
++  if (r.think == 1) {  // inside the thinking block of a request with a budget
++    if (tok != r.params.think_close) {
++      ++r.thought;
++    } else {
++      if (r.thought >= r.params.think_budget) {
++        std::lock_guard<std::mutex> lk(stats_mu_);
++        stats_.think_budget_stops++;
++      }
++      r.think = 2;
++    }
++  } else if (r.think == 0 && tok == r.params.think_open) {
++    r.think = 1;
++  }
+   if (ev.n >= Event::kMaxTokens) throw std::logic_error("batch engine: a step kept more tokens than Event::kMaxTokens");
+   ev.tokens[ev.n++] = tok;
+   if (cfg_.lookup > 0) r.lk_hist.push_back(tok);
+@@ -599,10 +612,12 @@ void BatchEngine::sample_rows(std::vector<Pick> &picks) {
+     if (p.cn > 0) {  // candidates (no logprobs); -1 = nothing finite kept, or a mask they cannot decide: the full row below
+       if (p.csum && top_p_cands(r)) p.tok = r.sampler->sample_cands_top_p(p.cid, p.cval, p.cn, p.cn / (cand_T_ * 16), p.csum, cand_chunks_);
+       else p.tok = r.constraint ? masked_pick(r, p.cid, p.cval, p.cn, p.cmasked) : r.sampler->sample_cands(p.cid, p.cval, p.cn);
++      if (p.tok >= 0) p.tok = budgeted(r, p.tok);  // (-1 = decided on the full row: the caller samples it again)
+       return;
+     }
+     const uint64_t *allowed = r.constraint ? r.constraint->allowed() : nullptr;
+     if (r.sampler) p.tok = r.sampler->sample(p.row, m_.vocab(), nullptr, 0, allowed);
++    p.tok = budgeted(r, p.tok);
+     if (r.params.logprobs >= 0) {
+       Sampler::raw_logprobs(p.row, m_.vocab(), p.tok, r.params.logprobs, p.lp);
+       p.has_lp = true;
+@@ -1109,6 +1124,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
+             tok = r.sampler->speculate(srow, m_.vocab(), -1, r.constraint ? r.constraint->allowed() : nullptr);
+           }
+         }
++        tok = budgeted(r, tok);
+         TokenLogprob lp;
+         if (r.params.logprobs >= 0) {  // a greedy request's logprobs: the device's, or the host's from the row (as a chain's)
+           const float *row = r.host && cn == 0 ? logits_.data() + row_i * V : nullptr;
+@@ -1162,6 +1178,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
+       } else if (r.sampler) {
+         tok = r.sampler->speculate(row, m_.vocab(), draft, r.constraint ? r.constraint->allowed() : nullptr);
+       }
++      tok = budgeted(r, tok);  // (a thinking budget: the block's end in place of the pick)
+       TokenLogprob lp;
+       if (r.params.logprobs >= 0 && r.host && cn > 0) {
+         lp_later[k].push_back({e.logprobs.size(), row_i, tok});  // from the model's records after the walk
+@@ -3179,6 +3196,8 @@ void BatchEngine::loop() {
+         }
+       }
+       if (r->params.constraint) r->constraint = r->params.constraint->start();
++      if (const auto &sp = r->params; sp.think_budget >= 0 && sp.think_close >= 0 && (sp.think_inside || sp.think_open >= 0))
++        r->think = sp.think_inside ? 1 : 0, r->thought = 0;
+       if (r->params.prompt_logprobs >= 0) {
+         r->prompt_lps.resize(r->prompt.size());
+         r->prompt_lps[0].logprob = std::numeric_limits<float>::quiet_NaN();
+@@ -3268,13 +3287,17 @@ void BatchEngine::loop() {
+           pk[0].r = &r;
+           pk[0].row = r.host ? row.data() : nullptr;
+           pk[0].tok = pre ? pre->tok : m_.prefill_pick();  // greedy requests keep the device's pick (a sampler overrides it)
+-          if (r.host) sample_rows(pk);
+-          else if (pre && pre->has_lp) {
+-            pk[0].lp = std::move(pre->lp);
+-            pk[0].has_lp = true;
+-          } else if (!pre && r.params.logprobs >= 0) {
+-            m_.prefill_logprobs(pk[0].tok, r.params.logprobs, pk[0].lp);
+-            pk[0].has_lp = true;
++          if (r.host) {
++            sample_rows(pk);
++          } else {
++            pk[0].tok = budgeted(r, pk[0].tok);  // (a thinking budget of 0: the block ends at once)
++            if (pre && pre->has_lp) {
++              pk[0].lp = std::move(pre->lp);
++              pk[0].has_lp = true;
++            } else if (!pre && r.params.logprobs >= 0) {
++              m_.prefill_logprobs(pk[0].tok, r.params.logprobs, pk[0].lp);
++              pk[0].has_lp = true;
++            }
+           }
+           if (!r.prompt_lps.empty()) e.prompt_logprobs = std::move(r.prompt_lps);
+           if (!r.resumed) {
+@@ -3652,7 +3675,7 @@ void BatchEngine::loop() {
+         for (int k = 0; k < rows; ++k) {
+           Pick &p = pk[static_cast<size_t>(k)];
+           p.r = active_[dec[static_cast<size_t>(k)]].get();
+-          p.tok = dev[static_cast<size_t>(k)];
++          p.tok = p.r->host ? dev[static_cast<size_t>(k)] : budgeted(*p.r, dev[static_cast<size_t>(k)]);  // (a host row: sample_rows)
+           if (p.r->host && cn > 0) {
+             p.cid = cand_ids_.data() + static_cast<size_t>(k) * cn;
+             p.cval = cand_vals_.data() + static_cast<size_t>(k) * cn;
+diff --git a/src/server/engine_api.cpp b/src/server/engine_api.cpp
+index 9bf2b93..86c91d5 100644
+--- a/src/server/engine_api.cpp
++++ b/src/server/engine_api.cpp
+@@ -140,6 +140,7 @@ Value counters(const core::Stats &st) {
+   c.set("lookup_steps_total", count(st.lookup_steps));
+   c.set("lookup_accepted_tokens_total", count(st.lookup_accepted_tokens));
+   c.set("lookup_image_stops_total", count(st.lookup_image_stops));
++  c.set("thinking_budget_stops_total", count(st.think_budget_stops));
+   c.set("drafts_out_of_vocab_total", count(st.drafts_out_of_vocab));
+   c.set("jump_forward_steps_total", count(st.jf_steps));
+   c.set("jump_forward_accepted_tokens_total", count(st.jf_accepted_tokens));
+diff --git a/src/server/server.cpp b/src/server/server.cpp
+index 316d2b7..463961c 100644
+--- a/src/server/server.cpp
++++ b/src/server/server.cpp
+@@ -691,6 +691,7 @@ struct Server::Impl final : core::EventSink {
+     std::vector<int32_t> prompt;
+     std::string prompt_text;
+     bool thinking = false, tools_on = false, no_tool_parse = false, parallel_calls = true;
++    int think_budget = -1;  // a thinking chat's budget on a format that has one (ChatFormat::think_budget), -1 = none
+     int forced = 0;
+     std::string forced_name;
+     Value tools_val;
+@@ -2120,6 +2121,8 @@ struct Server::Impl final : core::EventSink {
+            static_cast<double>(st.lookup_accepted_tokens));
+     metric("xenithium:lookup_image_stops_total", "counter", "Lookup proposals that stopped before a prompt's image.",
+            static_cast<double>(st.lookup_image_stops));
++    metric("xenithium:thinking_budget_stops_total", "counter", "Replies whose thinking block was ended at its budget.",
++           static_cast<double>(st.think_budget_stops));
+     metric("xenithium:drafts_out_of_vocab_total", "counter", "Drafts outside the vocabulary dropped before a step (a drafter's bug; logged).",
+            static_cast<double>(st.drafts_out_of_vocab));
+     metric("xenithium:jump_forward_steps_total", "counter", "Steps whose drafts were a grammar's forced tokens.", static_cast<double>(st.jf_steps));
+@@ -2842,6 +2845,16 @@ struct Server::Impl final : core::EventSink {
+         prompt = std::move(expanded);
+       }
+       thinking = chat_fmt->thinking_with_effort(et, opt.reasoning_effort);
++      // a format with thinking budgets (nemotron): the effort's budget, or the request's own thinking_token_budget (vLLM's field)
++      if (thinking && think_end >= 0 && chat_fmt->think_budget("") >= 0) {
++        const Value* e = opt.reasoning_effort;
++        p.think_budget = chat_fmt->think_budget(e && e->is_string() ? e->str : anthropic_effort ? anthropic_effort : "");
++        if (const Value* b = r.get("thinking_token_budget"); b && !b->is_null()) {
++          if (!b->is_int() || b->num < 0 || b->num > 1e9)
++            return send_error({400, "thinking_token_budget must be a non-negative integer", "BadRequestError", "thinking_token_budget"});
++          p.think_budget = static_cast<int>(b->num);
++        }
++      }
+       tools_on = tools && tools->is_array() && !tools->arr.empty();
+       no_tool_parse = tools_on && choice_mode == "none";
+       if (tools_on) tools_val = *tools;
+@@ -2959,6 +2972,16 @@ struct Server::Impl final : core::EventSink {
+         }
+     if (!read_steering(r, prompt, chat, sp.steer, err)) return send_error(err);
+     sp.steer.tools = tools_on;
++    if (p.think_budget >= 0) {  // the block's tokens, and whether the prompt's own end is inside one (the generation prompt's <think>)
++      sp.think_budget = p.think_budget, sp.think_open = think_begin, sp.think_close = think_end;
++      for (size_t i = prompt.size(); i-- > 0;) {
++        if (prompt[i] == think_end || prompt[i] == im_start) break;
++        if (prompt[i] == think_begin) {
++          sp.think_inside = true;
++          break;
++        }
++      }
++    }
+     // the prefix cache's head mark = where the leading system turns end: the first message header that is not a system
+     // turn. Qwen4 renders the reasoning-effort line and the tools as a system turn of their own and the request's system
+     // message as a second one; new conversations with the same system prompt and tools render the same tokens up to here.
+diff --git a/src/text/chat/formats.cpp b/src/text/chat/formats.cpp
+index 651e8d1..e9387e5 100644
+--- a/src/text/chat/formats.cpp
++++ b/src/text/chat/formats.cpp
+@@ -866,6 +866,12 @@ class NemotronChat final : public text::ChatFormat {
+   }
+   Value tool_call_grammar(const Value &tools, bool parallel_calls, bool strict) const override { return qwen_xml_tool_grammar(tools, parallel_calls, strict, kParser.args); }
+   bool thinking(const Value *v) const override { return Glm47Chat().thinking(v); }  // on unless enable_thinking says no (null: unset)
++  // Its template knows only enable_thinking, and left alone it reasons for up to ~22K tokens: the effort is a budget, as in our vLLM
++  // setup (minimal 512, low 2,048, medium 4,096, high and no effort given 8,192; a level above high counts as high)
++  int think_budget(std::string_view effort) const override {
++    const std::string e = ascii_lower(effort);
++    return e == "minimal" ? 512 : e == "low" ? 2048 : e == "medium" ? 4096 : 8192;
++  }
+   std::unique_ptr<text::OutputParser> parser(bool thinking, bool tools) const override { return make_qwen3_parser(thinking, tools, nullptr, kParser); }
+   std::unique_ptr<text::OutputParser> parser(bool thinking, const Value *tools) const override {
+     const bool have = tools && !tools->is_null();
+@@ -960,6 +966,7 @@ class JinjaChat final : public text::ChatFormat {
+   bool thinking_with_effort(const Value *v, const Value *effort) const override { return base_->thinking_with_effort(v, effort); }
+   bool effort_off_disables_thinking() const override { return base_->effort_off_disables_thinking(); }
+   bool effort_levels() const override { return base_->effort_levels(); }
++  int think_budget(std::string_view effort) const override { return base_->think_budget(effort); }
+   std::unique_ptr<text::OutputParser> parser(bool thinking, bool tools) const override { return base_->parser(thinking, tools); }
+   std::unique_ptr<text::OutputParser> parser(bool thinking, const Value *tools) const override { return base_->parser(thinking, tools); }
+   std::unique_ptr<text::OutputParser> marked_parser(bool thinking, const Value *tools) const override { return base_->marked_parser(thinking, tools); }
+diff --git a/tests/test_chat.cpp b/tests/test_chat.cpp
+index 2cc796c..db6c00f 100644
+--- a/tests/test_chat.cpp
++++ b/tests/test_chat.cpp
+@@ -876,6 +876,9 @@ int main(int argc, char **argv) {
+       }
+       const json::Value no = json::Value::boolean(false);
+       check(f->thinking(nullptr) && !f->thinking(&no) && !f->segmented(), "nemotron: thinking on unless switched off");
++      check(f->think_budget("") == 8192 && f->think_budget("minimal") == 512 && f->think_budget("low") == 2048 && f->think_budget("Medium") == 4096 &&
++                f->think_budget("high") == 8192 && f->think_budget("xhigh") == 8192 && text::open_chat_format("qwen38")->think_budget("low") == -1,
++            "nemotron: the reasoning effort is a thinking budget (the table of our vLLM setup), and no other format has one");
+       json::Value tools, msgs;
+       json::parse(R"([{"type":"function","function":{"name":"w","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"n":{"type":"integer"}}}}}])", tools);
+       const std::string M(text::kControlMark);
+diff --git a/tests/test_server.cpp b/tests/test_server.cpp
+index b08f63d..8b73af4 100644
+--- a/tests/test_server.cpp
++++ b/tests/test_server.cpp
+@@ -2294,6 +2294,76 @@ void test_waiting_constraint_not_copied() {
+          "constraint: one that still waits is not copied while drafting (" + std::to_string(HashMask::clones) + " copies)");
+ }
+ 
++// A thinking budget (SamplingParams::think_budget): the block's end is emitted in place of the model's pick once the block holds
++// the budget's tokens, at the same position with and without drafts, greedy and sampled; the tokens before it are the free run's,
++// and a request whose block never opens is left alone.
++void test_think_budget() {
++  const int V = 4096;
++  int32_t close = V - 1, open = V - 2;  // (set below to ids the free run never writes)
++  struct Out {
++    std::map<uint64_t, std::vector<int32_t>> toks;
++    core::Stats st;
++    int errors = 0;
++  };
++  auto run = [&](int depth, int budget, bool inside) {
++    FakeModel fm(4, 4096, 16, V);
++    fm.rows_max = 16;
++    fm.rich = true;
++    fm.depth = depth;
++    core::BatchConfig bc;
++    bc.eos_ids = {0};
++    bc.log_interval_s = 0;
++    bc.adaptive_depth = false;
++    core::BatchEngine e(fm, bc);
++    Collect c;
++    e.start(&c);
++    for (int i = 0; i < 6; ++i) {
++      core::SamplingParams p;
++      p.temperature = i % 2 ? 0.8f : 0.0f;
++      if (i == 3) p.top_p = 0.9f;
++      if (i == 5) p.top_k = 20;
++      p.has_seed = true;
++      p.seed = 500 + static_cast<uint64_t>(i);
++      p.max_tokens = 40;
++      p.ignore_eos = true;
++      if (budget >= 0) p.think_budget = i == 0 ? 0 : budget + i, p.think_open = open, p.think_close = close, p.think_inside = inside;
++      e.submit(static_cast<uint64_t>(1 + i), prompt_of(30 + i, 10 + i), p);
++    }
++    c.wait(6, 60);
++    Out o;
++    o.st = e.stats();
++    e.stop();
++    o.toks = c.toks;
++    o.errors = fm.errors;
++    return o;
++  };
++  const Out free_run = run(0, -1, true);
++  const auto written = [&](int32_t t) {
++    return std::ranges::any_of(free_run.toks, [&](const auto &kv) { return std::find(kv.second.begin(), kv.second.end(), t) != kv.second.end(); });
++  };
++  while (close > 2 && written(close)) --close;
++  for (open = close - 1; open > 1 && written(open);) --open;
++  const Out plain = run(0, 5, true), drafted = run(3, 5, true), unopened = run(3, 5, false);
++  bool at = true, before = true, natural = false;
++  for (int i = 0; i < 6; ++i) {
++    const size_t b = i == 0 ? 0 : static_cast<size_t>(5 + i);
++    const auto &f = free_run.toks.at(static_cast<uint64_t>(1 + i));
++    natural |= std::find(f.begin(), f.end(), close) != f.end();
++    for (const Out *o : {&plain, &drafted}) {
++      const auto &t = o->toks.at(static_cast<uint64_t>(1 + i));
++      at &= t.size() == 40 && t[b] == close && std::find(t.begin(), t.end(), close) == t.begin() + static_cast<std::ptrdiff_t>(b);
++      before &= t.size() >= b && f.size() >= b && std::equal(t.begin(), t.begin() + static_cast<std::ptrdiff_t>(b), f.begin());
++    }
++  }
++  expect(!natural, "thinking budget: the test's free run never writes the block's end itself");
++  expect(at, "thinking budget: the block's end stands at the budget's position, once (0, 6..10 tokens; plain and drafted steps)");
++  expect(before, "thinking budget: the tokens before it are the free run's");
++  expect(plain.toks == drafted.toks, "thinking budget: the same tokens with and without drafts, also after the forced end");
++  expect(plain.st.think_budget_stops == 6 && drafted.st.think_budget_stops == 6 && plain.errors + drafted.errors == 0,
++         "thinking budget: every reply's stop is counted (" + std::to_string(plain.st.think_budget_stops) + " + " + std::to_string(drafted.st.think_budget_stops) + " of 6 + 6)");
++  expect(unopened.toks == free_run.toks && unopened.st.think_budget_stops == 0, "thinking budget: a reply whose block never opens is the free run's");
++}
++
+ // The compiled constraints' cache: one compile per key, failures kept, and one client grammar at a time with a bounded wait.
+ void test_spec_cache() {
+   using xenithium::server::SpecCache;
+@@ -9581,6 +9651,7 @@ int main() {
+   test_structured_fields_pass();
+   test_foreign_draft_cands();
+   test_waiting_constraint_not_copied();
++  test_think_budget();
+   test_grammar_draft_pick();
+   test_constraint_note();
+   test_cand_fallback();

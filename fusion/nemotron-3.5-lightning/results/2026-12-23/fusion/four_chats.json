@@ -1,0 +1,114 @@
+{
+ "model": "nemotron",
+ "started": "2026-12-23 10:55 PM",
+ "read": [
+  {
+   "prompt": 387145,
+   "cached": 0,
+   "ttft": 157.3,
+   "wall": 157.3,
+   "said": "4"
+  },
+  {
+   "prompt": 387206,
+   "cached": 0,
+   "ttft": 158.6,
+   "wall": 158.6,
+   "said": "4"
+  },
+  {
+   "prompt": 387204,
+   "cached": 0,
+   "ttft": 158.7,
+   "wall": 158.8,
+   "said": "4"
+  },
+  {
+   "prompt": 387195,
+   "cached": 0,
+   "ttft": 158.8,
+   "wall": 158.8,
+   "said": "4"
+  }
+ ],
+ "follow": [
+  {
+   "prompt": 387170,
+   "cached": 387072,
+   "ttft": 0.2,
+   "wall": 1.5,
+   "facts": 7,
+   "lost": [
+    "harbor"
+   ],
+   "code": {
+    "amber": "512102",
+    "birch": "179271",
+    "cobalt": "131424",
+    "delta": "254443",
+    "ember": "753760",
+    "fjord": "101113",
+    "garnet": "302502",
+    "harbor": "653391"
+   }
+  },
+  {
+   "prompt": 387231,
+   "cached": 387072,
+   "ttft": 1.5,
+   "wall": 2.4,
+   "facts": 7,
+   "lost": [
+    "harbor"
+   ],
+   "code": {
+    "amber": "637945",
+    "birch": "868998",
+    "cobalt": "890819",
+    "delta": "360723",
+    "ember": "251669",
+    "fjord": "266731",
+    "garnet": "212141",
+    "harbor": "752418"
+   }
+  },
+  {
+   "prompt": 387229,
+   "cached": 387072,
+   "ttft": 1.0,
+   "wall": 2.3,
+   "facts": 8,
+   "lost": [],
+   "code": {
+    "amber": "665717",
+    "birch": "995649",
+    "cobalt": "140756",
+    "delta": "114065",
+    "ember": "403473",
+    "fjord": "882452",
+    "garnet": "741735",
+    "harbor": "790496"
+   }
+  },
+  {
+   "prompt": 387220,
+   "cached": 387072,
+   "ttft": 0.5,
+   "wall": 1.9,
+   "facts": 7,
+   "lost": [
+    "harbor"
+   ],
+   "code": {
+    "amber": "451103",
+    "birch": "238248",
+    "cobalt": "272025",
+    "delta": "600345",
+    "ember": "238498",
+    "fjord": "488669",
+    "garnet": "917362",
+    "harbor": "290394"
+   }
+  }
+ ]
+}

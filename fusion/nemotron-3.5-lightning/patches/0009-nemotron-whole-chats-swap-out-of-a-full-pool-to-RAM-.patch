@@ -1,0 +1,298 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Treggat <taggert2222@gmail.com>
+Date: Wed, 23 Dec 2026 23:55:19 -0700
+Subject: [PATCH] nemotron: whole chats swap out of a full pool, to RAM and to
+ a drive
+
+The swap calls of the Qwen4 patch for this runtime: a chat's KV pages (the drafter's too), every Mamba-2 state, both
+convolution windows, both pending logs and its host state. Settings as there: XEN_SWAP_RAM_GIB, XEN_SWAP_DIR,
+XEN_SWAP_DISK_GIB, XEN_SWAP_TURN_S.
+
+One B70, a pool of 448k tokens, 2 GiB of RAM, then a drive: six chats of 164k taking turns gave the same six texts as
+each alone and 48 of 48 planted codes, with 45 moves out and 37 back. A chat that must leave RAM before its file is
+written is dropped and read again. Swapped chats do not outlive the server.
+
+Co-Authored-By: Claude <claude@treggat.us>
+---
+ include/xenithium/arch/qwen35/model.hpp      |  16 ++
+ include/xenithium/arch/qwen35/step_model.hpp |  10 ++
+ src/arch/nemotron/settings.cpp               |   2 +
+ src/arch/qwen35/model.cpp                    | 178 ++++++++++++++++++-
+ tests/data/settings_catalog.json             |   2 +-
+ 5 files changed, 206 insertions(+), 2 deletions(-)
+
+diff --git a/include/xenithium/arch/qwen35/model.hpp b/include/xenithium/arch/qwen35/model.hpp
+index 50f32bd..27cf558 100644
+--- a/include/xenithium/arch/qwen35/model.hpp
++++ b/include/xenithium/arch/qwen35/model.hpp
+@@ -618,6 +618,18 @@ class Model {
+   void snap_free(int id);
+   void snap_sync();  // every snapshot's host copy done (they run beside the calls; probes time them)
+   bool kv_fork_shares() const;  // snap_fork shares the pages below the snapshot (StepModel::kv_fork_shares)
++  // ---- swapping (core::StepModel; arch nemotron) ----
++  // A slot's whole sequence between two calls out of the card and back, bit for bit: its KV pages below `tokens` (every
++  // attention layer's K / V / scales and the MTP layer's), every recurrent layer's state, both conv windows and both
++  // pending logs (a sequence stopped inside its reply replays the rows its last step accepted), and its Seq. The MTP
++  // layer's deferred rows are written first. swap_blocks: the blocks of `block` bytes a sequence takes, 0 = this load
++  // does not swap (another arch, a fixed KV layout, no prefix cache: its staging buffers carry the copies).
++  size_t swap_blocks(int64_t tokens, size_t block) const;
++  void *swap_alloc(size_t bytes);
++  void swap_release(void *p);
++  bool swap_ok(int slot) const;
++  std::shared_ptr<void> swap_out(int slot, int64_t tokens, const std::vector<void *> &blocks, size_t block);
++  void swap_in(int slot, int64_t tokens, const std::vector<void *> &blocks, size_t block, const std::shared_ptr<void> &state);
+   // Trained-QSA residency (StepModel::prefix_tracked): continuing the slot from snapshot id (-1: its live state) keeps the
+   // selector's index complete. Without a trained bank: true.
+   bool prefix_tracked(int slot, int id) const;
+@@ -1141,6 +1153,10 @@ class Model {
+   } capt_;
+   size_t cap_gdn_off(int c, int l) const;  // layer l's S in the capture buffer (its window right after)
+   void snap_copy(int slot, SnapRec &r, bool save);
++  struct SwapChunk;
++  size_t swap_part_bytes(size_t block) const;
++  std::vector<SwapChunk> swap_chunks(int slot, int64_t tokens, size_t block, size_t &blocks) const;
++  void swap_copy(int slot, int64_t tokens, const std::vector<void *> &blocks, size_t block, bool out);
+   // arch flint: the sliding layers' ring windows in a snapshot (model.cpp)
+   size_t ring_snap_bytes(int c) const;
+   sycl::event ring_snap_copy(int c, sycl::queue &q, int slot, int64_t pos, char *buf, bool save, sycl::event dep);
+diff --git a/include/xenithium/arch/qwen35/step_model.hpp b/include/xenithium/arch/qwen35/step_model.hpp
+index de98817..ca89c96 100644
+--- a/include/xenithium/arch/qwen35/step_model.hpp
++++ b/include/xenithium/arch/qwen35/step_model.hpp
+@@ -217,6 +217,16 @@ class StepModelAdapter final : public core::StepModel {
+   void kv_trim(int slot, int64_t tokens) override { m_.kv_trim(slot, tokens); }
+   int64_t kv_held_tokens(int slot) const override { return m_.kv_held_tokens(slot); }
+   int kv_page_tokens() const override { return Model::k_page_tokens; }
++  size_t swap_blocks(int64_t tokens, size_t block) const override { return m_.swap_blocks(tokens, block); }
++  void *swap_alloc(size_t bytes) override { return m_.swap_alloc(bytes); }
++  void swap_release(void *p) override { m_.swap_release(p); }
++  bool swap_ok(int slot) const override { return m_.swap_ok(slot); }
++  std::shared_ptr<void> swap_out(int slot, int64_t tokens, const std::vector<void *> &blocks, size_t block) override {
++    return m_.swap_out(slot, tokens, blocks, block);
++  }
++  void swap_in(int slot, int64_t tokens, const std::vector<void *> &blocks, size_t block, const std::shared_ptr<void> &state) override {
++    m_.swap_in(slot, tokens, blocks, block, state);
++  }
+   // Prefill calls at multiples of 64 with 64+ rows compute every row as a cold prefill does when no kernel's work split
+   // follows the call's size (XEN_ATTN_TAIL 0, no library GEMM route). With the fa body's context splits or the library
+   // route, a row's bits depend on its call: the alignment is then the prefill chunk (Model::call_align), so a cached
+diff --git a/src/arch/nemotron/settings.cpp b/src/arch/nemotron/settings.cpp
+index 26d2fd3..1b9655a 100644
+--- a/src/arch/nemotron/settings.cpp
++++ b/src/arch/nemotron/settings.cpp
+@@ -33,6 +33,8 @@ st::Profile settings_profile(const model::ModelConfig *) {
+   using C = st::Capability;
+   p.has = {C::dense_runtime_cards, C::lm_head_formats, C::dense_step, C::gqa_prefill, C::int4_prefill_numerics, C::drafter_switch};
+   p.reads.push_back("XEN_DRAFTER_MODEL");  // its MTP layer's own checkpoint folder (not a block drafter: that capability stays off)
++  // whole chats out of a full KV pool, to host RAM and files (Model::swap_out: its KV pages, Mamba states and pending rows)
++  for (const char *key : {"XEN_SWAP_RAM_GIB", "XEN_SWAP_DIR", "XEN_SWAP_DISK_GIB", "XEN_SWAP_TURN_S"}) p.reads.push_back(key);
+   qwen35::refuse_dense27_features(p);
+   std::erase_if(p.narrow, [](const auto &n) { return n.key == "XEN_SLOTS" || n.key == "XEN_PREFILL_ATTN"; });
+   p.narrow.push_back({.key = "XEN_PREFILL_ATTN", .without = {"onednn", "int8", "int8-fast"}, .why = "q and k are not normed here: int8 q codes lose too much"});
+diff --git a/src/arch/qwen35/model.cpp b/src/arch/qwen35/model.cpp
+index 416c81f..dfb8035 100644
+--- a/src/arch/qwen35/model.cpp
++++ b/src/arch/qwen35/model.cpp
+@@ -1887,6 +1887,176 @@ std::vector<k::KvPageBuf> Model::kv_page_bufs(int c) const {  // every paged KV
+   return bufs;
+ }
+ 
++// ---- swapping: a whole sequence out of the card and back (core::StepModel; arch nemotron) ----
++//
++// The bytes go through the prefix cache's two staging buffers in parts: a kernel gathers the sequence's scattered pages
++// into a part, one transfer takes it to pinned host memory (and back). Every copy waits for the one before it on the same
++// part, and the call waits for all of them: when it returns the slot's pages can be given away.
++namespace {
++constexpr int kSwapParts = 2;             // the staging buffers (Model::snap_stage_)
++constexpr double kSwapHostKeepGib = 6.0;  // host RAM the swap blocks leave available
++
++class SwapPagesK35;
++
++// n pages of page_bytes: base's physical pages ids[0, n) <-> the packed part
++sycl::event swap_pages(sycl::queue &q, void *base, size_t page_bytes, const int32_t *ids, size_t n, void *part, bool out, const std::vector<sycl::event> &deps) {
++  const size_t lanes = page_bytes / 16;
++  auto *b = static_cast<sycl::uint4 *>(base);
++  auto *p = static_cast<sycl::uint4 *>(part);
++  return q.parallel_for<SwapPagesK35>(sycl::range<1>(n * lanes), deps, [=](sycl::id<1> g) {
++    const size_t i = g / lanes, j = g % lanes;
++    sycl::uint4 &card = b[static_cast<size_t>(ids[i]) * lanes + j];
++    if (out) p[g] = card;
++    else card = p[g];
++  });
++}
++}  // namespace
++
++struct Model::SwapChunk {
++  int card = 0;
++  char *base = nullptr;   // a paged buffer (page_bytes > 0) or the piece's own bytes
++  size_t page_bytes = 0;
++  size_t page0 = 0, bytes = 0;
++  size_t block = 0, off = 0;
++};
++
++size_t Model::swap_part_bytes(size_t block) const {
++  size_t part = block;
++  for (size_t c = 0; c < cards_.size(); ++c) part = std::min(part, snap_bytes(static_cast<int>(c)));
++  return part / 4096 * 4096;
++}
++
++// The chunks of a sequence of `tokens` positions in order: per card its paged buffers, then the slot's recurrent state.
++// A chunk never crosses a block or a part, and holds whole pages.
++std::vector<Model::SwapChunk> Model::swap_chunks(int slot, int64_t tokens, size_t block, size_t &blocks) const {
++  const size_t part = swap_part_bytes(block), n = static_cast<size_t>(model::KvPages::pages_for(tokens));
++  std::vector<SwapChunk> v;
++  size_t b = 0, off = 0;
++  auto room = [&](size_t least) {  // bytes left for this chunk; a new block when fewer than `least`
++    if (block - off < least) ++b, off = 0;
++    return std::min(part, block - off);
++  };
++  auto paged = [&](int c, void *base, size_t pb) {
++    if (!base || pb == 0) return;
++    if (pb % 16 || pb > part) throw std::logic_error("qwen35 model: a KV page the swap parts cannot hold");
++    for (size_t p = 0; p < n;) {
++      const size_t m = std::min(n - p, room(pb) / pb);
++      v.push_back({c, static_cast<char *>(base), pb, p, m * pb, b, off});
++      off += m * pb, p += m;
++    }
++  };
++  auto raw = [&](int c, void *base, size_t bytes) {
++    for (size_t at = 0; base && at < bytes;) {
++      const size_t m = std::min(bytes - at, room(4096));
++      v.push_back({c, static_cast<char *>(base) + at, 0, 0, m, b, off});
++      off += (m + 15) / 16 * 16, at += m;
++    }
++  };
++  for (size_t c = 0; c < cards_.size(); ++c) {
++    const int ci = static_cast<int>(c);
++    for (const k::KvPageBuf &pb : kv_page_bufs(ci)) paged(ci, pb.base, pb.page_bytes);
++    for (int l : gdn_.layers) {
++      const k::GdnState &st = cards_[c]->gdn[static_cast<size_t>(l)];
++      const k::GdnState g = gdn_view(st, slot);
++      raw(ci, g.S, st.slot_S * sizeof(float));
++      for (int pr = 0; pr < 2; ++pr) {
++        raw(ci, g.win[pr], st.slot_win * sizeof(k::gdn_bf16));
++        raw(ci, g.y[pr], st.slot_y * sizeof(float));
++        raw(ci, g.ab[pr], st.slot_ab * sizeof(float));
++      }
++    }
++  }
++  blocks = b + (off > 0 ? 1 : 0);
++  return v;
++}
++
++size_t Model::swap_blocks(int64_t tokens, size_t block) const {
++  // (the other archs of this runtime keep state these copies do not carry: rings, a block drafter's, the trained selection's)
++  if (!cfg_.nemotron || !kvp_.shared() || snap_cap_ <= 0 || dflash_ || snap_stage_.empty() || !snap_stage_[0][0] || swap_part_bytes(block) == 0) return 0;
++  size_t n = 0;
++  swap_chunks(0, tokens, block, n);
++  return n;
++}
++
++void *Model::swap_alloc(size_t bytes) {
++  const util::HostMem m = util::host_mem();
++  if (m.ok && static_cast<double>(m.available) < static_cast<double>(bytes) + kSwapHostKeepGib * 1073741824.0) return nullptr;
++  void *p = nullptr;
++  try {
++    p = fab_.alloc_host(bytes);
++  } catch (const std::exception &) {
++    return nullptr;
++  }
++  if (p && reinterpret_cast<uintptr_t>(p) % 4096) {  // the store writes the blocks with O_DIRECT
++    fab_.release(p);
++    return nullptr;
++  }
++  return p;
++}
++
++void Model::swap_release(void *p) { fab_.release(p); }
++
++bool Model::swap_ok(int slot) const {
++  if (slot < 0 || slot >= slots() || !kvp_.shared()) return false;
++  return !(pf_.active && pf_.slot == slot) && !seqs_[static_cast<size_t>(slot)].broken;
++}
++
++void Model::swap_copy(int slot, int64_t tokens, const std::vector<void *> &blocks, size_t block, bool out) {
++  size_t need = 0;
++  const auto chunks = swap_chunks(slot, tokens, block, need);
++  const int n = model::KvPages::pages_for(tokens);
++  if (blocks.size() < need) throw std::invalid_argument("qwen35 model: the swap record holds fewer blocks than the sequence needs");
++  if (kvp_.held_pages(slot) < n) throw std::logic_error("qwen35 model: the slot holds no pages for the swapped positions");
++  std::vector<int32_t> ids(static_cast<size_t>(n));
++  for (int i = 0; i < n; ++i) ids[static_cast<size_t>(i)] = kvp_.page(slot, i);
++  for (size_t c = 0; c < cards_.size(); ++c) {
++    auto &q = fab_.compute(c);
++    q.wait();  // the slot's last step
++    if (snap_q_[c]) snap_q_[c]->wait();  // any snapshot copy still using a staging buffer
++    if (n > 0) q.memcpy(fork_pages_[c], ids.data(), ids.size() * 4).wait();
++    sycl::event last[kSwapParts];
++    int at = 0;
++    for (const SwapChunk &h : chunks) {
++      if (h.card != static_cast<int>(c)) continue;
++      char *stage = static_cast<char *>(snap_stage_[c][static_cast<size_t>(at)]);
++      char *host = static_cast<char *>(blocks[h.block]) + h.off;
++      auto card = [&](const std::vector<sycl::event> &deps) {
++        if (h.page_bytes) return swap_pages(q, h.base, h.page_bytes, fork_pages_[c] + h.page0, h.bytes / h.page_bytes, stage, out, deps);
++        return out ? k::copy_by_kernel(q, stage, h.base, h.bytes, deps) : k::copy_by_kernel(q, h.base, stage, h.bytes, deps);
++      };
++      if (out) {
++        const sycl::event e = card({last[at]});
++        last[at] = q.memcpy(host, stage, h.bytes, e);
++      } else {
++        const sycl::event e = q.memcpy(stage, host, h.bytes, last[at]);
++        last[at] = card({e});
++      }
++      at = (at + 1) % kSwapParts;
++    }
++    q.wait_and_throw();
++    snap_stage_ev_[c] = {};  // (both staging buffers are free again)
++  }
++}
++
++std::shared_ptr<void> Model::swap_out(int slot, int64_t tokens, const std::vector<void *> &blocks, size_t block) {
++  if (!swap_ok(slot)) throw std::logic_error("qwen35 model: a swap of a slot inside a call");
++  if (mtp_) mtp_->settle(*head_, slot, std::numeric_limits<int64_t>::max());  // its deferred drafter KV rows into the pages first
++  save_seq();
++  swap_copy(slot, tokens, blocks, block, true);
++  return std::make_shared<Seq>(seqs_[static_cast<size_t>(slot)]);
++}
++
++void Model::swap_in(int slot, int64_t tokens, const std::vector<void *> &blocks, size_t block, const std::shared_ptr<void> &state) {
++  if (!state) throw std::invalid_argument("qwen35 model: a swap without its state");
++  if (slot < 0 || slot >= slots() || (pf_.active && pf_.slot == slot)) throw std::logic_error("qwen35 model: a swap into a slot inside a call");
++  if (mtp_) mtp_->drop(slot);  // the slot's deferred rows belong to the sequence before
++  save_seq();
++  swap_copy(slot, tokens, blocks, block, false);
++  seqs_[static_cast<size_t>(slot)] = *static_cast<const Seq *>(state.get());
++  batch_slots_.erase(std::remove(batch_slots_.begin(), batch_slots_.end(), slot), batch_slots_.end());
++  load_seq();
++}
++
+ void Model::kv_copy_pairs(const std::vector<int32_t> &pairs) {  // [n src pages][n dst pages], every card, waits
+   const int n = static_cast<int>(pairs.size() / 2);
+   if (n < 1) return;
+@@ -2309,7 +2479,13 @@ void Model::submit_layers(int rows, int seg_rows, int pb, StepEvents *sev) {
+           // Arch nemotron's drafted segments (2-4 rows of a chat): 2-row groups on the 256-register file. The kernel's own choice for
+           // group-16 heads (4-row groups at 128 registers) writes 62-98 tok/s after 133K tokens, this 161-262 (one B70); the same bits
+           if (cfg_.nemotron && rows > 1 && seg_rows != 1 && gs.attn_rows == 0) gs.attn_rows = 2, gs.attn_grf = gs.attn_grf > 0 ? gs.attn_grf : 256;
+-          if (rows_env != 0) gs.attn_rows = rows_env;
++          // (-1 = the per-row kernel, built for head_dim 256: an arch of another head width keeps its groups. With it the load ended
++          // at its first step and its launcher started the server again, over and over: what looked like a hang at 133K tokens)
++          if (rows_env > 0 || (rows_env < 0 && cfg_.head_dim == k::kQsaDim)) gs.attn_rows = rows_env;
++          else if (rows_env < 0) {
++            static const bool said = (std::fprintf(stderr, "qwen35 model: XEN_DEC_ATTN_ROWS -1 not applied (the per-row kernel is built for head_dim 256)\n"), true);
++            (void)said;
++          }
+           if (grf_env > 0) gs.attn_grf = grf_env;
+         }
+         gs.tree = tree_attn_;
+diff --git a/tests/data/settings_catalog.json b/tests/data/settings_catalog.json
+index 5016d22..6a52b98 100644
+--- a/tests/data/settings_catalog.json
++++ b/tests/data/settings_catalog.json
+@@ -214,5 +214,5 @@
+ "flint": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_DRAFTER","XEN_DRAFTER_MODEL","XEN_DRAFTER_DEFER","XEN_DRAFTER_CUT","XEN_STEP_ROWS","XEN_DRAFT_DEPTHS","XEN_ADAPTIVE_DEPTH","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_W4_ITEMS","XEN_PREFILL_ATTN","XEN_PREFILL_W4","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_GRAPHS","XEN_STEP_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_STEP_PARTS","XEN_TOP_P_CANDS","XEN_DEC_ATTN_ROWS","XEN_DEC_ATTN_GRF","XEN_MUSE_ANSWER_FALLBACK","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS"],
+ "muse_glimmer": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_VISION","XEN_VISION_MAX_PIXELS","XEN_VISION_IMAGES","XEN_VISION_RAM_GIB","XEN_MEDIA_URLS","XEN_MEDIA_DOMAINS","XEN_VISION_FFMPEG","XEN_AUDIO","XEN_VIDEO_MAX_PIXELS","XEN_VIDEO_FPS","XEN_MEDIA_TIMEOUT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_DRAFTER","XEN_DRAFTER_MODEL","XEN_DRAFTER_DEFER","XEN_DRAFTER_CUT","XEN_DRAFTER_TREE","XEN_DRAFTER_TREE_SEQS","XEN_DRAFTER_TREE_NOISE","XEN_STEP_ROWS","XEN_SEG_ROWS","XEN_DRAFT_DEPTHS","XEN_DRAFTER_WIDE","XEN_DRAFTER_INT4","XEN_DRAFTER_TREE_WIDE","XEN_DRAFT_VOCAB","XEN_ADAPTIVE_DEPTH","XEN_UNEQUAL_SEGMENTS","XEN_LOOKUP","XEN_LOOKUP_DEEP","XEN_JUMP_FORWARD","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_YARN_TIERS","XEN_W4_ITEMS","XEN_DECODE_W4","XEN_DECODE_ATTN","XEN_PREFILL_ATTN","XEN_PREFILL_W4","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_PREFILL_SHORT","XEN_PREFILL_GEMM","XEN_PREFILL_GEMM_ROWS","XEN_PREFILL_A8_BODY","XEN_PREFILL_A8_KEEP","XEN_LM_HEAD","XEN_STEP_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_STEP_PARTS","XEN_TOP_P_CANDS","XEN_DEC_ATTN_ROWS","XEN_DEC_ATTN_GRF","XEN_VISION_PROFILE","XEN_MUSE_ANSWER_FALLBACK","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS","XEN_LORA_ADAPTER"],
+ "nemochonk": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_HOT","XEN_RESERVE","XEN_DRAFTER","XEN_STEP_ROWS","XEN_DRAFT_DEPTHS","XEN_DRAFT_HEAD","XEN_MTP_DEPTH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_GDN_W4","XEN_WIRE","XEN_PREFILL_WIRE","XEN_LM_HEAD","XEN_LM_HEAD_TILES","XEN_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_STEP_PARTS","XEN_TOP_P_CANDS","XEN_DEC_ATTN_ROWS","XEN_DEC_ATTN_GRF","XEN_MUSE_ANSWER_FALLBACK","XEN_DRAFT_GRAPHS","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS"],
+-"nemotron": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_DRAFTER","XEN_DRAFTER_MODEL","XEN_STEP_ROWS","XEN_DRAFT_DEPTHS","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_W4_ITEMS","XEN_PREFILL_ATTN","XEN_PREFILL_W4","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_LM_HEAD","XEN_STEP_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_STEP_PARTS","XEN_TOP_P_CANDS","XEN_DEC_ATTN_ROWS","XEN_DEC_ATTN_GRF","XEN_MUSE_ANSWER_FALLBACK","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS"]
++"nemotron": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_DRAFTER","XEN_DRAFTER_MODEL","XEN_STEP_ROWS","XEN_DRAFT_DEPTHS","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_W4_ITEMS","XEN_PREFILL_ATTN","XEN_PREFILL_W4","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_LM_HEAD","XEN_STEP_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_STEP_PARTS","XEN_TOP_P_CANDS","XEN_DEC_ATTN_ROWS","XEN_DEC_ATTN_GRF","XEN_MUSE_ANSWER_FALLBACK","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_SWAP_RAM_GIB","XEN_SWAP_DIR","XEN_SWAP_DISK_GIB","XEN_SWAP_TURN_S","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS"]
+ }}

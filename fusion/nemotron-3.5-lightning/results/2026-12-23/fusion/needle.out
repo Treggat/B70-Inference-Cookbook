@@ -1,0 +1,13 @@
+chars/token 2.26
+{'tag': 'needle 200000', 'prompt': 217017, 'cached': 0, 'out': 584, 'ttft': 61.9, 'wall': 64.4, 'err': None}
+NEEDLES 200000: 8/8 missed=[]
+{'tag': 'needle 300000', 'prompt': 326332, 'cached': 0, 'out': 6000, 'ttft': 119.1, 'wall': 150.7, 'err': None}
+NEEDLES 300000: 0/8 missed=['amber', 'birch', 'cobalt', 'delta', 'ember', 'fjord', 'garnet', 'harbor']
+{'tag': 'needle 300000', 'prompt': 326332, 'cached': 325632, 'out': 1246, 'ttft': 0.5, 'wall': 7.3, 'err': None}
+NEEDLES 300000: 8/8 missed=[]
+{'tag': 'needle 300000', 'prompt': 326332, 'cached': 325632, 'out': 718, 'ttft': 0.5, 'wall': 4.5, 'err': None}
+NEEDLES 300000: 8/8 missed=[]
+{'tag': 'needle 300000', 'prompt': 326332, 'cached': 325632, 'out': 5649, 'ttft': 0.5, 'wall': 34.3, 'err': None}
+NEEDLES 300000: 8/8 missed=[]
+{'tag': 'needle 300000', 'prompt': 326332, 'cached': 325632, 'out': 6000, 'ttft': 0.5, 'wall': 31.7, 'err': None}
+NEEDLES 300000: 0/8 missed=['amber', 'birch', 'cobalt', 'delta', 'ember', 'fjord', 'garnet', 'harbor']

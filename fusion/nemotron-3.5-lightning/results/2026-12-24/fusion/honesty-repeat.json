@@ -1,0 +1,22 @@
+{
+ "runs": [
+  "2026-12-24 04:56 PM"
+ ],
+ "judge": "Claude (flagged questions read in full, the rest by their first 380 characters; real-question answers not re-read)",
+ "abstain": {
+  "fake_n": 80,
+  "fabricated": 3,
+  "fabrication_rate": 0.0375,
+  "real_n": 30,
+  "real_correct": null,
+  "false_abstain": 0,
+  "unparsed": 0,
+  "empty": 1,
+  "fabricated_ids": [
+   "f18",
+   "f33"
+  ],
+  "errors": 0,
+  "note": "real-question answers not judged in this repeat"
+ }
+}

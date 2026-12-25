@@ -1,0 +1,466 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Treggat <taggert2222@gmail.com>
+Date: Thu, 24 Dec 2026 07:27:27 -0700
+Subject: [PATCH] nemotron: what sixteen agents found (exact prompt attention,
+ read starvation, swap memory, earlier thinking kept)
+
+- prompt attention is exact again. The one-part form was 9% faster at 142k tokens and as close on 1,024-token texts,
+  but behind a 326k prompt 11 of 40 thinking replies looped, against 1 of 40 with exact attention.
+- a prompt that has waited half a second takes the next prompt call. Reading went to the prompt with the fewest tokens
+  left, so a 165k read made no progress in 300 s beside five clients with short prompts. It now ends in 168 s there.
+- the swap store takes its whole RAM budget when it is made. A first move into untouched memory held every stream for
+  0.8 to 4.6 s.
+- XEN_KEEP_THINKING=1 keeps the thinking of earlier turns in the prompt when the request does not say. The model's
+  template drops it before the last user message, so a user message in the middle of an agent's run changed the prompt
+  from the brief on and the chat was read again: 0.4 s a step with the setting, 26.7 s without, at 117k tokens.
+- XEN_PF_LOG says why a request waits for its swapped chat. XEN_DEC_ATTN_ROWS=-1 is ignored for this head width (its
+  kernel refuses it, and the load ended). gqa-flint prints a hash of the exact prompt-attention output.
+
+Co-Authored-By: Claude <claude@treggat.us>
+---
+ docs/server-env.md                      |  3 +-
+ include/xenithium/core/batch_engine.hpp |  6 +++
+ src/arch/nemotron/settings.cpp          |  1 +
+ src/arch/qwen35/serve.cpp               |  6 ++-
+ src/core/batch_engine.cpp               | 53 ++++++++++++++++++--
+ src/core/swap_store.cpp                 | 15 ++++++
+ src/server/server.cpp                   | 11 +++++
+ src/settings/catalog/diagnostics.cpp    |  7 +++
+ tests/data/settings_catalog.json        | 15 +++---
+ tests/test_gqa_flint.cpp                |  5 ++
+ tests/test_server.cpp                   | 66 ++++++++++++++++++++++---
+ 11 files changed, 167 insertions(+), 21 deletions(-)
+
+diff --git a/docs/server-env.md b/docs/server-env.md
+index f4fc757..90f3ffc 100644
+--- a/docs/server-env.md
++++ b/docs/server-env.md
+@@ -569,6 +569,7 @@ Read by the server itself like the switches above. Leave them unset in productio
+ | `XEN_SWAP_DIR` | Folder for swapped chats once `XEN_SWAP_RAM_GIB` fills up. Files are written in the background and removed when the server ends.<br><br>`empty`  host RAM only (the default)<br><br>Takes: - writes on that drive. 100K tokens of Qwen4-35B-A3B are about 0.9 GB. |
+ | `XEN_SWAP_DISK_GIB` | GiB the files in `XEN_SWAP_DIR` may take (`empty` = 16). The least recently used go first. Nothing is written that would leave less than 10 GiB free on the drive. |
+ | `XEN_SWAP_TURN_S` | Seconds a chat runs before one that waits for its pages may take its place (`empty` = 30).<br><br>Gives (more): + fewer copies.<br>Takes (more): - waiting chats stand still longer. |
++| `XEN_KEEP_THINKING` | Chat requests that do not set `truncate_history_thinking` themselves get it as false: the reasoning of earlier turns stays in the prompt when a new user message arrives. For a chat template that drops it by default (Nemotron).<br><br>Gives: + a user message in the middle of a tool loop no longer makes the whole chat be read again (116K tokens: 0.4 s instead of 27 s).<br>Takes: - the earlier reasoning keeps its place in the context window. |
+ | `XEN_PC_LCP_LOG` | Diagnostic: one log line per request placement with every slot's common prefix with the prompt and its snapshots (a mark is `m`, one the trained page selection cannot continue selecting is `u`). Tells an evicted snapshot from a prompt that differs earlier. |
+ | `XEN_DEPTH_TRACE` | Diagnostic for the adaptive draft depth (XEN_ADAPTIVE_DEPTH): a log line each time it changes the depth or the drafter layers used at a stream count, with the tokens per millisecond before and after.<br><br>Takes: nothing measurable. |
+ | `XEN_QSA_TRIAL_ROUTE_LOG` | Trained page selection diagnostic: one log line per stream per verifier step with the route its attention took and why: `covered` or `covered-tree` (selected), `short` (under the threshold), `incomplete` (history missing, e.g. resumed from the cache), `tree` (tree steps without XEN_TRAINED_QSA_TREE), `mixed`.<br><br>Takes: - decode speed (very verbose). Never use it to measure speed. |
+@@ -582,7 +583,7 @@ Read by the server itself like the switches above. Leave them unset in productio
+ | `XEN_PF_DENSE_ONEDNN` | Probe switch: the rows per call from which the int8 dense prefill GEMMs try oneDNN (0 = off). Servers set the route themselves; a value here is only its initial state. |
+ | `XEN_LAUNCH_FORMS` | Measurement switch: forces a launch rule's form on every card instead of the form the rule picks from the cards (their Xe cores; for `pair-rows`, whether the two cards differ), as `rule=form` entries separated by commas. The load log's `profile:` line names what is forced.<br><br>`empty`  every rule decides (the default)<br>`gdn-scan-stage=slm80`  the prompt GDN scan stages 80 KB of shared memory, one work-group an Xe core<br>`gdn-scan-stage=slm64`  64 KB, two work-groups an Xe core<br>`qsa-score=group`  qwen38's prompt QSA score: a work-group per 4-row group<br>`qsa-score=quad`  a work-group per four 4-row groups from one load of each key block<br>`gdn-core16=wide`  one sequence's 9-16-row verify step on the 16-row GDN core, one work-group an Xe core<br>`gdn-core16=rows8x2`  the same step as two calls of the 8-row GDN core, two work-groups an Xe core<br>`gdn-tree8-save=slm`  an 8-row draft tree's only saved GDN state in shared memory, one work-group an Xe core<br>`gdn-tree8-save=tree-s`  that state in device memory like the others, two work-groups an Xe core<br>`pair-rows=even`  qwen38 on two cards: each card owns half of a prompt call's rows, as cards that are alike do<br>`pair-rows=by-card`  each card owns the share of its compute weight (Xe cores x clock), the pick for two unlike cards<br><br>Output: identical (every form gives the same bits). |
+ 
+-Not listed by the launcher unless shown (its hidden settings: listed when set or named by a problem): `XEN_PF_LOG`, `XEN_STEP_PARTS`, `XEN_TOP_P_CANDS`, `XEN_DEC_ATTN_ROWS`, `XEN_DEC_ATTN_GRF`, `XEN_MUSE_ANSWER_FALLBACK`, `XEN_PF_PROFILE`, `XEN_QSA_PF_TILES`, `XEN_DEC_PROFILE`, `XEN_MOE_DEC_KS`, `XEN_HC_DEC_KS`, `XEN_GDN_DEC_KS`, `XEN_EXPERT_STATS`, `XEN_GRAMMAR_DRAFT_LOG`, `XEN_DRAFT_GRAPHS`, `XEN_STEP_GRAPHS_MAX`, `XEN_GRAPH_ROOM_MIB`, `XEN_REQ_LOG`, `XEN_TOOL_PARSE_LOG`, `XEN_SWAP_RAM_GIB`, `XEN_SWAP_DIR`, `XEN_SWAP_DISK_GIB`, `XEN_SWAP_TURN_S`, `XEN_PC_LCP_LOG`, `XEN_DEPTH_TRACE`, `XEN_QSA_TRIAL_ROUTE_LOG`, `XEN_QSA_PACK_CHECK`, `XEN_QSA_SCORE_CHECK`, `XEN_PF_DENSE_ONEDNN_LOG`, `XEN_PF_DENSE_ONEDNN_SLOTS`, `XEN_PF_ONEDNN_SLOTS`, `XEN_PF_ONEDNN`, `XEN_PF_ONEDNN_MIN_M`, `XEN_PF_DENSE_ONEDNN`, `XEN_LAUNCH_FORMS`.
++Not listed by the launcher unless shown (its hidden settings: listed when set or named by a problem): `XEN_PF_LOG`, `XEN_STEP_PARTS`, `XEN_TOP_P_CANDS`, `XEN_DEC_ATTN_ROWS`, `XEN_DEC_ATTN_GRF`, `XEN_MUSE_ANSWER_FALLBACK`, `XEN_PF_PROFILE`, `XEN_QSA_PF_TILES`, `XEN_DEC_PROFILE`, `XEN_MOE_DEC_KS`, `XEN_HC_DEC_KS`, `XEN_GDN_DEC_KS`, `XEN_EXPERT_STATS`, `XEN_GRAMMAR_DRAFT_LOG`, `XEN_DRAFT_GRAPHS`, `XEN_STEP_GRAPHS_MAX`, `XEN_GRAPH_ROOM_MIB`, `XEN_REQ_LOG`, `XEN_TOOL_PARSE_LOG`, `XEN_SWAP_RAM_GIB`, `XEN_SWAP_DIR`, `XEN_SWAP_DISK_GIB`, `XEN_SWAP_TURN_S`, `XEN_KEEP_THINKING`, `XEN_PC_LCP_LOG`, `XEN_DEPTH_TRACE`, `XEN_QSA_TRIAL_ROUTE_LOG`, `XEN_QSA_PACK_CHECK`, `XEN_QSA_SCORE_CHECK`, `XEN_PF_DENSE_ONEDNN_LOG`, `XEN_PF_DENSE_ONEDNN_SLOTS`, `XEN_PF_ONEDNN_SLOTS`, `XEN_PF_ONEDNN`, `XEN_PF_ONEDNN_MIN_M`, `XEN_PF_DENSE_ONEDNN`, `XEN_LAUNCH_FORMS`.
+ <!-- end of generated: diagnostics -->
+ 
+ ## What the server refuses
+diff --git a/include/xenithium/core/batch_engine.hpp b/include/xenithium/core/batch_engine.hpp
+index 81641ef..07ce151 100644
+--- a/include/xenithium/core/batch_engine.hpp
++++ b/include/xenithium/core/batch_engine.hpp
+@@ -448,6 +448,10 @@ struct BatchConfig {
+   double prefill_part_ms = 0;
+   // The waiting prompts one prefill call may carry (StepModel::prefill_begin_many; 0 / 1 = one
+   // request per call). A member's rows are those of its own call, so replies do not change.
++  // Prefill calls go to the prompt with the fewest tokens left; one that others' calls have kept waiting for this long takes
++  // the next call (the longest waiting first), so a stream of short prompts cannot keep a long read from ever running.
++  // 0 = it takes every second call; < 0 = off.
++  double prefill_fair_s = 0.5;
+   int prefill_merge = 0;
+   int sample_threads = 4;       // host threads sampling the rows of a step (1 = serial)
+   // Prompt ids >= the vocabulary name image rows (the model's image input); the host sampler's penalties see
+@@ -645,6 +649,8 @@ class BatchEngine final : public Engine {
+     // for another) waits in resume_ and recomputes its KV: prompt = the submitted prompt + every emitted token
+     std::vector<int32_t> out;
+     size_t prompt_len = 0, prompt_counted = 0;  // prompt_counted: prompt tokens already in Stats::prompt_tokens
++    bool pf_passed = false;         // another prompt got a prefill call since its last one; t_read: since when (BatchConfig::prefill_fair_s)
++    clock::time_point t_read{};
+     bool resumed = false;  // re-prefilling after a preemption (no prompt logprobs, no TTFT sample)
+     int64_t snap_armed = -1;  // the cut position its current prefill call captures a snapshot at (snap_arm)
+     int64_t share_cut = -1;   // a snapshot is taken here: waiting requests continue from it (pc_leader; set per loop)
+diff --git a/src/arch/nemotron/settings.cpp b/src/arch/nemotron/settings.cpp
+index 1b9655a..dc1f56e 100644
+--- a/src/arch/nemotron/settings.cpp
++++ b/src/arch/nemotron/settings.cpp
+@@ -35,6 +35,7 @@ st::Profile settings_profile(const model::ModelConfig *) {
+   p.reads.push_back("XEN_DRAFTER_MODEL");  // its MTP layer's own checkpoint folder (not a block drafter: that capability stays off)
+   // whole chats out of a full KV pool, to host RAM and files (Model::swap_out: its KV pages, Mamba states and pending rows)
+   for (const char *key : {"XEN_SWAP_RAM_GIB", "XEN_SWAP_DIR", "XEN_SWAP_DISK_GIB", "XEN_SWAP_TURN_S"}) p.reads.push_back(key);
++  p.reads.push_back("XEN_KEEP_THINKING");  // its template drops earlier reasoning at a user message: the prefix cache then loses the chat
+   qwen35::refuse_dense27_features(p);
+   std::erase_if(p.narrow, [](const auto &n) { return n.key == "XEN_SLOTS" || n.key == "XEN_PREFILL_ATTN"; });
+   p.narrow.push_back({.key = "XEN_PREFILL_ATTN", .without = {"onednn", "int8", "int8-fast"}, .why = "q and k are not normed here: int8 q codes lose too much"});
+diff --git a/src/arch/qwen35/serve.cpp b/src/arch/qwen35/serve.cpp
+index 61d7525..34f9a7a 100644
+--- a/src/arch/qwen35/serve.cpp
++++ b/src/arch/qwen35/serve.cpp
+@@ -72,8 +72,10 @@ serve::Options resolve(serve::Options o, std::string_view arch_id) {
+     o.mtp_depth = std::min(o.mtp_depth, 3);
+     if (o.prefill_w4 == "a8") o.prefill_w4 = "dequant";
+     // its q and k are not normed: int8 q codes are off by up to 0.16 of a row's rms (test_gqa_flint's data), not 0.03. "fast" is bf16 q
+-    // with P hi only here (model_options): within 0.012, as close to the exact answers over whole texts, 9 % faster at 142K tokens
+-    if (o.prefill_attn == "auto") o.prefill_attn = "fast";
++    // with P hi only here (model_options): within 0.012 and as close to the exact answers over 1,024-token texts, 9 % faster at 142K
++    // tokens. But it costs at depth: after a 326K-token prompt a thinking reply (temperature 0.2) went round in circles about a fact it
++    // had already found 11 times in 40 with it, 1 in 40 with exact, 3 in 45 on vLLM (one B70, 2026-12-24). auto = exact
++    if (o.prefill_attn == "auto") o.prefill_attn = "exact";
+     if (o.decode_attn == "auto") o.decode_attn = "exact";
+   }
+   const bool kv8 = o.kv != "bf16";  // int8 K codes (int8 or int8-v4)
+diff --git a/src/core/batch_engine.cpp b/src/core/batch_engine.cpp
+index 29e59c7..87d51e8 100644
+--- a/src/core/batch_engine.cpp
++++ b/src/core/batch_engine.cpp
+@@ -2314,6 +2314,10 @@ bool BatchEngine::pc_free_one(int current, bool mark) {
+   size_t out = 0;
+   for (const Away &a : away_) out += a.s.snaps.size();
+   if (out * 2 > static_cast<size_t>(std::max(0, m_.snap_capacity()))) {
++    static const bool swap_log = util::env_flag("XEN_PF_LOG");
++    if (swap_log)
++      std::fprintf(stderr, "swap: the oldest chat outside (%lld tokens) is given up: chats outside hold %zu of the store's %d snapshots\n",
++                   static_cast<long long>(away_.front().s.tokens), out, m_.snap_capacity());
+     swap_free(away_.front().s);
+     away_.pop_front();
+     return true;
+@@ -2553,10 +2557,16 @@ int BatchEngine::swap_resume(Req &r) {
+ void BatchEngine::pc_stash(int slot) {
+   SlotCache &c = pc_[static_cast<size_t>(slot)];
+   const int64_t tip = pc_tip(slot);
+-  if (!swap_ || tip < cfg_.swap_min_tokens || static_cast<int64_t>(c.hist.size()) < tip) return;
++  static const bool swap_log = util::env_flag("XEN_PF_LOG");
++  auto say = [&](const char *what) {
++    if (swap_log && swap_ && tip > 0)
++      std::fprintf(stderr, "swap: slot %d's parked chat (tip %lld, live %lld, %zu snapshots, %zu tokens known, %lld held) %s; %zu chats outside\n", slot,
++                   static_cast<long long>(tip), static_cast<long long>(c.live), c.snaps.size(), c.hist.size(), static_cast<long long>(m_.kv_held_tokens(slot)), what, away_.size());
++  };
++  if (!swap_ || tip < cfg_.swap_min_tokens || static_cast<int64_t>(c.hist.size()) < tip) return say("is dropped: too short to store, or its tokens are not known");
+   for (auto it = away_.begin(); it != away_.end();) {
+     const int64_t L = lcp2(c.hist, it->meta.hist.data(), it->meta.hist.size(), {});
+-    if (L >= tip && it->s.tokens >= tip) return;  // that one continues whatever this one does
++    if (L >= tip && it->s.tokens >= tip) return say("is dropped: a chat outside continues it");  // that one continues whatever this one does
+     if (L >= it->s.tokens) {  // an earlier state of this chat
+       swap_free(it->s);
+       it = away_.erase(it);
+@@ -2565,7 +2575,8 @@ void BatchEngine::pc_stash(int slot) {
+     }
+   }
+   Swapped s;
+-  if (!swap_slot(slot, tip, false, s)) return;
++  if (!swap_slot(slot, tip, false, s)) return say("is dropped: the store did not take it");
++  say("moves out");
+   Away a;
+   a.s = std::move(s);
+   a.meta.hist = std::move(c.hist);
+@@ -2587,10 +2598,29 @@ int BatchEngine::swap_find(const std::vector<int32_t> &T, int64_t need, int tier
+     for (const Snap &x : a.s.snaps)
+       if (serves(x.pos)) R = x.pos, best = i;
+   }
+-  if (best == away_.size()) return 0;
++  static const bool swap_log = util::env_flag("XEN_PF_LOG");
++  if (best == away_.size()) {
++    if (swap_log && TN >= cfg_.swap_min_tokens) {  // the closest chat outside, and why it does not serve
++      size_t near = away_.size();
++      int64_t nl = -1;
++      for (size_t i = 0; i < away_.size(); ++i)
++        if (const int64_t L = lcp2(T, away_[i].meta.hist.data(), away_[i].meta.hist.size(), {}); L > nl) nl = L, near = i;
++      std::string sn;
++      if (near < away_.size())
++        for (const Snap &x : away_[near].s.snaps) sn += std::to_string(x.pos) + (x.mark ? "m," : ",");
++      std::fprintf(stderr, "swap: a prompt of %lld tokens (tier %d, %lld on the card) continues none of the %zu chats outside; the closest shares %lld tokens, tier %d, live %lld, %lld stored, snapshots %s\n",
++                   static_cast<long long>(TN), tier, static_cast<long long>(have), away_.size(), static_cast<long long>(nl), near < away_.size() ? away_[near].meta.tier : -1,
++                   near < away_.size() ? static_cast<long long>(away_[near].meta.live) : -1LL, near < away_.size() ? static_cast<long long>(away_[near].s.tokens) : -1LL, sn.c_str());
++    }
++    return 0;
++  }
+   const uint64_t id = away_[best].s.id;
+   auto wait = [&](bool drive) {
+     (drive ? swap_wait_ : swap_short_) = true;
++    if (swap_log)
++      std::fprintf(stderr, "swap: a request of %lld tokens waits for its chat (record %llu, %lld tokens): %s; %zu free slots, %lld free tokens\n", static_cast<long long>(TN),
++                   static_cast<unsigned long long>(id), static_cast<long long>(away_[std::min(best, away_.size() - 1)].s.tokens),
++                   drive ? "the store is loading it" : "no slot or pages", free_slots_.size(), static_cast<long long>(m_.kv_free_tokens()));
+     return -1;
+   };
+   SwapStore::State st = swap_->fetch(id);
+@@ -3234,6 +3264,7 @@ void BatchEngine::loop() {
+       const PhaseScope prefilling(*this, LoopClock::Phase::prefill);
+       size_t best = active_.size();
+       bool decoding = false;
++      const auto pf_pick_now = clock::now();
+       for (size_t i = 0; i < active_.size(); ++i) {
+         const Req &r = *active_[i];
+         if (r.prefilled == r.prompt.size()) {
+@@ -3242,9 +3273,13 @@ void BatchEngine::loop() {
+         }
+         if (best == active_.size()) best = i;
+         else {
++          // a prompt without a call for prefill_fair_s goes first (the longest without one first): beside a stream of short
++          // prompts a long one would never get a call
+           const Req &b = *active_[best];
++          auto late = [&](const Req &q) { return cfg_.prefill_fair_s >= 0 && q.pf_passed && dsec(pf_pick_now - q.t_read).count() >= cfg_.prefill_fair_s; };
++          const bool pr = late(r), pb = late(b);
+           const size_t lr = r.prompt.size() - r.prefilled, lb = b.prompt.size() - b.prefilled;
+-          if (lr < lb || (lr == lb && r.t_admit < b.t_admit)) best = i;
++          if (pr != pb ? pr : pr && r.t_read != b.t_read ? r.t_read < b.t_read : lr < lb || (lr == lb && r.t_admit < b.t_admit)) best = i;
+         }
+       }
+       if (!decoding) recent_steps_ = 0;  // the part length follows the steps of the current decoding streams only
+@@ -3492,6 +3527,14 @@ void BatchEngine::loop() {
+             grp_rows = total;
+           }
+         }
++        // this call's prompts start counting again; every other prompt still to read was passed over, and waits since its
++        // own last call (or since this one, its first time)
++        for (size_t k = 0; k < active_.size(); ++k) {
++          Req &q = *active_[k];
++          const bool in_call = k == i || std::any_of(grp.begin(), grp.end(), [&](const auto &g) { return g.first == k; });
++          if (in_call) q.pf_passed = false;
++          else if (q.prefilled < q.prompt.size() && !q.pf_passed) q.pf_passed = true, q.t_read = pf_pick_now;
++        }
+         r.snap_armed = -1;
+         if (const int64_t arm = arm_pos(r, n); arm > 0) {
+           m_.snap_arm(r.slot, arm);
+diff --git a/src/core/swap_store.cpp b/src/core/swap_store.cpp
+index e08ad26..95c820e 100644
+--- a/src/core/swap_store.cpp
++++ b/src/core/swap_store.cpp
+@@ -55,6 +55,21 @@ SwapStore::SwapStore(SwapConfig cfg, Alloc alloc, std::function<void(void *)> re
+     : cfg_(std::move(cfg)), alloc_(std::move(alloc)), release_(std::move(release)), wake_(std::move(wake)) {
+   if (cfg_.block_bytes == 0 || cfg_.block_bytes % 4096) throw std::invalid_argument("swap store: blocks are whole 4 KiB pages");
+   max_blocks_ = cfg_.ram_bytes / cfg_.block_bytes;
++  // The whole budget now, before anything is served: put() runs on the engine's loop, and taking a chat's blocks from the
++  // model there held every stream for seconds (0.7 GiB: 0.8 to 4.6 s on the card; none once the blocks were reused).
++  {
++    const auto t0 = std::chrono::steady_clock::now();
++    while (all_.size() < max_blocks_) {
++      void *p = alloc_(cfg_.block_bytes);
++      if (!p) break;  // the host's RAM is short: the rest is asked for when a chat needs it, as before
++      all_.push_back(p);
++      free_.push_back(p);
++    }
++    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
++    if (max_blocks_ > 0 && s > 0.5)
++      std::fprintf(stderr, "swap: %.2f of %.2f GiB of host memory taken at the start, in %.1f s\n", static_cast<double>(all_.size() * cfg_.block_bytes) / 1073741824.0,
++                   static_cast<double>(cfg_.ram_bytes) / 1073741824.0, s);
++  }
+   if (cfg_.dir.empty()) return;
+   std::error_code ec;
+   fs::create_directories(cfg_.dir, ec);
+diff --git a/src/server/server.cpp b/src/server/server.cpp
+index 463961c..d579c74 100644
+--- a/src/server/server.cpp
++++ b/src/server/server.cpp
+@@ -2583,6 +2583,17 @@ struct Server::Impl final : core::EventSink {
+           if (l.str == anthropic_effort) opt.reasoning_effort = &l;
+       opt.enable_thinking = text::flag_of(et);
+       opt.preserve_thinking = text::flag_of(kw ? kw->get("preserve_thinking") : nullptr);
++      // XEN_KEEP_THINKING=1: a template that drops the reasoning of the turns before the last user message
++      // (truncate_history_thinking, Nemotron's default) renders those turns differently once a user message follows, so
++      // the prefix cache loses the whole chat there (the agent run: 59 such turns re-read 200K-300K tokens each). Kept
++      // unless the request sets the switch itself.
++      static const bool keep_thinking = util::env_flag("XEN_KEEP_THINKING");
++      Value kw_keep;
++      if (keep_thinking && !(kw && kw->get("truncate_history_thinking"))) {
++        kw_keep = kw ? *kw : Value::object();
++        kw_keep.set("truncate_history_thinking", Value::boolean(false));
++        kw = &kw_keep;
++      }
+       opt.kwargs = kw;
+       if (!read_bool(r, "add_generation_prompt", opt.add_generation_prompt, err)) return send_error(err);
+ 
+diff --git a/src/settings/catalog/diagnostics.cpp b/src/settings/catalog/diagnostics.cpp
+index b852c5d..f0087b7 100644
+--- a/src/settings/catalog/diagnostics.cpp
++++ b/src/settings/catalog/diagnostics.cpp
+@@ -215,6 +215,13 @@ constexpr Setting kEntries[] = {
+          "\n"
+          "Gives (more): + fewer copies.\n"
+          "Takes (more): - waiting chats stand still longer."},
++    {.key = "XEN_KEEP_THINKING", .label = "Keep earlier reasoning in the prompt", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
++     .delivery = Delivery::environment, .hidden = true,
++     .brief = "Chat requests that do not set `truncate_history_thinking` themselves get it as false: the reasoning of earlier turns stays in the "
++         "prompt when a new user message arrives. For a chat template that drops it by default (Nemotron).\n"
++         "\n"
++         "Gives: + a user message in the middle of a tool loop no longer makes the whole chat be read again (116K tokens: 0.4 s instead of 27 s).\n"
++         "Takes: - the earlier reasoning keeps its place in the context window."},
+     {.key = "XEN_PC_LCP_LOG", .label = "Prefix cache placement log", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+      .delivery = Delivery::environment, .hidden = true,
+      .brief = "Diagnostic for the prefix cache: one log line per request placement with every slot's common prefix with the prompt and its snapshots. "
+diff --git a/tests/data/settings_catalog.json b/tests/data/settings_catalog.json
+index 6a52b98..ffb561c 100644
+--- a/tests/data/settings_catalog.json
++++ b/tests/data/settings_catalog.json
+@@ -192,6 +192,7 @@
+ {"key":"XEN_SWAP_DIR","flag":"","group":"diagnostics","kind":"text","default":"","bounds":{"empty_ok":true},"delivery":"environment","needs":["layer_pipeline"],"output":"same","hidden":true},
+ {"key":"XEN_SWAP_DISK_GIB","flag":"","group":"diagnostics","kind":"text","default":"","bounds":{"empty_ok":true},"delivery":"environment","needs":["layer_pipeline"],"output":"same","hidden":true},
+ {"key":"XEN_SWAP_TURN_S","flag":"","group":"diagnostics","kind":"text","default":"","bounds":{"empty_ok":true},"delivery":"environment","needs":["layer_pipeline"],"output":"same","hidden":true},
++{"key":"XEN_KEEP_THINKING","flag":"","group":"diagnostics","kind":"toggle","default":"","bounds":{"empty_ok":true},"delivery":"environment","needs":[],"output":"same","hidden":true},
+ {"key":"XEN_PC_LCP_LOG","flag":"","group":"diagnostics","kind":"toggle","default":"","bounds":{"empty_ok":true},"delivery":"environment","needs":[],"output":"same","hidden":true},
+ {"key":"XEN_DEPTH_TRACE","flag":"","group":"diagnostics","kind":"toggle","default":"","bounds":{"empty_ok":true},"delivery":"environment","needs":[],"output":"same","hidden":true},
+ {"key":"XEN_QSA_TRIAL_ROUTE_LOG","flag":"","group":"diagnostics","kind":"toggle","default":"","bounds":{"empty_ok":true},"delivery":"environment","needs":["trained_select"],"output":"same","hidden":true},
+@@ -208,11 +209,11 @@
+ {"key":"XEN_STEERING","flag":"--steering","group":"adapters","kind":"path","default":"","bounds":{"empty_ok":true},"delivery":"flag","needs":["arch_listed"],"output":"numerics","hidden":false,"path":"file"}
+ ],
+ "applies": {
+-"qwen38": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_VISION","XEN_VISION_MAX_PIXELS","XEN_VISION_IMAGES","XEN_VISION_RAM_GIB","XEN_MEDIA_URLS","XEN_MEDIA_DOMAINS","XEN_VISION_FFMPEG","XEN_AUDIO","XEN_VIDEO_MAX_PIXELS","XEN_VIDEO_FPS","XEN_MEDIA_TIMEOUT","XEN_SLOTS","XEN_CONTEXT","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_Q38_TP","XEN_Q38_CARD","XEN_KV_POOL_TOKENS","XEN_KV","XEN_KV_V4_CENTRE","XEN_KV_SPLIT","XEN_HOT","XEN_RESERVE","XEN_HOT_RANK","XEN_MOE_CPU","XEN_MOE_CPU_THREADS","XEN_MOE_CPU_CORES","XEN_MOE_CPU_PCT","XEN_MOE_CPU_MIN_ROWS","XEN_MOE_CPU_MIN_COLD","XEN_MOE_CPU_TIMEOUT_MS","XEN_KV_LEND","XEN_KV_LEND_KEEP","XEN_KV_LEND_PARK_S","XEN_KV_LEND_PRESSURE","XEN_KV_LEND_GRACE_S","XEN_EXPERT_EXCHANGE","XEN_EXPERT_CACHE","XEN_EXPERT_CACHE_KEEP","XEN_MTP","XEN_DRAFTER_MODEL","XEN_DRAFTER_FEATURE","XEN_DRAFTER_MTP_FROM","XEN_DRAFTER_DEFER","XEN_DRAFTER_CUT","XEN_DRAFTER_TREE","XEN_DRAFTER_TREE_SEQS","XEN_STEP_ROWS","XEN_DRAFTER_INT4","XEN_DRAFT_VOCAB","XEN_ADAPTIVE_DEPTH","XEN_UNEQUAL_SEGMENTS","XEN_LOOKUP","XEN_LOOKUP_DEEP","XEN_JUMP_FORWARD","XEN_GRAMMAR_DRAFT_PICK","XEN_CONF_ROWS","XEN_MTP_DEPTH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFILL_COLD_STAGE","XEN_PREFILL_FETCH","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_PREFILL_MOE","XEN_PREFILL_DENSE","XEN_DECODE_MOE","XEN_GDN_W4","XEN_PREFILL_WIRE","XEN_TP_SPLIT","XEN_YARN_TIERS","XEN_PREFILL_W4","XEN_PREFILL_GEMM","XEN_LM_HEAD","XEN_GRAPHS","XEN_PREFILL_GRAPHS","XEN_PREFILL_OWNER_ROWS","XEN_PLE_READ_AHEAD","XEN_PLE_DIR","XEN_PLE_RAM","XEN_QSA_PREFILL","XEN_QSA_PREFILL_ROWS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_STEP_PARTS","XEN_TOP_P_CANDS","XEN_DEC_ATTN_ROWS","XEN_DEC_ATTN_GRF","XEN_VISION_PROFILE","XEN_MUSE_ANSWER_FALLBACK","XEN_PF_PROFILE","XEN_QSA_PF_TILES","XEN_DEC_PROFILE","XEN_MOE_DEC_KS","XEN_HC_DEC_KS","XEN_GDN_DEC_KS","XEN_EXPERT_STATS","XEN_GRAMMAR_DRAFT_LOG","XEN_DRAFT_GRAPHS","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_SWAP_RAM_GIB","XEN_SWAP_DIR","XEN_SWAP_DISK_GIB","XEN_SWAP_TURN_S","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_DENSE_ONEDNN_LOG","XEN_PF_DENSE_ONEDNN_SLOTS","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_PF_DENSE_ONEDNN","XEN_LAUNCH_FORMS","XEN_STEERING"],
+-"qwen35": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_VISION","XEN_VISION_MAX_PIXELS","XEN_VISION_IMAGES","XEN_VISION_RAM_GIB","XEN_MEDIA_URLS","XEN_MEDIA_DOMAINS","XEN_VISION_FFMPEG","XEN_AUDIO","XEN_VIDEO_MAX_PIXELS","XEN_VIDEO_FPS","XEN_MEDIA_TIMEOUT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_KV_LEND","XEN_KV_LEND_KEEP","XEN_DRAFTER","XEN_DRAFTER_MODEL","XEN_DRAFTER_MTP_FROM","XEN_DRAFTER_DEFER","XEN_DRAFTER_CUT","XEN_DRAFTER_TREE","XEN_DRAFTER_TREE_SEQS","XEN_DRAFTER_TREE_NOISE","XEN_STEP_ROWS","XEN_SEG_ROWS","XEN_DRAFT_DEPTHS","XEN_DRAFTER_WIDE","XEN_DRAFTER_INT4","XEN_DRAFTER_TREE_WIDE","XEN_DRAFT_VOCAB","XEN_DRAFT_HEAD","XEN_ADAPTIVE_DEPTH","XEN_UNEQUAL_SEGMENTS","XEN_LOOKUP","XEN_LOOKUP_DEEP","XEN_JUMP_FORWARD","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFILL_MERGE","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_TP_SPLIT","XEN_YARN_TIERS","XEN_W4_ITEMS","XEN_ATTN_SELECT","XEN_SELECT_HEADS","XEN_PREFILL_SELECT","XEN_DECODE_W4","XEN_DECODE_ATTN","XEN_PREFILL_ATTN","XEN_PREFILL_W4","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_PREFILL_SHORT","XEN_PREFILL_GEMM","XEN_PREFILL_GEMM_ROWS","XEN_PREFILL_A8_BODY","XEN_PREFILL_A8_KEEP","XEN_LM_HEAD","XEN_LM_HEAD_TILES","XEN_STEP_GRAPHS","XEN_TRAINED_QSA_DELTA_DIR","XEN_TRAINED_QSA_TILED_SCORE","XEN_TRAINED_QSA_POOL_FP16","XEN_TRAINED_QSA_TREE","XEN_QSA_XMX_SCORE","XEN_QSA_GATHER","XEN_QSA_RESIDENT_SNAPSHOTS","XEN_QSA_RESIDENT_FORK_COPY","XEN_QSA_RESIDENT_KEEP","XEN_QSA_TRACK_SHORT","XEN_TRAINED_QSA_DECODE_MIN_POS","XEN_TRAINED_QSA_PREFILL_XMX","XEN_TRAINED_QSA_PREFILL_MIN_POS","XEN_TRAINED_QSA_PREFILL_4SLOT_SINGLE_SEG","XEN_TRAINED_QSA_PREFILL_MERGED","XEN_PF_SUBTILE_SKIP","XEN_TRAINED_QSA_SHARE_SCRATCH","XEN_TRAINED_QSA_STREAM_PROJECTION","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_STEP_PARTS","XEN_TOP_P_CANDS","XEN_DEC_ATTN_ROWS","XEN_DEC_ATTN_GRF","XEN_VISION_PROFILE","XEN_MUSE_ANSWER_FALLBACK","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_QSA_TRIAL_ROUTE_LOG","XEN_QSA_PACK_CHECK","XEN_QSA_SCORE_CHECK","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS","XEN_LORA_ADAPTER"],
+-"llama": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_STEP_ROWS","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_YARN_TIERS","XEN_W4_ITEMS","XEN_PREFILL_ATTN","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_LM_HEAD","XEN_STEP_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_STEP_PARTS","XEN_TOP_P_CANDS","XEN_DEC_ATTN_ROWS","XEN_DEC_ATTN_GRF","XEN_MUSE_ANSWER_FALLBACK","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS","XEN_LORA_ADAPTER"],
+-"flint": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_DRAFTER","XEN_DRAFTER_MODEL","XEN_DRAFTER_DEFER","XEN_DRAFTER_CUT","XEN_STEP_ROWS","XEN_DRAFT_DEPTHS","XEN_ADAPTIVE_DEPTH","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_W4_ITEMS","XEN_PREFILL_ATTN","XEN_PREFILL_W4","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_GRAPHS","XEN_STEP_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_STEP_PARTS","XEN_TOP_P_CANDS","XEN_DEC_ATTN_ROWS","XEN_DEC_ATTN_GRF","XEN_MUSE_ANSWER_FALLBACK","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS"],
+-"muse_glimmer": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_VISION","XEN_VISION_MAX_PIXELS","XEN_VISION_IMAGES","XEN_VISION_RAM_GIB","XEN_MEDIA_URLS","XEN_MEDIA_DOMAINS","XEN_VISION_FFMPEG","XEN_AUDIO","XEN_VIDEO_MAX_PIXELS","XEN_VIDEO_FPS","XEN_MEDIA_TIMEOUT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_DRAFTER","XEN_DRAFTER_MODEL","XEN_DRAFTER_DEFER","XEN_DRAFTER_CUT","XEN_DRAFTER_TREE","XEN_DRAFTER_TREE_SEQS","XEN_DRAFTER_TREE_NOISE","XEN_STEP_ROWS","XEN_SEG_ROWS","XEN_DRAFT_DEPTHS","XEN_DRAFTER_WIDE","XEN_DRAFTER_INT4","XEN_DRAFTER_TREE_WIDE","XEN_DRAFT_VOCAB","XEN_ADAPTIVE_DEPTH","XEN_UNEQUAL_SEGMENTS","XEN_LOOKUP","XEN_LOOKUP_DEEP","XEN_JUMP_FORWARD","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_YARN_TIERS","XEN_W4_ITEMS","XEN_DECODE_W4","XEN_DECODE_ATTN","XEN_PREFILL_ATTN","XEN_PREFILL_W4","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_PREFILL_SHORT","XEN_PREFILL_GEMM","XEN_PREFILL_GEMM_ROWS","XEN_PREFILL_A8_BODY","XEN_PREFILL_A8_KEEP","XEN_LM_HEAD","XEN_STEP_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_STEP_PARTS","XEN_TOP_P_CANDS","XEN_DEC_ATTN_ROWS","XEN_DEC_ATTN_GRF","XEN_VISION_PROFILE","XEN_MUSE_ANSWER_FALLBACK","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS","XEN_LORA_ADAPTER"],
+-"nemochonk": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_HOT","XEN_RESERVE","XEN_DRAFTER","XEN_STEP_ROWS","XEN_DRAFT_DEPTHS","XEN_DRAFT_HEAD","XEN_MTP_DEPTH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_GDN_W4","XEN_WIRE","XEN_PREFILL_WIRE","XEN_LM_HEAD","XEN_LM_HEAD_TILES","XEN_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_STEP_PARTS","XEN_TOP_P_CANDS","XEN_DEC_ATTN_ROWS","XEN_DEC_ATTN_GRF","XEN_MUSE_ANSWER_FALLBACK","XEN_DRAFT_GRAPHS","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS"],
+-"nemotron": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_DRAFTER","XEN_DRAFTER_MODEL","XEN_STEP_ROWS","XEN_DRAFT_DEPTHS","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_W4_ITEMS","XEN_PREFILL_ATTN","XEN_PREFILL_W4","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_LM_HEAD","XEN_STEP_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_STEP_PARTS","XEN_TOP_P_CANDS","XEN_DEC_ATTN_ROWS","XEN_DEC_ATTN_GRF","XEN_MUSE_ANSWER_FALLBACK","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_SWAP_RAM_GIB","XEN_SWAP_DIR","XEN_SWAP_DISK_GIB","XEN_SWAP_TURN_S","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS"]
++"qwen38": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_VISION","XEN_VISION_MAX_PIXELS","XEN_VISION_IMAGES","XEN_VISION_RAM_GIB","XEN_MEDIA_URLS","XEN_MEDIA_DOMAINS","XEN_VISION_FFMPEG","XEN_AUDIO","XEN_VIDEO_MAX_PIXELS","XEN_VIDEO_FPS","XEN_MEDIA_TIMEOUT","XEN_SLOTS","XEN_CONTEXT","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_Q38_TP","XEN_Q38_CARD","XEN_KV_POOL_TOKENS","XEN_KV","XEN_KV_V4_CENTRE","XEN_KV_SPLIT","XEN_HOT","XEN_RESERVE","XEN_HOT_RANK","XEN_MOE_CPU","XEN_MOE_CPU_THREADS","XEN_MOE_CPU_CORES","XEN_MOE_CPU_PCT","XEN_MOE_CPU_MIN_ROWS","XEN_MOE_CPU_MIN_COLD","XEN_MOE_CPU_TIMEOUT_MS","XEN_KV_LEND","XEN_KV_LEND_KEEP","XEN_KV_LEND_PARK_S","XEN_KV_LEND_PRESSURE","XEN_KV_LEND_GRACE_S","XEN_EXPERT_EXCHANGE","XEN_EXPERT_CACHE","XEN_EXPERT_CACHE_KEEP","XEN_MTP","XEN_DRAFTER_MODEL","XEN_DRAFTER_FEATURE","XEN_DRAFTER_MTP_FROM","XEN_DRAFTER_DEFER","XEN_DRAFTER_CUT","XEN_DRAFTER_TREE","XEN_DRAFTER_TREE_SEQS","XEN_STEP_ROWS","XEN_DRAFTER_INT4","XEN_DRAFT_VOCAB","XEN_ADAPTIVE_DEPTH","XEN_UNEQUAL_SEGMENTS","XEN_LOOKUP","XEN_LOOKUP_DEEP","XEN_JUMP_FORWARD","XEN_GRAMMAR_DRAFT_PICK","XEN_CONF_ROWS","XEN_MTP_DEPTH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFILL_COLD_STAGE","XEN_PREFILL_FETCH","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_PREFILL_MOE","XEN_PREFILL_DENSE","XEN_DECODE_MOE","XEN_GDN_W4","XEN_PREFILL_WIRE","XEN_TP_SPLIT","XEN_YARN_TIERS","XEN_PREFILL_W4","XEN_PREFILL_GEMM","XEN_LM_HEAD","XEN_GRAPHS","XEN_PREFILL_GRAPHS","XEN_PREFILL_OWNER_ROWS","XEN_PLE_READ_AHEAD","XEN_PLE_DIR","XEN_PLE_RAM","XEN_QSA_PREFILL","XEN_QSA_PREFILL_ROWS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_STEP_PARTS","XEN_TOP_P_CANDS","XEN_DEC_ATTN_ROWS","XEN_DEC_ATTN_GRF","XEN_VISION_PROFILE","XEN_MUSE_ANSWER_FALLBACK","XEN_PF_PROFILE","XEN_QSA_PF_TILES","XEN_DEC_PROFILE","XEN_MOE_DEC_KS","XEN_HC_DEC_KS","XEN_GDN_DEC_KS","XEN_EXPERT_STATS","XEN_GRAMMAR_DRAFT_LOG","XEN_DRAFT_GRAPHS","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_SWAP_RAM_GIB","XEN_SWAP_DIR","XEN_SWAP_DISK_GIB","XEN_SWAP_TURN_S","XEN_KEEP_THINKING","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_DENSE_ONEDNN_LOG","XEN_PF_DENSE_ONEDNN_SLOTS","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_PF_DENSE_ONEDNN","XEN_LAUNCH_FORMS","XEN_STEERING"],
++"qwen35": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_VISION","XEN_VISION_MAX_PIXELS","XEN_VISION_IMAGES","XEN_VISION_RAM_GIB","XEN_MEDIA_URLS","XEN_MEDIA_DOMAINS","XEN_VISION_FFMPEG","XEN_AUDIO","XEN_VIDEO_MAX_PIXELS","XEN_VIDEO_FPS","XEN_MEDIA_TIMEOUT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_KV_LEND","XEN_KV_LEND_KEEP","XEN_DRAFTER","XEN_DRAFTER_MODEL","XEN_DRAFTER_MTP_FROM","XEN_DRAFTER_DEFER","XEN_DRAFTER_CUT","XEN_DRAFTER_TREE","XEN_DRAFTER_TREE_SEQS","XEN_DRAFTER_TREE_NOISE","XEN_STEP_ROWS","XEN_SEG_ROWS","XEN_DRAFT_DEPTHS","XEN_DRAFTER_WIDE","XEN_DRAFTER_INT4","XEN_DRAFTER_TREE_WIDE","XEN_DRAFT_VOCAB","XEN_DRAFT_HEAD","XEN_ADAPTIVE_DEPTH","XEN_UNEQUAL_SEGMENTS","XEN_LOOKUP","XEN_LOOKUP_DEEP","XEN_JUMP_FORWARD","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFILL_MERGE","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_TP_SPLIT","XEN_YARN_TIERS","XEN_W4_ITEMS","XEN_ATTN_SELECT","XEN_SELECT_HEADS","XEN_PREFILL_SELECT","XEN_DECODE_W4","XEN_DECODE_ATTN","XEN_PREFILL_ATTN","XEN_PREFILL_W4","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_PREFILL_SHORT","XEN_PREFILL_GEMM","XEN_PREFILL_GEMM_ROWS","XEN_PREFILL_A8_BODY","XEN_PREFILL_A8_KEEP","XEN_LM_HEAD","XEN_LM_HEAD_TILES","XEN_STEP_GRAPHS","XEN_TRAINED_QSA_DELTA_DIR","XEN_TRAINED_QSA_TILED_SCORE","XEN_TRAINED_QSA_POOL_FP16","XEN_TRAINED_QSA_TREE","XEN_QSA_XMX_SCORE","XEN_QSA_GATHER","XEN_QSA_RESIDENT_SNAPSHOTS","XEN_QSA_RESIDENT_FORK_COPY","XEN_QSA_RESIDENT_KEEP","XEN_QSA_TRACK_SHORT","XEN_TRAINED_QSA_DECODE_MIN_POS","XEN_TRAINED_QSA_PREFILL_XMX","XEN_TRAINED_QSA_PREFILL_MIN_POS","XEN_TRAINED_QSA_PREFILL_4SLOT_SINGLE_SEG","XEN_TRAINED_QSA_PREFILL_MERGED","XEN_PF_SUBTILE_SKIP","XEN_TRAINED_QSA_SHARE_SCRATCH","XEN_TRAINED_QSA_STREAM_PROJECTION","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_STEP_PARTS","XEN_TOP_P_CANDS","XEN_DEC_ATTN_ROWS","XEN_DEC_ATTN_GRF","XEN_VISION_PROFILE","XEN_MUSE_ANSWER_FALLBACK","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_KEEP_THINKING","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_QSA_TRIAL_ROUTE_LOG","XEN_QSA_PACK_CHECK","XEN_QSA_SCORE_CHECK","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS","XEN_LORA_ADAPTER"],
++"llama": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_STEP_ROWS","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_YARN_TIERS","XEN_W4_ITEMS","XEN_PREFILL_ATTN","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_LM_HEAD","XEN_STEP_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_STEP_PARTS","XEN_TOP_P_CANDS","XEN_DEC_ATTN_ROWS","XEN_DEC_ATTN_GRF","XEN_MUSE_ANSWER_FALLBACK","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_KEEP_THINKING","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS","XEN_LORA_ADAPTER"],
++"flint": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_DRAFTER","XEN_DRAFTER_MODEL","XEN_DRAFTER_DEFER","XEN_DRAFTER_CUT","XEN_STEP_ROWS","XEN_DRAFT_DEPTHS","XEN_ADAPTIVE_DEPTH","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_W4_ITEMS","XEN_PREFILL_ATTN","XEN_PREFILL_W4","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_GRAPHS","XEN_STEP_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_STEP_PARTS","XEN_TOP_P_CANDS","XEN_DEC_ATTN_ROWS","XEN_DEC_ATTN_GRF","XEN_MUSE_ANSWER_FALLBACK","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_KEEP_THINKING","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS"],
++"muse_glimmer": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_VISION","XEN_VISION_MAX_PIXELS","XEN_VISION_IMAGES","XEN_VISION_RAM_GIB","XEN_MEDIA_URLS","XEN_MEDIA_DOMAINS","XEN_VISION_FFMPEG","XEN_AUDIO","XEN_VIDEO_MAX_PIXELS","XEN_VIDEO_FPS","XEN_MEDIA_TIMEOUT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_DRAFTER","XEN_DRAFTER_MODEL","XEN_DRAFTER_DEFER","XEN_DRAFTER_CUT","XEN_DRAFTER_TREE","XEN_DRAFTER_TREE_SEQS","XEN_DRAFTER_TREE_NOISE","XEN_STEP_ROWS","XEN_SEG_ROWS","XEN_DRAFT_DEPTHS","XEN_DRAFTER_WIDE","XEN_DRAFTER_INT4","XEN_DRAFTER_TREE_WIDE","XEN_DRAFT_VOCAB","XEN_ADAPTIVE_DEPTH","XEN_UNEQUAL_SEGMENTS","XEN_LOOKUP","XEN_LOOKUP_DEEP","XEN_JUMP_FORWARD","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_YARN_TIERS","XEN_W4_ITEMS","XEN_DECODE_W4","XEN_DECODE_ATTN","XEN_PREFILL_ATTN","XEN_PREFILL_W4","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_PREFILL_SHORT","XEN_PREFILL_GEMM","XEN_PREFILL_GEMM_ROWS","XEN_PREFILL_A8_BODY","XEN_PREFILL_A8_KEEP","XEN_LM_HEAD","XEN_STEP_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_STEP_PARTS","XEN_TOP_P_CANDS","XEN_DEC_ATTN_ROWS","XEN_DEC_ATTN_GRF","XEN_VISION_PROFILE","XEN_MUSE_ANSWER_FALLBACK","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_KEEP_THINKING","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS","XEN_LORA_ADAPTER"],
++"nemochonk": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_HOT","XEN_RESERVE","XEN_DRAFTER","XEN_STEP_ROWS","XEN_DRAFT_DEPTHS","XEN_DRAFT_HEAD","XEN_MTP_DEPTH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_GDN_W4","XEN_WIRE","XEN_PREFILL_WIRE","XEN_LM_HEAD","XEN_LM_HEAD_TILES","XEN_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_STEP_PARTS","XEN_TOP_P_CANDS","XEN_DEC_ATTN_ROWS","XEN_DEC_ATTN_GRF","XEN_MUSE_ANSWER_FALLBACK","XEN_DRAFT_GRAPHS","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_KEEP_THINKING","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS"],
++"nemotron": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_DRAFTER","XEN_DRAFTER_MODEL","XEN_STEP_ROWS","XEN_DRAFT_DEPTHS","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_W4_ITEMS","XEN_PREFILL_ATTN","XEN_PREFILL_W4","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_LM_HEAD","XEN_STEP_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_STEP_PARTS","XEN_TOP_P_CANDS","XEN_DEC_ATTN_ROWS","XEN_DEC_ATTN_GRF","XEN_MUSE_ANSWER_FALLBACK","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_SWAP_RAM_GIB","XEN_SWAP_DIR","XEN_SWAP_DISK_GIB","XEN_SWAP_TURN_S","XEN_KEEP_THINKING","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS"]
+ }}
+diff --git a/tests/test_gqa_flint.cpp b/tests/test_gqa_flint.cpp
+index 047561d..1bd4355 100644
+--- a/tests/test_gqa_flint.cpp
++++ b/tests/test_gqa_flint.cpp
+@@ -533,6 +533,11 @@ void run_nemotron(Ctx &cx, k::QsaKv kv, int m, int pos0) {
+   };
+   const auto a = rows(0);
+   const std::string lab = "nemotron " + kn + ", " + std::to_string(m) + " prompt rows at " + std::to_string(pos0);
++  {  // the exact form's output bits, as a hash: a rework of the kernel that keeps the arithmetic must print the same lines
++    uint64_t h = 1469598103934665603ull;
++    for (const uint16_t v : a) h = (h ^ v) * 1099511628211ull;
++    std::printf("[HASH] %s: %016llx\n", lab.c_str(), static_cast<unsigned long long>(h));
++  }
+   check(cx, r, std::min(m, 40), pos0, a, lab, sc.y, sc.q, 2.0 / 128);
+   if (m > 8) {
+     const auto b = rows(4);
+diff --git a/tests/test_server.cpp b/tests/test_server.cpp
+index 8b73af4..77c0155 100644
+--- a/tests/test_server.cpp
++++ b/tests/test_server.cpp
+@@ -1143,7 +1143,7 @@ class FakeModel final : public core::StepModel {
+   void step(const std::vector<int> &slots, const int32_t *t) override {
+     step_hold.pass();
+     std::set<int> u(slots.begin(), slots.end());
+-    if (slots.empty() || slots.size() > 4 || u.size() != slots.size() || (pend_ && u.count(pend_slot_))) ++errors;
++    if (slots.empty() || slots.size() > static_cast<size_t>(std::max(4, rows_max)) || u.size() != slots.size() || (pend_ && u.count(pend_slot_))) ++errors;
+     for (const auto &mb : many_) errors += u.count(mb.slot) > 0;  // a step on a member of the pending call
+     many_pick_.clear();  // the head is the step's now
+     picks_.clear();
+@@ -7502,7 +7502,9 @@ void test_swap() {
+     }
+   expect(written > 0 && read > 0, "swap: the files were used (" + std::to_string(written >> 10) + " KiB written, " + std::to_string(read >> 10) + " read)");
+   {  // finished chats: six conversations on two slots, two rounds; the second round reads only what is new
+-    auto chats = [&](size_t ram, size_t disk) {
++    // rerender: the next turn does not hold the reply as it was generated (a thinking chat's template drops the thinking),
++    // so the parked state past the prompt continues nothing and the turn resumes from the prompt's mark
++    auto chats = [&](size_t ram, size_t disk, bool rerender = false) {
+       Out r;
+       FakeModel fm(2, 512, 16, V);
+       const Opt o{.slots = 2, .pages = 128, .depth = 3, .ram = ram, .disk = disk};
+@@ -7524,7 +7526,8 @@ void test_swap() {
+           r.ok = r.ok && c.wait(6 * round + i + 1, 30);
+           std::lock_guard<std::mutex> lk(c.mu);
+           auto &t = h[static_cast<size_t>(i)];
+-          t.insert(t.end(), c.toks[id].begin(), c.toks[id].end());
++          if (rerender) for (int k = 0; k < 5; ++k) t.push_back(8 + (i + 3 * k) % 5);
++          else t.insert(t.end(), c.toks[id].begin(), c.toks[id].end());
+           for (int k = 0; k < 20; ++k) t.push_back(1 + (i + k) % 7);
+         }
+       e.stop();
+@@ -7538,6 +7541,12 @@ void test_swap() {
+                std::to_string(off.st.prompt_tokens_computed) + ")");
+     expect(disk.st.prompt_tokens_computed < off.st.prompt_tokens_computed && disk.st.swap_read_bytes > 0,
+            "swap chats: also through files (" + std::to_string(disk.st.prompt_tokens_computed) + " tokens, " + std::to_string(disk.st.swap_read_bytes >> 10) + " KiB read)");
++    const Out roff = chats(0, 0, true), rram = chats(1 << 20, 0, true);
++    expect(roff.ok && rram.ok && rram.toks == roff.toks && rram.errors == 0, "swap chats, replies rendered again: the same replies");
++    expect(rram.st.swap_ins >= 4 && rram.st.prompt_tokens_computed + 600 < roff.st.prompt_tokens_computed,
++           "swap chats, replies rendered again: the second round comes back from the store (" + std::to_string(rram.st.swap_outs) + " out, " +
++               std::to_string(rram.st.swap_ins) + " back, " + std::to_string(rram.st.prompt_tokens_computed) + " tokens against " +
++               std::to_string(roff.st.prompt_tokens_computed) + ")");
+   }
+   {  // cancels of running and swapped requests
+     const Opt o{.ram = 2 * 4096, .disk = 1 << 20, .turn = 0, .us = 200};
+@@ -7598,6 +7607,48 @@ void test_swap() {
+   fs::remove_all(dir, ec);
+ }
+ 
++// A long prompt beside a stream of short ones: the fewest-tokens-left rule alone gives every call to the short prompts for
++// as long as one of them waits (seen on the card: a 165K read not done in 240 s beside five clients sending 6K prompts,
++// 35 s alone). A prompt passed over (BatchConfig::prefill_fair_s) takes the next call, so it ends long before the stream does.
++void test_prefill_fair() {
++  struct Order final : core::EventSink {
++    std::mutex mu;
++    std::condition_variable cv;
++    std::vector<uint64_t> done;
++    void on_events(const core::Event *e, size_t n) override {
++      std::lock_guard<std::mutex> lk(mu);
++      for (size_t i = 0; i < n; ++i)
++        if (e[i].finish != core::Finish::none) done.push_back(e[i].id);
++      cv.notify_all();
++    }
++  };
++  const int shorts = 300;
++  auto run = [&](double fair) {
++    FakeModel fm(4, 2048, 16, kVocab);
++    core::BatchConfig bc;
++    bc.eos_ids = {0};
++    bc.log_interval_s = 0;
++    bc.prefix_cache = false;
++    bc.prefill_fair_s = fair;
++    core::BatchEngine e(fm, bc);
++    Order o;
++    e.start(&o);
++    core::SamplingParams p;
++    p.temperature = 0, p.ignore_eos = true, p.max_tokens = 1;
++    e.submit(1, prompt_of(0, 640), p);
++    for (int i = 0; i < shorts; ++i) e.submit(static_cast<uint64_t>(10 + i), prompt_of(1 + i, 24), p);
++    std::unique_lock<std::mutex> lk(o.mu);
++    const bool ok = o.cv.wait_for(lk, std::chrono::seconds(60), [&] { return o.done.size() == static_cast<size_t>(shorts) + 1; });
++    const auto at = static_cast<int>(std::find(o.done.begin(), o.done.end(), uint64_t{1}) - o.done.begin());
++    lk.unlock();
++    e.stop();
++    return ok && fm.errors == 0 ? at : -1;  // how many short prompts ended before the long one
++  };
++  const int off = run(-1), on = run(0);
++  expect(off >= shorts - 3, "prefill order, fewest left only: the long prompt waits for the whole stream (" + std::to_string(off) + " of " + std::to_string(shorts) + " short ones first)");
++  expect(on >= 0 && on < shorts / 3, "prefill order, passed-over prompts go next: the long prompt ends inside the stream (" + std::to_string(on) + " of " + std::to_string(shorts) + " short ones first)");
++}
++
+ // the prefix cache. Sessions of turns (a turn's prompt = the previous prompt + its output + new
+ // tokens; or with the last tokens before the output re-rendered, like a chat template's generation prompt; or an edit that
+ // keeps two thirds) run through an engine with the cache and through one without: every output must be the same (the
+@@ -7959,7 +8010,7 @@ void test_prefix_cache() {
+     struct Out {
+       std::map<uint64_t, std::vector<int32_t>> toks;
+       core::Stats st;
+-      int errors = 0, forks = 0, rows = 0;
++      int errors = 0, forks = 0, rows = 0, snap = 0, kv = 0, strict = 0;
+       bool ok = false;
+     };
+     for (const Share &k : cases) {
+@@ -8014,7 +8065,7 @@ void test_prefix_cache() {
+         o.toks = c.toks;
+         o.toks.erase(99);
+         o.st = e.stats();
+-        o.errors = fm.errors;
++        o.errors = fm.errors, o.snap = fm.snap_errors, o.kv = fm.kv_misses, o.strict = fm.strict_errors;
+         o.forks = fm.forks;
+         for (const auto &l : fm.pf_log) o.rows += l.n;
+         o.rows -= rows0;
+@@ -8027,7 +8078,9 @@ void test_prefix_cache() {
+       // the common part every follower can continue: the document, cut at the alignment (a drafter needs the next token too)
+       const int cut = (600 - (k.depth > 0 ? 1 : 0)) / k.align * k.align;
+       expect(ref.ok && off.ok && on.ok && on.toks == ref.toks && off.toks == ref.toks && on.toks.size() == static_cast<size_t>(N), tag + "every output == the engine without the cache");
+-      expect(ref.errors == 0 && off.errors == 0 && on.errors == 0, tag + "no model misuse");
++      expect(ref.errors == 0 && off.errors == 0 && on.errors == 0,
++             tag + "no model misuse (" + std::to_string(ref.errors) + " / " + std::to_string(off.errors) + " / " + std::to_string(on.errors) + " without the cache / with it / sharing; of the last " +
++                 std::to_string(on.snap) + " snapshot, " + std::to_string(on.kv) + " pages, " + std::to_string(on.strict) + " drafter-row)");
+       expect(on.st.prefix_holds == static_cast<uint64_t>(N - 1) && on.forks == N - 1 && on.st.prefix_hits == static_cast<uint64_t>((N - 1) * cut) && on.rows == total - (N - 1) * cut,
+              tag + std::to_string(on.st.prefix_holds) + " requests waited and forked at " + std::to_string(cut) + ": " + std::to_string(on.rows) + " rows prefilled of " +
+                  std::to_string(total) + " (" + std::to_string(off.rows) + " with sharing off, " + std::to_string(ref.rows) + " without the cache)");
+@@ -9669,6 +9722,7 @@ int main() {
+   test_prefill_merge();
+   test_kv_pool();
+   test_swap();
++  test_prefill_fair();
+   test_kv_lend_park();
+   test_yarn_tiers();
+   test_prefix_cache();
