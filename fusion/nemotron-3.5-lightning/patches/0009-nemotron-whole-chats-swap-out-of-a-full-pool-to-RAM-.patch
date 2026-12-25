@@ -12,6 +12,8 @@ One B70, a pool of 448k tokens, 2 GiB of RAM, then a drive: six chats of 164k ta
 each alone and 48 of 48 planted codes, with 45 moves out and 37 back. A chat that must leave RAM before its file is
 written is dropped and read again. Swapped chats do not outlive the server.
 
+Also here: XEN_DEC_ATTN_ROWS=-1 is ignored for this head width. Its kernel refuses it, and the load ended on it.
+
 Co-Authored-By: Claude <claude@treggat.us>
 ---
  include/xenithium/arch/qwen35/model.hpp      |  16 ++

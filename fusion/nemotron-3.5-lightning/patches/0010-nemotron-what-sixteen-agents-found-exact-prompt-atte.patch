@@ -13,8 +13,8 @@ Subject: [PATCH] nemotron: what sixteen agents found (exact prompt attention,
 - XEN_KEEP_THINKING=1 keeps the thinking of earlier turns in the prompt when the request does not say. The model's
   template drops it before the last user message, so a user message in the middle of an agent's run changed the prompt
   from the brief on and the chat was read again: 0.4 s a step with the setting, 26.7 s without, at 117k tokens.
-- XEN_PF_LOG says why a request waits for its swapped chat. XEN_DEC_ATTN_ROWS=-1 is ignored for this head width (its
-  kernel refuses it, and the load ended). gqa-flint prints a hash of the exact prompt-attention output.
+- XEN_PF_LOG says why a request waits for its swapped chat. gqa-flint prints a hash of the exact prompt-attention
+  output.
 
 Co-Authored-By: Claude <claude@treggat.us>
 ---

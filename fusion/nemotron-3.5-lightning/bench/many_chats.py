@@ -1,4 +1,4 @@
-"""More long chats than slots. python bench/many_chats.py [chats] [lines]      default 6 chats of 5430 lines, about 128k tokens each
+"""Six long chats at once (this recipe has 16 slots, so each keeps one). python bench/many_chats.py [chats] [lines]      default 6 chats of 5430 lines, about 128k tokens each
 All at once, then a second message in each. A chat that lost its place would be read again: its second first word would take as long as the first. SEED=1 (2, ...) makes other text, so a second run is fresh again."""
 import os
 import random

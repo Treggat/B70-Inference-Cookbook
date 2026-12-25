@@ -1,4 +1,4 @@
-"""Decode speed, one chat and several at once. python bench/speed.py      about 2 minutes on Fusion
+"""Decode speed, one chat and several at once. python bench/speed.py      about 3 minutes on Fusion
 t/s = tokens written / (last token - first token), thinking off unless EFFORT says otherwise. Each kind: one greedy run and three sampled ones, after a warm-up.
 At once: 2, 3 and 4 different prompts, 500 tokens each, three rounds; t/s of all together."""
 import json

@@ -1,0 +1,211 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Treggat <taggert2222@gmail.com>
+Date: Thu, 24 Dec 2026 19:45:52 -0700
+Subject: [PATCH] nemotron: tool calls are read by their tokens (the tags are
+ not flagged special)
+
+A file that quotes tool calls was cut: of 24 requests for a guide to the model's own tool call format, 5 files arrived
+whole, 10 calls lost their content and 8 replies held a stray call. The Nemotron chat format has had the marked parser
+since patch 4, but the server never used it. It takes the four tags as control tokens only when the vocabulary flags
+them special, and Nemotron's tokenizer.json lists <think>, </think>, <tool_call> and </tool_call> as added tokens with
+"special": false. So the plain parser read the reply as text, and a quoted </function> or <function=...> ended or
+opened a call.
+
+The model does tell them apart: a real call has the two tokens, and a tag it quotes is spelled out. A format can now
+say its unflagged tags are control tokens (ChatFormat::unflagged_tags_are_control, true for Nemotron only), and the
+marked parser's detokenizer marks those four.
+
+One B70, the same 24 requests: 21 files whole, none with a stray call. Of the other three, one reply ran to its token
+limit, one left the closing line out, and in one the model wrote the real end token inside its quote. Speed and
+perplexity are unchanged.
+
+Test (server): a scripted reply whose file quotes another tool's XML and a whole call. Before: 2 calls, the content
+lost. After: 1 call, the file whole, plain and streamed.
+
+Co-Authored-By: Claude <claude@treggat.us>
+---
+ include/xenithium/text/chat.hpp |  4 ++
+ src/server/server.cpp           | 13 ++++--
+ src/text/chat/formats.cpp       |  5 ++-
+ tests/test_server.cpp           | 77 +++++++++++++++++++++++++++++++++
+ 4 files changed, 95 insertions(+), 4 deletions(-)
+
+diff --git a/include/xenithium/text/chat.hpp b/include/xenithium/text/chat.hpp
+index 0cd48a7..87e2781 100644
+--- a/include/xenithium/text/chat.hpp
++++ b/include/xenithium/text/chat.hpp
+@@ -137,6 +137,10 @@ class ChatFormat {
+     (void)thinking, (void)tools;
+     return nullptr;
+   }
++  // Whether the four tags count as control tokens when the vocabulary has each as one token it does not flag special.
++  // Nemotron's tokenizer.json lists them with "special": false, and the model still writes the token for a real tag only:
++  // a tag it quotes is spelled out. False: only tokens flagged special are read as control tokens.
++  virtual bool unflagged_tags_are_control() const { return false; }
+   // The parser of a request whose answer has to follow a format the client asked for (response_format, guided_*, or
+   // forced = tool_choice named / required: the answer is the call as JSON); null: the usual parser does. The content is
+   // the constrained text alone then: what else the model writes for the user to see (Muse's commentary) is reasoning.
+diff --git a/src/server/server.cpp b/src/server/server.cpp
+index d579c74..e04ab22 100644
+--- a/src/server/server.cpp
++++ b/src/server/server.cpp
+@@ -802,8 +802,13 @@ struct Server::Impl final : core::EventSink {
+                           "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]"})
+       if (const int32_t id = tok.token_id(m); id >= 0 && tok.is_special(id)) parser_markup.push_back(id);
+     tags_are_tokens = true;
+-    for (const char* m : {"<think>", "</think>", "<tool_call>", "</tool_call>"})
+-      if (const int32_t id = tok.token_id(m); id < 0 || !tok.is_special(id)) tags_are_tokens = false;
++    const bool unflagged = chat_fmt && chat_fmt->unflagged_tags_are_control();
++    marked_markup = parser_markup;
++    for (const char* m : {"<think>", "</think>", "<tool_call>", "</tool_call>"}) {
++      const int32_t id = tok.token_id(m);
++      if (id < 0 || !(tok.is_special(id) || unflagged)) tags_are_tokens = false;
++      else if (std::find(marked_markup.begin(), marked_markup.end(), id) == marked_markup.end()) marked_markup.push_back(id);
++    }
+     im_start = tok.token_id("<|im_start|>");
+     if (im_start < 0) im_start = tok.token_id("<|assistant|>");  // role-marker templates (flint): the generation prompt's header
+     if (im_start < 0) im_start = tok.token_id("<|start|>");      // Muse's native message header (the generation prompt starts one)
+@@ -816,8 +821,9 @@ struct Server::Impl final : core::EventSink {
+   std::unique_ptr<GrammarChecker> checker;  // made with xvocab; null: cfg.grammar_check is empty
+   int32_t think_end = -1, think_begin = -1;
+   text::HeaderGate gate;  // Muse: no </think>, a thinking chat's format starts at the answer's header; else empty
+-  bool tags_are_tokens = false;  // the four tags of the qwen formats are special tokens (Qwen4)
++  bool tags_are_tokens = false;  // the four tags of the qwen formats are control tokens: special (Qwen4), or the format says so (Nemotron)
+   std::vector<int32_t> parser_markup;  // special tokens a chat output parser reads as text (Detokenizer::keep_special)
++  std::vector<int32_t> marked_markup;  // parser_markup and the four tags: what a marked parser's detokenizer marks
+   int32_t im_start = -1;  // a chat prompt's last message header (<|im_start|>, flint: <|assistant|>) = the prefix cache's mark
+   core::Histogram prepare_hist;  // loop thread only
+ 
+@@ -3202,6 +3208,7 @@ struct Server::Impl final : core::EventSink {
+         if (!plain && !no_tool_parse)
+           if (auto marked = chat_fmt->marked_parser(thinking, !forced && tools_on ? &gp->tools : nullptr)) {
+             ch->parser = std::move(marked);
++            ch->detok.keep_special(marked_markup);
+             ch->detok.mark_special(text::kControlMark);
+           }
+       }
+diff --git a/src/text/chat/formats.cpp b/src/text/chat/formats.cpp
+index e9387e5..0c35177 100644
+--- a/src/text/chat/formats.cpp
++++ b/src/text/chat/formats.cpp
+@@ -855,7 +855,8 @@ class MistralV15Chat final : public text::ChatFormat {
+ };
+ 
+ // Nemotron 3.5: ChatML with <think> and Qwen's XML tool calls, all four tags single tokens, so calls are read by the tokens (as
+-// Qwen4's: what the model quotes cannot open or end one). Its prompts come from the checkpoint's own template (JinjaChat).
++// Qwen4's: what the model quotes cannot open or end one). Its vocabulary does not flag the four special, so the format says
++// they are control tokens all the same. Its prompts come from the checkpoint's own template (JinjaChat).
+ class NemotronChat final : public text::ChatFormat {
+   static constexpr Qwen3ParserOptions kParser{.args = ToolArgs::qwen4_detector};
+ 
+@@ -880,6 +881,7 @@ class NemotronChat final : public text::ChatFormat {
+   std::unique_ptr<text::OutputParser> marked_parser(bool thinking, const Value *tools) const override {
+     return make_qwen4_parser(thinking, tools && !tools->is_null() ? tools : nullptr);
+   }
++  bool unflagged_tags_are_control() const override { return true; }
+   std::unique_ptr<text::OutputParser> parser_no_tool_calls(bool thinking) const override {
+     return make_qwen3_parser(thinking, false, nullptr, {.raw_content = true, .args = ToolArgs::qwen4_detector});
+   }
+@@ -970,6 +972,7 @@ class JinjaChat final : public text::ChatFormat {
+   std::unique_ptr<text::OutputParser> parser(bool thinking, bool tools) const override { return base_->parser(thinking, tools); }
+   std::unique_ptr<text::OutputParser> parser(bool thinking, const Value *tools) const override { return base_->parser(thinking, tools); }
+   std::unique_ptr<text::OutputParser> marked_parser(bool thinking, const Value *tools) const override { return base_->marked_parser(thinking, tools); }
++  bool unflagged_tags_are_control() const override { return base_->unflagged_tags_are_control(); }
+   std::unique_ptr<text::OutputParser> format_parser(bool thinking, const Value *tools, bool forced) const override {
+     return base_->format_parser(thinking, tools, forced);
+   }
+diff --git a/tests/test_server.cpp b/tests/test_server.cpp
+index 77c0155..1f7f88b 100644
+--- a/tests/test_server.cpp
++++ b/tests/test_server.cpp
+@@ -6228,6 +6228,82 @@ void test_chat_special_markup() {
+   });
+ }
+ 
++// Nemotron: the four tags are single tokens its vocabulary does not flag special. A real call is written with the tokens
++// and a quoted one spelled out, so a file that quotes a whole call, its end tag included, arrives whole.
++void test_nemotron_quoted_call() {
++  const std::string tokdir = write_tokenizer_dir(false);
++  text::Tokenizer tok;
++  std::string err, note;
++  const bool loaded = tok.load(tokdir, err);
++  std::filesystem::remove_all(tokdir);
++  if (!loaded) return;
++  const auto chat = text::open_chat_format("nemotron", "", std::string(XENITHIUM_SOURCE_DIR) + "/tests/data/nemotron_chat_template.jinja", &note);
++  expect(chat != nullptr, "server: nemotron with its template: " + note);
++  if (!chat) return;
++  const std::string quoted = "```xml\n<function name=\"get_user_info\">\n  <parameter name=\"user_id\">\n    12345\n  </parameter>\n</function>\n```\n\n"
++                             "<tool_call>\n<function=w>\n<parameter=path>\nb.md\n</parameter>\n</function>\n</tool_call>";
++  const std::string head = "\n<function=w>\n<parameter=path>\na.md\n</parameter>\n<parameter=content>\nExample:\n";
++  const std::string tail = "\nEND OF GUIDE\n</parameter>\n</function>\n";
++  core::StubConfig sc;
++  sc.model.name = "test-model";
++  sc.model.max_model_len = 32768;
++  sc.script = {tok.token_id("<tool_call>")};
++  for (const int32_t t : tok.encode(head)) sc.script.push_back(t);
++  for (const char c : quoted) sc.script.push_back(static_cast<unsigned char>(c));  // spelled out: the vocabulary's first 256 ids are the bytes
++  for (const int32_t t : tok.encode(tail)) sc.script.push_back(t);
++  sc.script.push_back(tok.token_id("</tool_call>"));
++  sc.script.push_back(tok.token_id("<|im_end|>"));
++  sc.eos_ids = {tok.token_id("<|im_end|>")};
++  sc.step_ms = 1;
++  sc.tokens_per_step = 3;
++  sc.slots = 2;
++  core::StubEngine stub(sc);
++  RecEngine rec(stub);
++  Running r;
++  start_server(r, rec, tok, chat.get());
++  const std::string body = "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":400,\"chat_template_kwargs\":{\"enable_thinking\":false},"
++                           "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"w\",\"parameters\":{\"type\":\"object\","
++                           "\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}}}}}]";
++  auto calls_of = [](const json::Value &m, std::string &content) {
++    const json::Value *tc = m.get_array("tool_calls");
++    int n = 0;
++    for (const auto &c : tc ? tc->arr : std::vector<json::Value>{}) {
++      const json::Value *fn = c.get_object("function");
++      const std::string *args = fn ? fn->get_string("arguments") : nullptr;
++      json::Value a;
++      if (args && json::parse(*args, a) && n++ == 0)
++        if (const std::string *x = a.get_string("content")) content = *x;
++    }
++    return n;
++  };
++  int status = 0;
++  const auto v = post(r.base + "/v1/chat/completions", body + "}", &status);
++  const json::Value *c = v.get_array("choices");
++  const json::Value *m = c && !c->arr.empty() ? c->arr[0].get_object("message") : nullptr;
++  std::string content;
++  const int n = m ? calls_of(*m, content) : -1;
++  expect(status == 200 && n == 1 && content == "Example:\n" + quoted + "\nEND OF GUIDE",
++         "server: nemotron: a file that quotes a whole call arrives whole, one call (status " + std::to_string(status) + ", " + std::to_string(n) +
++             " calls, content \"" + content + "\")");
++  const auto res = xenithium::http::request("POST", r.base + "/v1/chat/completions", body + ",\"stream\":true}", 30);
++  bool done = false;
++  std::string args;
++  int starts = 0;
++  for (const auto &e : sse(res.body, done))
++    if (const json::Value *ch = e.get_array("choices"); ch && !ch->arr.empty())
++      if (const json::Value *d = ch->arr[0].get_object("delta"))
++        if (const json::Value *tc = d->get_array("tool_calls"))
++          for (const auto &t : tc->arr)
++            if (const json::Value *fn = t.get_object("function")) {
++              if (fn->get_string("name")) ++starts;
++              if (const std::string *x = fn->get_string("arguments")) args += *x;
++            }
++  json::Value a;
++  const std::string *sc_content = json::parse(args, a) ? a.get_string("content") : nullptr;
++  expect(starts == 1 && sc_content && *sc_content == "Example:\n" + quoted + "\nEND OF GUIDE",
++         "server: nemotron: the same streamed (" + std::to_string(starts) + " calls, arguments " + args + ")");
++}
++
+ // --thinking: a chat request that chooses neither enable_thinking nor reasoning_effort (absent or null) gets the
+ // launch's default; one that chooses either keeps its own choice, so on qwen4 an effort never meets a conflicting
+ // default. Each case's prompt equals the prompt of a request that states the expected choice itself.
+@@ -9751,6 +9827,7 @@ int main() {
+   test_messages_cache_share(dir);
+   test_chat_tool_recovery(dir);
+   test_chat_special_markup();
++  test_nemotron_quoted_call();
+   test_thinking_default();
+   test_steering(dir);
+   test_cached_usage(dir);

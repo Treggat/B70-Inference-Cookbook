@@ -6,8 +6,8 @@ Subject: [PATCH] nemotron: faster sampling, prompts on the whole card, expert
 
 - sampler: top_p over the whole vocabulary in bulk, 1.5 ms -> 0.16 ms a chat and token. Shared code: every model that
   samples with top_p alone gains. The same tokens except at the cut's edge (under 1e-6 of the mass).
-- mamba2: the prompt recurrence ran on 8 of 32 cores (a barrier pins a work-group to one core); now on all, 32 items a
-  group.
+- mamba2: the prompt recurrence ran on 8 of 32 cores (a barrier pins a work-group to one core); now on all: independent
+  items, no work-group.
 - moe_relu and w4_sym: a prompt's expert rows are copied side by side and read as 2D blocks, two column tiles at once.
 - what a review of the port found: among it, a row that is not a number kept its expert ids out of range and reset the
   card for every chat (moe-relu has the test).

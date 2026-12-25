@@ -13,7 +13,8 @@ Arc Pro B70 (32 GB)**, at 10 concurrent streams with a 400k window, a 2.7M-token
 - **A 400k window and KV offload to a drive** on vLLM main: a 217k context comes back from the drive in 2.9 s
   instead of being read again in 71 to 76 s.
 
-We serve it as the model behind our coding agents on the second card of a two-B70 box. It replaced
+It was the model behind our coding agents, on the second card of a two-B70 box, until 2026-12-24, when
+[Fusion](../../fusion/nemotron-3.5-lightning/README.md) took over; the recipe works as written. It had replaced
 [gpt-oss-20b](../gpt-oss-20b/README.md) there after a same-day bake-off on 2026-10-26. From 2026-10-27 to 2026-12-12 it
 ran on vLLM 0.32.0 with 16 streams and a 131k window. On 2026-12-13 we moved it to vLLM main with 10 streams and a
 400k window, because agent sessions kept compacting at 131k and rarely finished once they did.
@@ -28,7 +29,7 @@ This page covers:
 
 ## Results
 
-### The config we run (vLLM main, 10 streams, 400k)
+### The config we ran last (vLLM main, 10 streams, 400k)
 
 vLLM main at `0b77a0f7`, one B70, fp8 KV cache, MTP-3 with the int4 head, fp8 lm_head, prefix caching, KV offload on,
 2026-12-13. Single runs. Every number and its raw file is in

@@ -10,10 +10,11 @@ Drafts with the model's own MTP layer in the runtime's drafter class (arch/qwen3
   host reads the full row only where the tiles do not settle the cut. 3.9 ms -> 0.56 ms for a 30-row step; 12 of 12
   seeded texts equal with it on and off.
 - the drafter's first pass writes every row's KV but runs its expert block and head for one row a chat.
-- guessed rows attend in 2-row groups on the large register file: 155-249 t/s behind 133k tokens, 62-98 before. The
-  same bits.
+- guessed rows attend in 2-row groups on the large register file: about two and a half times the speed behind 133k
+  tokens (62-98 t/s before). The same bits.
 - lookup drafting is off for this model. A draft vocabulary exists and is off: fewer guesses were accepted with it.
-- four diagnostics in the settings catalog.
+- four diagnostics in the settings catalog. XEN_DEC_PROFILE prints a decode step's launch times. The memory plan caps
+  an auto pool at the kernels' index limit, as the load does.
 
 One B70: 265-282 / 548-568 / 772-791 t/s for 1 / 4 / 10 chats; 75-80% of guesses accepted on code at temperature 0.7.
 

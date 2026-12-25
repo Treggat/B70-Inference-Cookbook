@@ -12,10 +12,11 @@ arch, in parts that are each tested alone. Nothing serves it yet.
 - load: compressed-tensors symmetric int4 in groups of 64 (W4Layout::ct64), the layout of the public W4A16 checkpoint.
 - kernels/linear_attention/mamba2: the Mamba-2 mixer for decode rows and for prompts. Row by row, so the state is the
   same bits wherever a prompt is cut.
-- kernels/moe/moe_relu: the gateless expert block (squared ReLU, 512 experts, 22 picked, a shared expert), 1 to 32 rows
+- kernels/moe/moe_relu: the gateless expert block (squared ReLU, 128 experts, 6 picked, a shared expert), 1 to 32 rows
   and more, rows grouped by expert.
 - text: the tokenizer's split and the chat format. No C++ template: the checkpoint's own Jinja template is rendered.
-  Thinking and Qwen's XML tool calls are read by their tokens.
+  Thinking and Qwen's XML tool calls get a parser that reads them by their tokens (the server uses it from patch 11 on).
+  A "truncation" entry in tokenizer.json is now ignored for every model, not refused: transformers never applies it.
 
 Tests: nemotron, dense-layout, mamba2 (card), moe-relu (card), tokenizer (4,085 golden cases), chat (1,908).
 

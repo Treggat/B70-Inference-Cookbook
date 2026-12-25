@@ -4,10 +4,8 @@
  "date": "2026-12-24",
  "runs": 24,
  "count": {
-  "whole": 5,
-  "without its last line": 6,
-  "lost": 5,
-  "lost, stray": 5,
-  "without its last line, stray": 3
+  "whole": 21,
+  "without its last line": 2,
+  "lost": 1
  }
 }

@@ -1,6 +1,6 @@
 """A fresh long prompt with planted codes. python bench/long_prompt.py [lines ...]      default 4770 and 14550 lines, about 123k and 381k tokens
 Prints how long the first word took and how many codes came back. SEED=1 (2, ...) makes another text of the same length, so a second run is
-fresh again. The first long prompt after a server starts can be slower: run it twice."""
+fresh again. The first long prompt after a server starts can be slower: run it twice, the second time with another SEED."""
 import os
 import random
 import sys
