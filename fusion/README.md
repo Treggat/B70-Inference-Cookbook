@@ -38,6 +38,12 @@ For Muse Glimmer 1.5, which Xenithium itself supports (the work of [munikor](htt
 | [**Qwen4-35B-A3B**](qwen4-35b-a3b/README.md) | Alibaba Qwen4-35B-A3B, image input on | AutoRound W4A16 (int4 g128), fp8 n-gram table | chats of up to 500,032 tokens and four slots on a shared pool of 850,816; chats that do not fit together take turns through 7 GiB of RAM; and a [results sheet](qwen4-35b-a3b/README.md#results-sheet) against our best vLLM setup | 399-423 t/s one stream on code, 180-186 behind 28.6k of context, 448 across 4 |
 | [**Muse Glimmer 1.5 30B**](muse-glimmer-1.5-30b/README.md) | Meta Muse Glimmer 1.5 30B (dense), image input on | GPTQ W4A16 (int4 g128) | thinking with JSON formats and forced tools; eight remembered chats of up to 524,288 tokens on a shared pool of about 1.26M; a [results sheet](muse-glimmer-1.5-30b/README.md#results-sheet), the vLLM side still to come | 180 t/s one stream on code, 55-59 behind 25.9k of context, 188 across 4 |
 
+## Measured, no recipe
+
+| model | what we have | speed on one B70 |
+|---|---|---|
+| [**Nemotron 3.5 Lightning**](nemotron-3.5-lightning.md) | notes on our own port of NVIDIA's Nemotron 3.5 Lightning 30B-A3B, which Xenithium does not run: speed, graded questions, honesty tests and sixteen-agent runs beside the [vLLM recipe](../vllm/nemotron-3.5-lightning/README.md), and what the agent runs taught us. The port is not published | 258-274 t/s one stream, 786-816 across 10, on short chats |
+
 ## Choose it when
 
 - you run Qwen4-35B-A3B or Muse Glimmer 1.5 on one B70
