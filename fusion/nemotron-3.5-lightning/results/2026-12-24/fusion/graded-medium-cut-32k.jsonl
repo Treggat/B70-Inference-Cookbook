@@ -1,0 +1,12 @@
+{"id": "gsm8k:184", "task": "gsm8k", "correct": false, "finish": "stop", "completion_tokens": 2855, "secs": 35.0, "loop": null}
+{"id": "gsm8k:1176", "task": "gsm8k", "correct": true, "finish": "stop", "completion_tokens": 17076, "secs": 176.0, "loop": null}
+{"id": "gsm8k:494", "task": "gsm8k", "correct": false, "finish": "stop", "completion_tokens": 4407, "secs": 55.5, "loop": null}
+{"id": "math500:test/counting_and_probability/731.json", "task": "math500", "correct": false, "finish": "stop", "completion_tokens": 13511, "secs": 154.1, "loop": null}
+{"id": "math500:test/number_theory/417.json", "task": "math500", "correct": true, "finish": "stop", "completion_tokens": 4452, "secs": 53.4, "loop": null}
+{"id": "math500:test/precalculus/1199.json", "task": "math500", "correct": false, "finish": "stop", "completion_tokens": 4329, "secs": 55.3, "loop": null}
+{"id": "math500:test/intermediate_algebra/1462.json", "task": "math500", "correct": true, "finish": "stop", "completion_tokens": 4836, "secs": 54.6, "loop": null}
+{"id": "math500:test/precalculus/902.json", "task": "math500", "correct": false, "finish": "stop", "completion_tokens": 4676, "secs": 58.2, "loop": null}
+{"id": "math500:test/intermediate_algebra/1350.json", "task": "math500", "correct": true, "finish": "stop", "completion_tokens": 5436, "secs": 66.2, "loop": null}
+{"id": "math500:test/geometry/434.json", "task": "math500", "correct": false, "finish": "length", "completion_tokens": 32000, "secs": 202.2, "loop": null}
+{"id": "math500:test/algebra/661.json", "task": "math500", "correct": false, "finish": "stop", "completion_tokens": 4244, "secs": 49.2, "loop": null}
+{"id": "mmlu:10562", "task": "mmlu", "correct": false, "finish": "stop", "completion_tokens": 4910, "secs": 50.3, "loop": null}

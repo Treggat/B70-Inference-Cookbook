@@ -1,0 +1,769 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Treggat <taggert2222@gmail.com>
+Date: Tue, 22 Dec 2026 23:53:19 -0700
+Subject: [PATCH] muse_glimmer: formats start at the answer, quoted tool calls
+ stay whole
+
+With thinking on, response_format / guided_* and tool_choice named or required came back empty: Muse has no </think>, so
+the constraint held from the first token and the JSON landed in the reasoning. It now waits for the header of the answer
+(to=user, or for a forced call any recipient but self and commentary): text/header_gate.hpp, around either constraint.
+The reply parser of such a request keeps commentary out of the content (ChatFormat::format_parser).
+
+A call whose value quotes ATEM markup was cut at the first quoted end tag. A message addressed to a tool is now read
+whole, at its end, and its own tags are told from quoted ones by where they stand (message_calls).
+
+On one B70, thinking low, temperature 1: 48 of 48 format requests right (schema, json_object, named, required, auto
+tool; plain and streamed); 24 of 24 files that quote a tool call whole, 0 of 24 before.
+Host tests: header-gate (new), chat, server, settings, launch pass.
+
+Co-Authored-By: Claude <claude@treggat.us>
+---
+ include/xenithium/text/chat.hpp        |   7 ++
+ include/xenithium/text/header_gate.hpp |  34 ++++++
+ src/CMakeLists.txt                     |   2 +-
+ src/server/server.cpp                  |  15 ++-
+ src/text/chat/chat_internal.hpp        |   7 +-
+ src/text/chat/formats.cpp              |   9 ++
+ src/text/chat/parser_muse.cpp          | 156 +++++++++++++++++++++++--
+ src/text/header_gate.cpp               |  90 ++++++++++++++
+ tests/CMakeLists.txt                   |   1 +
+ tests/test_chat.cpp                    |  68 +++++++++++
+ tests/test_header_gate.cpp             | 114 ++++++++++++++++++
+ 11 files changed, 489 insertions(+), 14 deletions(-)
+ create mode 100644 include/xenithium/text/header_gate.hpp
+ create mode 100644 src/text/header_gate.cpp
+ create mode 100644 tests/test_header_gate.cpp
+
+diff --git a/include/xenithium/text/chat.hpp b/include/xenithium/text/chat.hpp
+index b63daad..e8b5876 100644
+--- a/include/xenithium/text/chat.hpp
++++ b/include/xenithium/text/chat.hpp
+@@ -125,6 +125,13 @@ class ChatFormat {
+   virtual std::unique_ptr<OutputParser> parser(bool thinking, const json::Value *tools) const {
+     return parser(thinking, tools != nullptr);
+   }
++  // The parser of a request whose answer has to follow a format the client asked for (response_format, guided_*, or
++  // forced = tool_choice named / required: the answer is the call as JSON); null: the usual parser does. The content is
++  // the constrained text alone then: what else the model writes for the user to see (Muse's commentary) is reasoning.
++  virtual std::unique_ptr<OutputParser> format_parser(bool thinking, const json::Value *tools, bool forced) const {
++    (void)thinking, (void)tools, (void)forced;
++    return nullptr;
++  }
+   // tool_choice "none" with tools: the tools are still rendered; calls in the output are
+   // dropped (never returned) and the text around them is content, not stripped.
+   virtual std::unique_ptr<OutputParser> parser_no_tool_calls(bool thinking) const { return parser(thinking, false); }
+diff --git a/include/xenithium/text/header_gate.hpp b/include/xenithium/text/header_gate.hpp
+new file mode 100644
+index 0000000..ce4ea53
+--- /dev/null
++++ b/include/xenithium/text/header_gate.hpp
+@@ -0,0 +1,34 @@
++// Xenithium · a constraint that starts at a message header instead of at one token.
++//
++// Muse Glimmer has no </think>: its reply is messages, each "<|start|>assistant to=RECIPIENT<|message|>BODY<|eom|>", the
++// reasoning to=self, the answer to=user. Structured output has to begin with the answer's body, so the compiled
++// constraint is wrapped: every token is free until the answer's header is written, then the constraint decides.
++#pragma once
++
++#include <cstdint>
++#include <functional>
++#include <memory>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "xenithium/core/engine.hpp"
++
++namespace xenithium::text {
++
++struct HeaderGate {
++  int32_t message = -1;            // <|message|>: ends a header; -1 = the vocabulary has none (no gate)
++  std::vector<int32_t> boundary;   // <|start|>, <|eom|>, <|eot|>: a new header begins after one
++  std::function<void(int32_t, std::string &)> piece;  // appends a token's text; must outlive the constraints
++  // tool_choice named / required: the answer is the call itself, which the model addresses to the tool. Any recipient
++  // but its own notes (self, commentary) opens the constrained part then, not only the user.
++  bool any_recipient = false;
++};
++
++// Does this header (the text before <|message|>) open the answer?
++[[nodiscard]] bool header_opens_answer(std::string_view header, bool any_recipient);
++
++// `spec` (compiled to start at once), held back until the answer's header.
++std::shared_ptr<const core::ConstraintSpec> gate_constraint(std::shared_ptr<const core::ConstraintSpec> spec, HeaderGate gate);
++
++}  // namespace xenithium::text
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 59aec50..be0f9e3 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -40,7 +40,7 @@ xenithium_host(xenithium_settings)
+ target_link_libraries(xenithium_settings PUBLIC xenithium_util)
+ 
+ add_library(xenithium_text STATIC
+-  text/tokenizer.cpp text/unicode.cpp text/json_constraint.cpp text/xgrammar_constraint.cpp text/jinja.cpp text/chat_registry.cpp
++  text/tokenizer.cpp text/unicode.cpp text/json_constraint.cpp text/header_gate.cpp text/xgrammar_constraint.cpp text/jinja.cpp text/chat_registry.cpp
+   text/chat/request.cpp text/chat/template_qwen38.cpp text/chat/template_nanbeige.cpp text/chat/template_flint.cpp text/chat/template_qwen4.cpp
+   text/chat/parse_args.cpp text/chat/parser_qwen3.cpp text/chat/parser_glm47.cpp text/chat/parser_muse.cpp text/chat/formats.cpp)
+ xenithium_host(xenithium_text)
+diff --git a/src/server/server.cpp b/src/server/server.cpp
+index af50380..52a5403 100644
+--- a/src/server/server.cpp
++++ b/src/server/server.cpp
+@@ -48,6 +48,7 @@
+ #include "xenithium/server/request_timings.hpp"
+ #include "xenithium/server/responses.hpp"
+ #include "xenithium/server/spec_cache.hpp"
++#include "xenithium/text/header_gate.hpp"
+ #include "xenithium/text/json_constraint.hpp"
+ #include "xenithium/text/xgrammar_constraint.hpp"
+ #include "xenithium/util/env.hpp"
+@@ -784,6 +785,10 @@ struct Server::Impl final : core::EventSink {
+       // Never infer an answer from prose in a framed self message.
+       for (const char* m : {"<|start|>", "<|message|>", "<|eom|>", "<|eot|>"})
+         if (const int32_t id = tok.token_id(m); id >= 0 && tok.is_special(id)) parser_markup.push_back(id);
++      gate.message = tok.token_id("<|message|>");
++      for (const char* m : {"<|start|>", "<|eom|>", "<|eot|>"})
++        if (const int32_t id = tok.token_id(m); id >= 0) gate.boundary.push_back(id);
++      gate.piece = [this](int32_t id, std::string& out) { tok.decode_piece(id, out, false); };
+       muse_answer_fallback = tok.token_id("<|message|>") < 0 && util::env_unless_zero("XEN_MUSE_ANSWER_FALLBACK");
+     }
+     if (!cfg.media) cfg.limits.max_body_bytes = std::min(cfg.limits.max_body_bytes, kTextOnlyBodyBytes);
+@@ -806,6 +811,7 @@ struct Server::Impl final : core::EventSink {
+   SpecCache specs;  // the compiled constraints by kind, start and source
+   std::unique_ptr<GrammarChecker> checker;  // made with xvocab; null: cfg.grammar_check is empty
+   int32_t think_end = -1, think_begin = -1;
++  text::HeaderGate gate;  // Muse: no </think>, a thinking chat's format starts at the answer's header; else empty
+   std::vector<int32_t> parser_markup;  // special tokens a chat output parser reads as text (Detokenizer::keep_special)
+   int32_t im_start = -1;  // a chat prompt's last message header (<|im_start|>, flint: <|assistant|>) = the prefix cache's mark
+   core::Histogram prepare_hist;  // loop thread only
+@@ -2894,7 +2900,7 @@ struct Server::Impl final : core::EventSink {
+             break;
+           }
+     }
+-    if (constrained) {  // a thinking chat is constrained after its reasoning ends (</think>)
++    if (constrained) {  // a thinking chat is constrained after its reasoning ends (</think>; Muse: the answer's header)
+       const int32_t after = chat && thinking ? think_end : -1;
+       auto refuse = [&](const SpecCache::Result& c, const std::string& param) {
+         ApiError e{c.busy ? 503 : 400, "structured output: " + c.err, c.busy ? "ServiceUnavailableError" : "BadRequestError", param};
+@@ -2929,6 +2935,11 @@ struct Server::Impl final : core::EventSink {
+         sp.constraint = c.spec;
+         if (!sp.constraint) return refuse(c, raw_choice ? "guided_choice" : "response_format");
+       }
++      if (sp.constraint && !sp.constraint_optional && chat && thinking && after < 0 && gate.message >= 0) {
++        text::HeaderGate g = gate;
++        g.any_recipient = p.forced != 0;
++        sp.constraint = text::gate_constraint(sp.constraint, std::move(g));
++      }
+     }
+     bool& echo = p.echo;
+     bool& token_ids = p.token_ids;
+@@ -3072,6 +3083,8 @@ struct Server::Impl final : core::EventSink {
+         ch->parser = forced ? chat_fmt->parser(thinking, nullptr)
+                      : no_tool_parse ? chat_fmt->parser_no_tool_calls(thinking)
+                                      : chat_fmt->parser(thinking, tools_on ? &gp->tools : nullptr);
++        if (sp.constraint && !sp.constraint_optional && !no_tool_parse)
++          if (auto f = chat_fmt->format_parser(thinking, tools_on ? &gp->tools : nullptr, forced != 0)) ch->parser = std::move(f);
+         ch->detok.keep_special(parser_markup);  // the parser reads the markup as text
+       }
+       ch->echo_text = p.prompt_text;
+diff --git a/src/text/chat/chat_internal.hpp b/src/text/chat/chat_internal.hpp
+index 5c32109..e95f9b1 100644
+--- a/src/text/chat/chat_internal.hpp
++++ b/src/text/chat/chat_internal.hpp
+@@ -227,7 +227,12 @@ struct Qwen3ParserOptions {
+ // The qwen3 reasoning parser + the qwen3_xml tool parser (qwen38, qwen35, llama, qwen4).
+ std::unique_ptr<text::OutputParser> make_qwen3_parser(bool thinking, bool tools, const Value *schemas, const Qwen3ParserOptions &o = {});
+ // Muse Glimmer: the qwen3 parser behind a translator for the checkpoint's native <atem:function_calls> markup.
+-std::unique_ptr<text::OutputParser> make_muse_parser(bool thinking, bool tools, const Value *schemas);
++// answer_only: a client's output format, so commentary is reasoning; forced: the answer is a call as JSON, whoever it is addressed to.
++struct MuseParserOptions {
++  bool answer_only = false;
++  bool forced = false;
++};
++std::unique_ptr<text::OutputParser> make_muse_parser(bool thinking, bool tools, const Value *schemas, const MuseParserOptions &o = {});
+ // The GLM-4.7 reasoning + tool-call parsers (flint). suppress: tool_choice "none".
+ std::unique_ptr<text::OutputParser> make_glm47_parser(bool thinking, bool tools, const Value *schemas, bool suppress = false);
+ 
+diff --git a/src/text/chat/formats.cpp b/src/text/chat/formats.cpp
+index 71f78dc..4c7b2ef 100644
+--- a/src/text/chat/formats.cpp
++++ b/src/text/chat/formats.cpp
+@@ -471,6 +471,12 @@ class Qwen3Chat final : public text::ChatFormat {
+                                               : make_qwen3_parser(thinking, have, have ? tools : nullptr);
+   }
+ 
++  std::unique_ptr<text::OutputParser> format_parser(bool thinking, const Value *tools, bool forced) const override {
++    if (tpl_ != ChatTemplate::muse_glimmer) return nullptr;
++    const bool have = !forced && tools && !tools->is_null();
++    return make_muse_parser(thinking, have, have ? tools : nullptr, {.answer_only = true, .forced = forced});
++  }
++
+  private:
+   ChatTemplate tpl_;
+ };
+@@ -924,6 +930,9 @@ class JinjaChat final : public text::ChatFormat {
+   bool effort_levels() const override { return base_->effort_levels(); }
+   std::unique_ptr<text::OutputParser> parser(bool thinking, bool tools) const override { return base_->parser(thinking, tools); }
+   std::unique_ptr<text::OutputParser> parser(bool thinking, const Value *tools) const override { return base_->parser(thinking, tools); }
++  std::unique_ptr<text::OutputParser> format_parser(bool thinking, const Value *tools, bool forced) const override {
++    return base_->format_parser(thinking, tools, forced);
++  }
+   std::unique_ptr<text::OutputParser> parser_no_tool_calls(bool thinking) const override { return base_->parser_no_tool_calls(thinking); }
+   void finish_content(std::string &content, bool tool_markup) const override { base_->finish_content(content, tool_markup); }
+   bool exclude_tools_on_none() const override { return base_->exclude_tools_on_none(); }
+diff --git a/src/text/chat/parser_muse.cpp b/src/text/chat/parser_muse.cpp
+index b298370..24ddb71 100644
+--- a/src/text/chat/parser_muse.cpp
++++ b/src/text/chat/parser_muse.cpp
+@@ -10,6 +10,10 @@
+ // for the existing schema typing and indexed tool deltas.
+ #include "chat_internal.hpp"
+ 
++#include <algorithm>
++#include <string>
++#include <vector>
++
+ namespace xenithium::text::chat::detail {
+ 
+ namespace {
+@@ -35,7 +39,118 @@ std::string name_attr(std::string_view tag) {
+   return std::string(tag.substr(i, end - i));
+ }
+ 
+-// One `<atem:invoke ...>...</atem:invoke>` block -> qwen3_xml for the inner parser.
++bool is_space(char c) { return c == ' ' || c == '\n' || c == '\t' || c == '\r'; }
++
++constexpr std::string_view kMasked = "\xEF\xB7\x90";  // U+FDD0, not a character: no text holds it
++
++// A value for the inner parser: its '<' masked, so nothing in it (quoted qwen3 or ATEM markup) reads as a tag there.
++void append_masked(std::string &out, std::string_view value) {
++  for (const char c : value)
++    if (c == '<') out += kMasked;
++    else out += c;
++}
++void unmask(std::string &s) {
++  for (size_t i = s.find(kMasked); i != npos; i = s.find(kMasked, i + 1)) s.replace(i, kMasked.size(), "<");
++}
++
++const Value *function_of(const Value *tools, std::string_view name) {
++  if (!tools || !tools->is_array()) return nullptr;
++  for (const auto &t : tools->arr) {
++    const Value *fn = t.is_object() ? t.get_object("function") : nullptr;
++    const std::string *n = fn ? fn->get_string("name") : nullptr;
++    if (n && *n == name) return fn;
++  }
++  return nullptr;
++}
++
++// The calls of one whole message addressed to a tool -> qwen3_xml. ATEM tags are ordinary text, and a value may quote
++// calls (a file about tool calls), so a tag is the call's own by where it stands: the message ends with the last call's
++// closing tags; before that, a value ends where a parameter not yet given or another call to an offered tool follows,
++// unless it stands in a quoted "<atem:function_calls>" that is still open. A quote the value never closes would hide the
++// call's own next parameter: then the last one after it that the tool has.
++std::vector<std::string> message_calls(std::string_view body, const Value *tools) {
++  std::vector<std::string> calls;
++  while (!body.empty() && is_space(body.back())) body.remove_suffix(1);
++  std::string_view tail = body;  // the message without its wrapper's end: "</atem:invoke>" is last then
++  if (tail.ends_with(kCallsClose)) {
++    tail.remove_suffix(kCallsClose.size());
++    while (!tail.empty() && is_space(tail.back())) tail.remove_suffix(1);
++  }
++  size_t at = tail.find(kInvokeOpen);
++  while (at != npos) {
++    size_t gt = tail.find('>', at);
++    if (gt == npos) return calls;
++    const std::string name = name_attr(tail.substr(at, gt - at + 1));
++    if (name.empty()) return calls;
++    const Value *fn = function_of(tools, name), *ps = fn ? fn->get_object("parameters") : nullptr, *props = ps ? ps->get_object("properties") : nullptr;
++    std::string xml = "<tool_call><function=" + name + ">";
++    std::vector<std::string> given;
++    at = skip_space(tail, gt + 1);
++    size_t after = npos;  // the next call, once this one is read
++    bool whole = false;
++    if (starts_with(tail.substr(at), kInvokeClose)) {  // no parameters
++      const size_t o = skip_space(tail, at + kInvokeClose.size());
++      whole = true, after = starts_with(tail.substr(std::min(o, tail.size())), kInvokeOpen) ? o : npos;
++    }
++    while (!whole && starts_with(tail.substr(at), kParamOpen)) {
++      gt = tail.find('>', at);
++      if (gt == npos) return calls;
++      given.push_back(name_attr(tail.substr(at, gt - at + 1)));
++      const size_t value = gt + 1;
++      size_t end = npos, next = npos, late_end = npos, late_next = npos, last = npos;
++      bool quote = false, closed = false;  // closed: the call ends with this value
++      for (size_t p = tail.find("<", value); p != npos; p = tail.find("<", p + 1)) {
++        const std::string_view s = tail.substr(p);
++        if (starts_with(s, kCallsOpen)) {
++          quote = true, late_end = late_next = npos;
++        } else if (starts_with(s, kCallsClose)) {
++          quote = false;
++        } else if (starts_with(s, kParamClose)) {
++          const size_t o = skip_space(tail, p + kParamClose.size());
++          const std::string_view r = tail.substr(std::min(o, tail.size()));
++          if (starts_with(r, kInvokeClose)) {
++            last = p;
++            const size_t e = skip_space(tail, o + kInvokeClose.size());
++            if (e >= tail.size()) {  // the end of the message
++              if (quote && late_end != npos) break;
++              end = p, next = npos, closed = true;
++              break;
++            }
++            if (quote || !starts_with(tail.substr(e), kInvokeOpen)) continue;
++            const size_t g = tail.find('>', e);
++            if (g == npos || !function_of(tools, name_attr(tail.substr(e, g - e + 1)))) continue;
++            end = p, next = e, closed = true;
++            break;
++          }
++          if (!starts_with(r, kParamOpen)) continue;
++          const size_t g = tail.find('>', o);
++          if (g == npos) continue;
++          const std::string key = name_attr(tail.substr(o, g - o + 1));
++          if (key.empty() || std::find(given.begin(), given.end(), key) != given.end()) continue;
++          if (!quote) {
++            end = p, next = o;
++            break;
++          }
++          if (props && props->get(key)) late_end = p, late_next = o;
++        }
++      }
++      if (end == npos && late_end != npos) end = late_end, next = late_next;
++      if (end == npos && last != npos) end = last, closed = true;  // text after the closing tags: the last ones there are
++      if (end == npos) return calls;                               // unfinished
++      xml += "<parameter=" + given.back() + ">";
++      append_masked(xml, tail.substr(value, end - value));
++      xml += "</parameter>";
++      if (closed) whole = true, after = next;
++      else at = next;
++    }
++    if (!whole) return calls;
++    calls.push_back(xml + "</function></tool_call>");
++    at = after;
++  }
++  return calls;
++}
++
++// One `<atem:invoke ...>...</atem:invoke>` block -> qwen3_xml for the inner parser (a reply without message markers).
+ std::string to_qwen_xml(std::string_view block) {
+   const size_t open_end = block.find('>');
+   if (open_end == npos) return {};
+@@ -55,7 +170,7 @@ std::string to_qwen_xml(std::string_view block) {
+     out += "<parameter=";
+     out += key;
+     out += '>';
+-    out.append(block.substr(pgt + 1, pe - pgt - 1));
++    append_masked(out, block.substr(pgt + 1, pe - pgt - 1));
+     out += "</parameter>";
+     pos = pe + kParamClose.size();
+   }
+@@ -72,21 +187,26 @@ constexpr Literal kMuseMarkers[] = {
+ 
+ class MuseParser final : public text::OutputParser {
+  public:
+-  MuseParser(bool thinking, bool tools, const Value *schemas)
+-      : thinking_(thinking), tools_(tools), inner_(make_qwen3_parser(thinking, tools, schemas)) {}
++  MuseParser(bool thinking, bool tools, const Value *schemas, const MuseParserOptions &o)
++      : o_(o), thinking_(thinking), tools_(tools), schemas_(schemas), inner_(make_qwen3_parser(thinking, tools, schemas)) {}
+ 
+   void feed(std::string_view text, std::vector<text::Delta> &out) override {
++    const size_t from = out.size();
+     lexer_.feed(text, [&](Lit k, std::string_view t) { consume(k, t, out); });
++    restore(out, from);
+   }
+ 
+   void finish(std::vector<text::Delta> &out) override {
++    const size_t from = out.size();
+     lexer_.finish([&](Lit k, std::string_view t) { consume(k, t, out); });
+     // Do not flush a recipient cut off by the token limit as answer text.
+     const auto h = py_strip(header_);
+     if (channel_ == Channel::initial && !starts_with(h, "to=") && !starts_with(h, "assistant to="))
+       inner_->feed(header_, out);
+     if (channel_ == Channel::legacy && !buf_.empty()) inner_->feed(buf_, out);
++    if (channel_ == Channel::tool) tool_message(out);
+     inner_->finish(out);
++    restore(out, from);
+   }
+ 
+   int tool_calls() const override { return inner_->tool_calls(); }
+@@ -102,11 +222,13 @@ class MuseParser final : public text::OutputParser {
+         std::string_view h = py_strip(header_);
+         if (starts_with(h, "assistant ")) h.remove_prefix(10);
+         if (h == "to=self") channel_ = Channel::self;
+-        else if (h == "to=user" || h == "to=commentary") channel_ = Channel::visible;
++        else if (h == "to=commentary") channel_ = o_.answer_only ? Channel::self : Channel::visible;
++        else if (h == "to=user" || (o_.forced && starts_with(h, "to="))) channel_ = Channel::visible;
+         else if (starts_with(h, "to=") && tools_) channel_ = Channel::tool;
+         else channel_ = Channel::ignore;
+         first_ = true;
+       } else {
++        if (channel_ == Channel::tool) tool_message(out);
+         channel_ = Channel::header;
+       }
+       header_.clear();
+@@ -139,11 +261,20 @@ class MuseParser final : public text::OutputParser {
+       return;
+     }
+     buf_.append(t);
+-    drain(out);
++    if (channel_ != Channel::tool) drain(out);  // a tool's message is read whole, at its end: only that tells its own tags from quoted ones
++  }
++
++  // The masked values as they were (message_calls). At the way out: the inner parser may hold a call back until later text.
++  static void restore(std::vector<text::Delta> &out, size_t from) {
++    for (size_t i = from; i < out.size(); ++i) unmask(out[i].text);
++  }
++
++  void tool_message(std::vector<text::Delta> &out) {
++    for (const std::string &xml : message_calls(buf_, schemas_)) inner_->feed(xml, out);
++    buf_.clear();
+   }
+ 
+-  // Only complete invocations are meaningful in a tool channel. In particular,
+-  // the whitespace between ATEM tags must not end up in reasoning or content.
++  // Text outside invocations: only a reply without message markers shows it.
+   void plain(std::string_view s, std::vector<text::Delta> &out) {
+     if (channel_ == Channel::legacy) inner_->feed(s, out);
+   }
+@@ -194,7 +325,10 @@ class MuseParser final : public text::OutputParser {
+ 
+   Lexer lexer_{kMuseMarkers};
+   Channel channel_ = Channel::initial;
+-  bool thinking_, tools_, first_ = true, seen_self_ = false, seen_visible_ = false;
++  MuseParserOptions o_;
++  bool thinking_, tools_;
++  const Value *schemas_;
++  bool first_ = true, seen_self_ = false, seen_visible_ = false;
+   std::string header_;
+   std::unique_ptr<text::OutputParser> inner_;
+   std::string buf_;
+@@ -202,8 +336,8 @@ class MuseParser final : public text::OutputParser {
+ 
+ }  // namespace
+ 
+-std::unique_ptr<text::OutputParser> make_muse_parser(bool thinking, bool tools, const Value *schemas) {
+-  return std::make_unique<MuseParser>(thinking, tools, schemas);
++std::unique_ptr<text::OutputParser> make_muse_parser(bool thinking, bool tools, const Value *schemas, const MuseParserOptions &o) {
++  return std::make_unique<MuseParser>(thinking, tools, schemas, o);
+ }
+ 
+ }  // namespace xenithium::text::chat::detail
+diff --git a/src/text/header_gate.cpp b/src/text/header_gate.cpp
+new file mode 100644
+index 0000000..21a2c69
+--- /dev/null
++++ b/src/text/header_gate.cpp
+@@ -0,0 +1,90 @@
++// Xenithium · a constraint that starts at a message header (header_gate.hpp).
++#include "xenithium/text/header_gate.hpp"
++
++#include <algorithm>
++#include <utility>
++
++namespace xenithium::text {
++
++namespace {
++
++constexpr size_t kMaxHeader = 256;  // bytes: a longer "header" is a body without its marker, and opens nothing
++
++class Gated final : public core::TokenConstraint {
++ public:
++  Gated(std::shared_ptr<const HeaderGate> g, std::unique_ptr<core::TokenConstraint> inner) : g_(std::move(g)), inner_(std::move(inner)) {}
++
++  const uint64_t *allowed() override { return open_ ? inner_->allowed() : nullptr; }
++  void accept(int32_t token) override { open_ ? inner_->accept(token) : wait(token); }
++  bool try_accept(int32_t token) override {
++    if (open_) return inner_->try_accept(token);
++    wait(token);
++    return true;
++  }
++  // While it waits, a step that holds any <|message|> is walked token by token: only the walk tells whose header it ends.
++  int32_t waiting_for() const override { return open_ ? inner_->waiting_for() : g_->message; }
++  bool starts_at(int32_t token) const override { return open_ ? inner_->starts_at(token) : token == g_->message; }
++  bool failed() const override { return inner_->failed(); }
++  void forced(std::vector<int32_t> &out, int max) override {
++    out.clear();
++    if (open_) inner_->forced(out, max);
++  }
++  std::unique_ptr<core::TokenConstraint> clone() const override {
++    auto in = inner_->clone();
++    if (!in) return nullptr;
++    auto c = std::make_unique<Gated>(g_, std::move(in));
++    c->header_ = header_, c->body_ = body_, c->open_ = open_;
++    return c;
++  }
++
++ private:
++  void wait(int32_t token) {
++    if (token == g_->message) {
++      open_ = !body_ && header_opens_answer(header_, g_->any_recipient);
++      body_ = true;
++      header_.clear();
++    } else if (std::ranges::find(g_->boundary, token) != g_->boundary.end()) {
++      body_ = false;
++      header_.clear();
++    } else if (!body_ && header_.size() <= kMaxHeader) {
++      g_->piece(token, header_);
++    }
++  }
++
++  std::shared_ptr<const HeaderGate> g_;
++  std::unique_ptr<core::TokenConstraint> inner_;
++  std::string header_;          // the text since the last boundary (the prompt ends inside the first header)
++  bool body_ = false;           // inside a message that is not the answer
++  bool open_ = false;
++};
++
++class GatedSpec final : public core::ConstraintSpec {
++ public:
++  GatedSpec(std::shared_ptr<const core::ConstraintSpec> s, HeaderGate g) : s_(std::move(s)), g_(std::make_shared<const HeaderGate>(std::move(g))) {}
++  std::unique_ptr<core::TokenConstraint> start() const override { return std::make_unique<Gated>(g_, s_->start()); }
++
++ private:
++  std::shared_ptr<const core::ConstraintSpec> s_;  // the constraints read it: held for as long as this spec is
++  std::shared_ptr<const HeaderGate> g_;
++};
++
++}  // namespace
++
++bool header_opens_answer(std::string_view h, bool any_recipient) {
++  if (h.size() > kMaxHeader) return false;
++  const auto strip = [&] {
++    while (!h.empty() && (h.front() == ' ' || h.front() == '\n' || h.front() == '\t')) h.remove_prefix(1);
++    while (!h.empty() && (h.back() == ' ' || h.back() == '\n' || h.back() == '\t')) h.remove_suffix(1);
++  };
++  strip();
++  if (h.starts_with("assistant")) h.remove_prefix(9), strip();
++  if (h == "to=user") return true;
++  return any_recipient && h.starts_with("to=") && h.size() > 3 && h != "to=self" && h != "to=commentary";
++}
++
++std::shared_ptr<const core::ConstraintSpec> gate_constraint(std::shared_ptr<const core::ConstraintSpec> spec, HeaderGate gate) {
++  if (!spec || gate.message < 0) return spec;
++  return std::make_shared<GatedSpec>(std::move(spec), std::move(gate));
++}
++
++}  // namespace xenithium::text
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 9c24b12..996ff8e 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -25,6 +25,7 @@ xenithium_test(eval LIBS xenithium_eval Threads::Threads)
+ xenithium_test(tokenizer LIBS xenithium_text)
+ target_compile_definitions(xenithium-test-tokenizer PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # tests/data goldens
+ xenithium_test(chat LIBS xenithium_text)
++xenithium_test(header-gate LIBS xenithium_text)  # Muse: structured output starts at the answer's header, not in the reasoning
+ target_compile_definitions(xenithium-test-chat PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # tests/data goldens
+ xenithium_test(jinja LIBS xenithium_text)
+ target_compile_definitions(xenithium-test-jinja PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+diff --git a/tests/test_chat.cpp b/tests/test_chat.cpp
+index 8c45345..388aa05 100644
+--- a/tests/test_chat.cpp
++++ b/tests/test_chat.cpp
+@@ -287,6 +287,48 @@ void muse_cases() {
+   recovery_case(*fmt, "muse/continued", true, nullptr, plan + "<|start|>assistant" + plan + answer,
+                 want_of("Check.\nCheck.", "Done.", {}));
+ 
++  // calls whose values quote calls: the file arrives as it was written
++  json::Value files;
++  check(json::parse(R"([{"type":"function","function":{"name":"write_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}}}}},
++                        {"type":"function","function":{"name":"now","parameters":{"type":"object","properties":{}}}}])", files), "Muse file tools");
++  const auto param = [](const std::string &k, const std::string &v) { return "<atem:parameter name=\"" + k + "\">" + v + "</atem:parameter>\n"; };
++  const auto invoke = [](const std::string &n, const std::string &ps) { return "<atem:invoke name=\"" + n + "\">\n" + ps + "</atem:invoke>\n"; };
++  const auto calls_of = [](const std::string &in) { return "<atem:function_calls>\n" + in + "</atem:function_calls>"; };
++  const auto to_tool = [&](const std::string &n, const std::string &in) { return "<|start|>assistant to=" + n + "<|message|>" + calls_of(in); };
++  const auto args_of = [](const std::vector<std::pair<std::string, std::string>> &kv) {
++    json::Value o = json::Value::object();
++    for (const auto &[k, v] : kv) o.set(k, json::Value::string(v));
++    return json::dump(o, json::Style::python);
++  };
++  const std::string quoted = calls_of(invoke("write_file", param("path", "example.txt") + param("content", "Hello")));
++  const std::string two = calls_of(invoke("write_file", param("path", "a")) + invoke("write_file", param("path", "b")));
++  const std::vector<std::pair<const char *, std::string>> docs = {
++      {"whole example", "# Guide\n\n" + quoted + "\n\nEND OF GUIDE"},
++      {"tags in prose", "Wrap it in `<atem:function_calls>`, one `<atem:invoke name=\"x\">`, close with `</atem:parameter>` and `</atem:invoke>`. END"},
++      {"prose and example", "Wrapped in `<atem:function_calls>` blocks.\n" + quoted + "\nEND"},
++      {"two calls quoted", two + "\nEND"},
++      {"ends on the example", "Example:\n" + quoted},
++      {"other formats", "<tool_call><function=f><parameter=a>1</parameter></function></tool_call> <think> </think> END"},
++      {"html", "<p>a &lt; b</p>\n<br/>"},
++      {"looks closed", "</atem:parameter>\n</atem:invoke>\nEND"},
++  };
++  for (const auto &[what, text] : docs) {
++    recovery_case(*fmt, std::string("muse/quoted last: ") + what, true, &files, plan + to_tool("write_file", invoke("write_file", param("path", "g.md") + param("content", text))),
++                  want_of("Check.", "", {{"write_file", args_of({{"path", "g.md"}, {"content", text}})}}));
++    if (std::string(what) != "looks closed")
++      recovery_case(*fmt, std::string("muse/quoted first: ") + what, true, &files,
++                    plan + to_tool("write_file", invoke("write_file", param("content", text) + param("path", "g.md"))) + "<|eom|>" + to_tool("now", invoke("now", "")),
++                    want_of("Check.", "", {{"write_file", args_of({{"content", text}, {"path", "g.md"}})}, {"now", "{}"}}));
++  }
++  recovery_case(*fmt, "muse/two calls in one message", true, &files,
++                plan + to_tool("write_file", invoke("write_file", param("path", "a") + param("content", quoted)) + invoke("write_file", param("path", "b") + param("content", "2"))),
++                want_of("Check.", "", {{"write_file", args_of({{"path", "a"}, {"content", quoted}})}, {"write_file", args_of({{"path", "b"}, {"content", "2"}})}}));
++  recovery_case(*fmt, "muse/no wrapper end", true, &files, plan + "<|start|>assistant to=write_file<|message|>" + invoke("write_file", param("path", "a") + param("content", "1")),
++                want_of("Check.", "", {{"write_file", args_of({{"path", "a"}, {"content", "1"}})}}));
++  recovery_case(*fmt, "muse/cut inside a quoted call", true, &files,
++                plan + "<|start|>assistant to=write_file<|message|><atem:function_calls>\n<atem:invoke name=\"write_file\">\n" + param("path", "a") + "<atem:parameter name=\"content\">See " + quoted.substr(0, quoted.find("Hello")),
++                want_of("Check.", "", {}));
++
+   auto parser = fmt->parser(true, &tools);
+   std::vector<text::Delta> d;
+   parser->feed(" to=self<|mess", d);
+@@ -294,6 +336,31 @@ void muse_cases() {
+   parser->feed("age|>Plan<|eom|><|start|>assistant to=user<|message|>Hello", d);
+   check(d.size() == 2 && d[0].kind == text::Delta::reasoning && d[0].text == "Plan" &&
+         d[1].kind == text::Delta::content && d[1].text == "Hello", "Muse streams both bodies before finish");
++
++  // a client's output format: the content is the answer alone, whole and byte by byte
++  const std::string note = "<|start|>assistant to=commentary<|message|>Working.<|eom|>";
++  const auto format = [&](bool thinking, const json::Value *t, bool forced, const std::string &text, const std::string &reasoning, const std::string &content, int calls,
++                          const char *what) {
++    for (const size_t step : {text.size(), size_t{1}}) {
++      auto p = fmt->format_parser(thinking, t, forced);
++      if (!check(p != nullptr, "Muse has a format parser")) return;
++      std::vector<text::Delta> out;
++      for (size_t i = 0; i < text.size(); i += step) p->feed(std::string_view(text).substr(i, step), out);
++      p->finish(out);
++      std::string r, c;
++      for (const auto &x : out) (x.kind == text::Delta::reasoning ? r : c) += x.kind == text::Delta::reasoning || x.kind == text::Delta::content ? x.text : "";
++      check(r == reasoning && c == content && p->tool_calls() == calls, std::string("Muse format: ") + what + (step == 1 ? " (byte by byte)" : ""));
++    }
++  };
++  const std::string json_answer = R"({"a": "to=self"})";
++  format(true, nullptr, false, plan + "<|start|>assistant to=user<|message|>" + json_answer + "<|eot|>", "Check.", json_answer, 0, "reasoning, then the answer");
++  format(true, nullptr, false, plan + note + "<|start|>assistant to=user<|message|>" + json_answer, "Check.\nWorking.", json_answer, 0, "commentary stays out of the answer");
++  format(false, nullptr, false, json_answer, "", json_answer, 0, "thinking off: the answer has no header");
++  format(true, &tools, false, plan + shell, "Check.", "", 1, "a tool call is still a call");
++  format(true, &tools, true, plan + "<|start|>assistant to=shell<|message|>" + R"({"cmd": "ls"})" + "<|eom|>", "Check.", R"({"cmd": "ls"})", 0, "a forced call addressed to its tool");
++  format(true, &tools, true, plan + "<|start|>assistant to=user<|message|>" + R"({"cmd": "ls"})", "Check.", R"({"cmd": "ls"})", 0, "a forced call addressed to the user");
++  auto qwen = text::open_chat_format("qwen35");
++  check(!qwen || !qwen->format_parser(true, nullptr, false), "other formats keep their parser");
+ }
+ 
+ void recovery_cases(const text::ChatFormat &fmt) {
+@@ -660,6 +727,7 @@ int main(int argc, char **argv) {
+           << "{% for message in messages %}{% for part in message.content %}{{ part.type }};{% endfor %}{% endfor %}";
+       std::string note, out, err;
+       auto f = text::open_chat_format("muse_glimmer", dir, "jinja", &note);
++      check(f && f->format_parser(true, nullptr, true) != nullptr, "Muse behind its own template keeps its format parser");
+       json::Value msgs;
+       json::parse(R"([{"role":"tool","tool_call_id":"test","content":[{"type":"text","text":"a"},{"type":"image_url","image_url":{"url":"a"}},{"type":"text","text":"b"},{"type":"image_url","image_url":{"url":"b"}}]}])", msgs);
+       text::ChatOptions opt;
+diff --git a/tests/test_header_gate.cpp b/tests/test_header_gate.cpp
+new file mode 100644
+index 0000000..b55726a
+--- /dev/null
++++ b/tests/test_header_gate.cpp
+@@ -0,0 +1,114 @@
++// A constraint held back until the answer's message header (Muse Glimmer): the reasoning is free, the answer is not; the
++// state is followed over drafts (try_accept) and copies as the engine does.
++#include <cstdint>
++#include <cstdio>
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "xenithium/text/header_gate.hpp"
++
++using namespace xenithium;
++
++namespace {
++
++int failures = 0;
++void expect(bool ok, const std::string &what) {
++  std::printf("[%s] %s\n", ok ? "PASS" : "FAIL", what.c_str());
++  failures += !ok;
++}
++
++// A small vocabulary: one token per piece.
++const std::vector<std::string> kPieces = {"<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "assistant", " to=", "self", "user", "commentary", "shell", "x", "{", "}", " to=us", "er", "\n"};
++int32_t id(const std::string &p) {
++  for (size_t i = 0; i < kPieces.size(); ++i)
++    if (kPieces[i] == p) return static_cast<int32_t>(i);
++  return -1;
++}
++
++// "{" then "}": nothing else.
++class Braces final : public core::TokenConstraint {
++ public:
++  const uint64_t *allowed() override {
++    mask_ = at_ < 2 ? uint64_t{1} << (at_ == 0 ? id("{") : id("}")) : uint64_t{1} << id("<|eot|>");
++    return &mask_;
++  }
++  void accept(int32_t t) override { failed_ |= !core::mask_allows(allowed(), t), ++at_; }
++  bool failed() const override { return failed_; }
++  void forced(std::vector<int32_t> &out, int) override { out = {id("{"), id("}")}; }
++  std::unique_ptr<core::TokenConstraint> clone() const override { return std::make_unique<Braces>(*this); }
++
++ private:
++  int at_ = 0;
++  bool failed_ = false;
++  uint64_t mask_ = 0;
++};
++class BracesSpec final : public core::ConstraintSpec {
++ public:
++  std::unique_ptr<core::TokenConstraint> start() const override { return std::make_unique<Braces>(); }
++};
++
++text::HeaderGate gate(bool any = false) {
++  return {.message = id("<|message|>"), .boundary = {id("<|start|>"), id("<|eom|>"), id("<|eot|>")}, .piece = [](int32_t t, std::string &o) { o += kPieces[static_cast<size_t>(t)]; }, .any_recipient = any};
++}
++using Seq = std::vector<std::string>;
++
++// Is it constraining after these tokens? Fed by accept, by try_accept, and through a copy taken at every point.
++bool open_after(const Seq &s, bool any, const std::string &what) {
++  const auto spec = text::gate_constraint(std::make_shared<BracesSpec>(), gate(any));
++  auto a = spec->start(), b = spec->start(), c = spec->start();
++  for (const auto &p : s) {
++    a->accept(id(p));
++    expect(b->try_accept(id(p)), what + ": a free token passes the walk");
++    c = c->clone();
++    c->accept(id(p));
++  }
++  const bool open = a->allowed() != nullptr;
++  std::vector<int32_t> f;
++  a->forced(f, 8);
++  expect((b->allowed() != nullptr) == open && (c->allowed() != nullptr) == open && (a->waiting_for() < 0) == open && f.empty() == !open, what + ": every way of feeding it agrees");
++  expect(open ? !a->starts_at(id("<|message|>")) : a->starts_at(id("<|message|>")) && !a->starts_at(id("x")), what + ": what the engine watches for");
++  return open;
++}
++
++}  // namespace
++
++int main() {
++  const Seq self = {" to=", "self", "<|message|>", "x", "{"}, end = {"<|eom|>", "<|start|>", "assistant"};
++  const auto cat = [](std::initializer_list<Seq> l) {
++    Seq o;
++    for (const auto &s : l) o.insert(o.end(), s.begin(), s.end());
++    return o;
++  };
++  const Seq user = {" to=", "user", "<|message|>"}, note = {" to=", "commentary", "<|message|>", "x"}, shell = {" to=", "shell", "<|message|>"};
++  expect(!open_after({}, false, "start"), "nothing written: free");
++  expect(!open_after(self, false, "reasoning"), "the reasoning is free");
++  expect(!open_after(cat({self, end}), false, "between"), "between two messages: free");
++  expect(open_after(user, false, "answer at once"), "an answer without reasoning is constrained");
++  expect(open_after(cat({self, end, user}), false, "answer"), "the answer after the reasoning is constrained");
++  expect(open_after(cat({self, end, {" to=us", "er", "<|message|>"}}), false, "split"), "the header in other tokens is the same header");
++  expect(open_after(cat({self, end, {" to=", "user", "\n", "<|message|>"}}), false, "space"), "white space around the recipient");
++  expect(!open_after(cat({self, end, note}), false, "commentary"), "commentary is free");
++  expect(open_after(cat({self, end, note, end, self, end, user}), false, "long"), "reasoning, commentary, reasoning, then the answer");
++  expect(!open_after(cat({{" to=", "self", "<|message|>"}, {" to=", "user"}}), false, "quoted"), "a header quoted in the reasoning opens nothing");
++  expect(!open_after(cat({self, end, shell}), false, "tool"), "a tool call is not the answer");
++  expect(open_after(cat({self, end, shell}), true, "forced tool"), "a forced call: the tool's message is constrained");
++  expect(!open_after(cat({self, end, note}), true, "forced, commentary") && !open_after(self, true, "forced, reasoning"), "a forced call: reasoning and commentary stay free");
++  {
++    const auto spec = text::gate_constraint(std::make_shared<BracesSpec>(), gate());
++    auto k = spec->start();
++    for (const auto &p : user) k->accept(id(p));
++    auto copy = k->clone();
++    expect(!k->try_accept(id("x")) && k->try_accept(id("{")) && k->try_accept(id("}")) && !k->failed(), "the answer follows the format");
++    copy->accept(id("x"));
++    expect(copy->failed() && !k->failed(), "a copy goes its own way");
++  }
++  {
++    auto g = gate();
++    g.message = -1;
++    const std::shared_ptr<const core::ConstraintSpec> s = std::make_shared<BracesSpec>();
++    expect(text::gate_constraint(s, g) == s && !text::gate_constraint(nullptr, gate()), "no message token: the constraint as it is");
++  }
++  std::printf("header-gate: %d failed\n", failures);
++  return failures ? 1 : 0;
++}

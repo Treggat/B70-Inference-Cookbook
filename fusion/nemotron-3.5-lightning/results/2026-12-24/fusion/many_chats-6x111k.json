@@ -1,0 +1,56 @@
+{
+ "model": "nemotron",
+ "effort": "none",
+ "date": "2026-12-24",
+ "chats": [
+  {
+   "tokens": 110741,
+   "code": true,
+   "first_word": 151.7,
+   "again_code": true,
+   "again_first_word": 1.3,
+   "again_cached": 110592
+  },
+  {
+   "tokens": 110723,
+   "code": true,
+   "first_word": 151.3,
+   "again_code": true,
+   "again_first_word": 1.7,
+   "again_cached": 110592
+  },
+  {
+   "tokens": 110735,
+   "code": true,
+   "first_word": 151.5,
+   "again_code": true,
+   "again_first_word": 0.6,
+   "again_cached": 110592
+  },
+  {
+   "tokens": 110750,
+   "code": true,
+   "first_word": 142.9,
+   "again_code": true,
+   "again_first_word": 1.1,
+   "again_cached": 110592
+  },
+  {
+   "tokens": 110677,
+   "code": true,
+   "first_word": 151.0,
+   "again_code": true,
+   "again_first_word": 0.3,
+   "again_cached": 110592
+  },
+  {
+   "tokens": 110762,
+   "code": true,
+   "first_word": 151.8,
+   "again_code": true,
+   "again_first_word": 0.8,
+   "again_cached": 110592
+  }
+ ],
+ "seconds_all": 162.2
+}

@@ -1,0 +1,1450 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Treggat <taggert2222@gmail.com>
+Date: Wed, 23 Dec 2026 22:55:56 -0700
+Subject: [PATCH] nemotron: the MTP drafter
+
+Drafts with the model's own MTP layer in the runtime's drafter class (arch/qwen35/mtp.cpp, a cfg.nemotron branch): up to
+3 guesses a step, 2 at 9 and 10 chats. --drafter-model names a folder with the layer in 4 bits.
+
+- sampling without copying full rows: for top_p alone the card hands over each row's best tiles and its exp sums; the
+  host reads the full row only where the tiles do not settle the cut. 3.9 ms -> 0.56 ms for a 30-row step; 12 of 12
+  seeded texts equal with it on and off.
+- the drafter's first pass writes every row's KV but runs its expert block and head for one row a chat.
+- guessed rows attend in 2-row groups on the large register file: about two and a half times the speed behind 133k
+  tokens (62-98 t/s before). The same bits.
+- lookup drafting is off for this model. A draft vocabulary exists and is off: fewer guesses were accepted with it.
+- four diagnostics in the settings catalog. XEN_DEC_PROFILE prints a decode step's launch times. The memory plan caps
+  an auto pool at the kernels' index limit, as the load does.
+
+One B70: 265-282 / 548-568 / 772-791 t/s for 1 / 4 / 10 chats; 75-80% of guesses accepted on code at temperature 0.7.
+
+Co-Authored-By: Claude <claude@treggat.us>
+---
+ docs/server-env.md                           |  10 +-
+ include/xenithium/arch/nemotron/arch.hpp     |   8 ++
+ include/xenithium/arch/qwen35/model.hpp      |   8 ++
+ include/xenithium/arch/qwen35/mtp.hpp        |  17 +++
+ include/xenithium/arch/qwen35/step_model.hpp |   7 ++
+ include/xenithium/core/batch_engine.hpp      |  13 ++
+ include/xenithium/core/sampler.hpp           |  11 ++
+ include/xenithium/memory/demand.hpp          |   1 +
+ include/xenithium/serve/backend.hpp          |   3 +
+ src/arch/nemotron/arch.cpp                   |   5 +-
+ src/arch/nemotron/mtp_plan.cpp               |  75 +++++++++++
+ src/arch/nemotron/settings.cpp               |  24 +++-
+ src/arch/nemotron/sources.cmake              |   2 +-
+ src/arch/qwen35/model.cpp                    | 105 ++++++++++++++--
+ src/arch/qwen35/mtp.cpp                      | 123 ++++++++++++++-----
+ src/arch/qwen35/serve.cpp                    |  37 ++++--
+ src/core/batch_engine.cpp                    |  69 ++++++++++-
+ src/core/sampler.cpp                         |  45 +++++++
+ src/memory/fit.cpp                           |   5 +-
+ src/model/arch_settings.cpp                  |   2 +-
+ src/settings/catalog/diagnostics.cpp         |  16 +++
+ tests/data/settings_catalog.json             |  18 +--
+ tests/test_nemotron.cpp                      |  37 ++++++
+ tests/test_sampler_top_p.cpp                 |  63 ++++++++++
+ tools/server/main.cpp                        |   4 +
+ 25 files changed, 638 insertions(+), 70 deletions(-)
+ create mode 100644 src/arch/nemotron/mtp_plan.cpp
+
+diff --git a/docs/server-env.md b/docs/server-env.md
+index 4bf3c2b..f4fc757 100644
+--- a/docs/server-env.md
++++ b/docs/server-env.md
+@@ -547,6 +547,10 @@ Read by the server itself like the switches above. Leave them unset in productio
+ | variable | meaning |
+ | --- | --- |
+ | `XEN_PF_LOG` | Diagnostic: one log line per prompt-processing call, part and generation step. |
++| `XEN_STEP_PARTS` | Diagnostic: every 100 drafting steps one log line with the step's time by part: the verify up to its picks, the rows copied off the card, the draws, the accept with the drafter's passes, and the time between steps. |
++| `XEN_TOP_P_CANDS` | Diagnostic, Nemotron: `0` makes requests with top_p alone read full logits rows again instead of the card's candidate rows and exp sums. The same text either way; for comparing the two. |
++| `XEN_DEC_ATTN_ROWS` | Diagnostic: rows of a chat that one attention work-group handles in a generation step (1, 2, 4; -1 = the per-row kernel) in place of the built-in choice. The same output; the speed differs. |
++| `XEN_DEC_ATTN_GRF` | Diagnostic: the register file (128 or 256) of the generation step's attention kernel in place of the built-in choice. The same output; the speed differs. |
+ | `XEN_MUSE_ANSWER_FALLBACK` | muse_glimmer, only with a tokenizer that has no `<\|message\|>` token: a reply that came out as reasoning alone gives its last message as the answer.<br><br>`on`  the default<br>`off`  such a reply keeps its reasoning and an empty answer |
+ | `XEN_PF_PROFILE` | qwen38 diagnostic: times every prompt-processing phase.<br><br>`1`  host time<br>`2`  device time with barriers<br>`3`  GPU clock stamps<br><br>Takes: - prompt reading speed. Never use it to measure speed. |
+ | `XEN_QSA_PF_TILES` | qwen38 numerics switch for the prompt's attention.<br><br>`empty`  the faster 8-tile prompt attention (the default)<br>`1`  the generation step's tiling: bit-equal to it<br><br>Gives (1): + bit-equality of prompt reading with generation.<br>Takes (1): - a little prompt reading speed. |
+@@ -578,7 +582,7 @@ Read by the server itself like the switches above. Leave them unset in productio
+ | `XEN_PF_DENSE_ONEDNN` | Probe switch: the rows per call from which the int8 dense prefill GEMMs try oneDNN (0 = off). Servers set the route themselves; a value here is only its initial state. |
+ | `XEN_LAUNCH_FORMS` | Measurement switch: forces a launch rule's form on every card instead of the form the rule picks from the cards (their Xe cores; for `pair-rows`, whether the two cards differ), as `rule=form` entries separated by commas. The load log's `profile:` line names what is forced.<br><br>`empty`  every rule decides (the default)<br>`gdn-scan-stage=slm80`  the prompt GDN scan stages 80 KB of shared memory, one work-group an Xe core<br>`gdn-scan-stage=slm64`  64 KB, two work-groups an Xe core<br>`qsa-score=group`  qwen38's prompt QSA score: a work-group per 4-row group<br>`qsa-score=quad`  a work-group per four 4-row groups from one load of each key block<br>`gdn-core16=wide`  one sequence's 9-16-row verify step on the 16-row GDN core, one work-group an Xe core<br>`gdn-core16=rows8x2`  the same step as two calls of the 8-row GDN core, two work-groups an Xe core<br>`gdn-tree8-save=slm`  an 8-row draft tree's only saved GDN state in shared memory, one work-group an Xe core<br>`gdn-tree8-save=tree-s`  that state in device memory like the others, two work-groups an Xe core<br>`pair-rows=even`  qwen38 on two cards: each card owns half of a prompt call's rows, as cards that are alike do<br>`pair-rows=by-card`  each card owns the share of its compute weight (Xe cores x clock), the pick for two unlike cards<br><br>Output: identical (every form gives the same bits). |
+ 
+-Not listed by the launcher unless shown (its hidden settings: listed when set or named by a problem): `XEN_PF_LOG`, `XEN_MUSE_ANSWER_FALLBACK`, `XEN_PF_PROFILE`, `XEN_QSA_PF_TILES`, `XEN_DEC_PROFILE`, `XEN_MOE_DEC_KS`, `XEN_HC_DEC_KS`, `XEN_GDN_DEC_KS`, `XEN_EXPERT_STATS`, `XEN_GRAMMAR_DRAFT_LOG`, `XEN_DRAFT_GRAPHS`, `XEN_STEP_GRAPHS_MAX`, `XEN_GRAPH_ROOM_MIB`, `XEN_REQ_LOG`, `XEN_TOOL_PARSE_LOG`, `XEN_SWAP_RAM_GIB`, `XEN_SWAP_DIR`, `XEN_SWAP_DISK_GIB`, `XEN_SWAP_TURN_S`, `XEN_PC_LCP_LOG`, `XEN_DEPTH_TRACE`, `XEN_QSA_TRIAL_ROUTE_LOG`, `XEN_QSA_PACK_CHECK`, `XEN_QSA_SCORE_CHECK`, `XEN_PF_DENSE_ONEDNN_LOG`, `XEN_PF_DENSE_ONEDNN_SLOTS`, `XEN_PF_ONEDNN_SLOTS`, `XEN_PF_ONEDNN`, `XEN_PF_ONEDNN_MIN_M`, `XEN_PF_DENSE_ONEDNN`, `XEN_LAUNCH_FORMS`.
++Not listed by the launcher unless shown (its hidden settings: listed when set or named by a problem): `XEN_PF_LOG`, `XEN_STEP_PARTS`, `XEN_TOP_P_CANDS`, `XEN_DEC_ATTN_ROWS`, `XEN_DEC_ATTN_GRF`, `XEN_MUSE_ANSWER_FALLBACK`, `XEN_PF_PROFILE`, `XEN_QSA_PF_TILES`, `XEN_DEC_PROFILE`, `XEN_MOE_DEC_KS`, `XEN_HC_DEC_KS`, `XEN_GDN_DEC_KS`, `XEN_EXPERT_STATS`, `XEN_GRAMMAR_DRAFT_LOG`, `XEN_DRAFT_GRAPHS`, `XEN_STEP_GRAPHS_MAX`, `XEN_GRAPH_ROOM_MIB`, `XEN_REQ_LOG`, `XEN_TOOL_PARSE_LOG`, `XEN_SWAP_RAM_GIB`, `XEN_SWAP_DIR`, `XEN_SWAP_DISK_GIB`, `XEN_SWAP_TURN_S`, `XEN_PC_LCP_LOG`, `XEN_DEPTH_TRACE`, `XEN_QSA_TRIAL_ROUTE_LOG`, `XEN_QSA_PACK_CHECK`, `XEN_QSA_SCORE_CHECK`, `XEN_PF_DENSE_ONEDNN_LOG`, `XEN_PF_DENSE_ONEDNN_SLOTS`, `XEN_PF_ONEDNN_SLOTS`, `XEN_PF_ONEDNN`, `XEN_PF_ONEDNN_MIN_M`, `XEN_PF_DENSE_ONEDNN`, `XEN_LAUNCH_FORMS`.
+ <!-- end of generated: diagnostics -->
+ 
+ ## What the server refuses
+@@ -632,8 +636,8 @@ environment, it is ignored with one warning line per setting, since one file may
+ | `prefill-attention.onednn-int8-v4` | `XEN_PREFILL_ATTN`, `XEN_KV` | qwen35 | settings | `(XEN_PREFILL_ATTN onednn and XEN_KV int8-v4)` | oneDNN's attention takes the int8 or bf16 KV, not int8-v4 |
+ | `page-select.prefill-numerics` | `XEN_PREFILL_SELECT`, `XEN_PREFILL_ATTN` | qwen35 | settings | checked from the values | (with the values) |
+ | `tp-split.mlp-two-cards` | `XEN_TP_SPLIT`, `XEN_TP` | qwen35 | settings | `(XEN_TP_SPLIT not even and XEN_TP not 2)` | a split other than even is built for two cards (one card holds every matrix whole): set XEN_TP_SPLIT even, or XEN_TP 2 |
+-| `segments.fit-a-step` | `XEN_SEG_ROWS`, `XEN_STEP_ROWS` | qwen35, muse_glimmer | settings | `(XEN_SEG_ROWS not 8 and XEN_STEP_ROWS 8)` | 16 rows per sequence need XEN_STEP_ROWS 16 or 32 |
+-| `draft-depths.fit-the-rows` | `XEN_DRAFT_DEPTHS` | qwen35, flint, muse_glimmer | settings | checked from the values | (with the values) |
++| `segments.fit-a-step` | `XEN_SEG_ROWS`, `XEN_STEP_ROWS` | qwen35, muse_glimmer, nemotron | settings | `(XEN_SEG_ROWS not 8 and XEN_STEP_ROWS 8)` | 16 rows per sequence need XEN_STEP_ROWS 16 or 32 |
++| `draft-depths.fit-the-rows` | `XEN_DRAFT_DEPTHS` | qwen35, flint, muse_glimmer, nemotron | settings | checked from the values | (with the values) |
+ | `drafter-model.block-drafter` | `XEN_DRAFTER_MODEL` | qwen35, llama, flint, muse_glimmer, nemotron | model | checked by the server | config.json names no block drafter |
+ | `lora.adapter` | `XEN_LORA_ADAPTER` | qwen35, llama, flint, muse_glimmer, nemotron | model | checked by the server | an adapter this runtime cannot serve |
+ | `trained-select.bank` | `XEN_TRAINED_QSA_DELTA_DIR` | qwen35, llama, flint, muse_glimmer, nemotron | plan | checked by the server | a trained bank the load cannot read |
+diff --git a/include/xenithium/arch/nemotron/arch.hpp b/include/xenithium/arch/nemotron/arch.hpp
+index 7300838..9731489 100644
+--- a/include/xenithium/arch/nemotron/arch.hpp
++++ b/include/xenithium/arch/nemotron/arch.hpp
+@@ -19,6 +19,7 @@
+ 
+ #include "xenithium/arch/qwen35/arch.hpp"
+ #include "xenithium/model/arch.hpp"
++#include "xenithium/model/checkpoint.hpp"
+ 
+ namespace xenithium::arch::nemotron {
+ 
+@@ -53,4 +54,11 @@ model::ArchEntry entry();
+ // The runtime's configuration (arch::qwen35::Model serves nemotron: Config::nemotron and its fields) from config.json.
+ qwen35::Config runtime_config(const model::ModelConfig &mc);
+ 
++// The MTP drafter (its own checkpoint folder: mtp.layers.0 = enorm, hnorm, eh_proj, norm, attention; mtp.layers.1 = norm, MoE,
++// final_layernorm), for the runtime's drafter (arch::qwen35::Mtp). The dense plan stores every tensor but the experts under the
++// names that class reads; c = the target's runtime configuration. Throws, naming the tensor, on a checkpoint that is not the drafter's.
++[[nodiscard]] std::vector<model::DenseSpec> mtp_dense_plan(const model::Checkpoint &ck, const qwen35::Config &c);
++// The drafter's one MoE layer as a configuration for MoeSet: one layer whose experts are the checkpoint's mtp.layers.1.
++[[nodiscard]] qwen35::Config mtp_moe_config(const qwen35::Config &target);
++
+ }  // namespace xenithium::arch::nemotron
+diff --git a/include/xenithium/arch/qwen35/model.hpp b/include/xenithium/arch/qwen35/model.hpp
+index a2cc4db..50f32bd 100644
+--- a/include/xenithium/arch/qwen35/model.hpp
++++ b/include/xenithium/arch/qwen35/model.hpp
+@@ -156,6 +156,7 @@ struct ModelOptions {
+   // The checkpoint's MTP drafter (mtp.hpp): loaded when set; its matrices int8 per row (1) or bf16 (2), its KV.
+   // Needs the many-row prefill (prefill_slices false): a prefill also writes the drafter KV of the prompt rows.
+   bool mtp = false;
++  std::string mtp_dir;  // arch nemotron: the drafter's own checkpoint folder (its MTP layer is not in the target's)
+   int mtp_dense_bytes = 1;
+   kernels::QsaKv mtp_kv = kernels::QsaKv::i8;
+   int mtp_vocab = 0;  // the draft vocabulary (MtpOptions::vocab): 0 = the target's lm_head
+@@ -321,6 +322,9 @@ namespace trained_qsa { class Device; }
+ 
+ // The tokens one slot holds (ModelOptions::context rounded up to whole 64-token pages, at least one page).
+ [[nodiscard]] int64_t slot_capacity(const ModelOptions &opt);
++// The most pages a shared KV pool holds whatever the VRAM: the kernels' offsets are int element indices, so pages x one card's kv
++// heads x 64 tokens x 256 dims stays below 2^31 (the load's kv_fit and the memory plan bound an auto pool by it).
++[[nodiscard]] int64_t kv_pool_pages_max(int card_kv_heads);
+ // Whether the drafters' draft-vocabulary rows come from the target's int4 lm_head (ModelOptions::draft_head, auto =
+ // as the target's head).
+ [[nodiscard]] bool draft_rows_w4(const ModelOptions &opt);
+@@ -720,6 +724,9 @@ class Model {
+   // Each row's sampling candidates instead of the whole row: both cards' top T 16-column tiles by the bf16-rounded
+   // maximum (arch::HeadCands), ids / vals [rows][n], n = cards x T x 16 returned; vals rounded as logits().
+   int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals, const uint64_t *const *masks = nullptr);
++  // One card: per row of the step's logits kRowSumChunks-token chunks' (largest bf16-rounded logit x inv_t[row], sum of exp(logit x
++  // inv_t[row] - that)) pairs, for top_p alone on candidate rows (core::StepModel::row_exp_sums). Returns the chunks per row; waits.
++  int row_exp_sums(int rows, const float *inv_t, std::vector<float> &sums);
+   // The residual after the step on card c (bf16 bits [rows][hidden]): both cards must agree.
+   std::vector<uint16_t> residual(int card, int rows);
+   std::vector<uint16_t> final_hidden(int card, int rows);
+@@ -881,6 +888,7 @@ class Model {
+   int batch_rows_ = 0;
+   int batch_code_ = 0, batch_total_ = 0;  // the last verify's seg_rows word and rows
+   std::vector<float *> lp_dev_, lp_raw_;  // logprob records per card (device), the targets' logits (pinned)
++  float *rs_dev_ = nullptr, *rs_host_ = nullptr;  // row_exp_sums: [rows_cap] inv_t then [rows_cap][chunks][2], device and pinned
+   float *lg_host_ = nullptr;      // pinned [cards][Head:kRows][vocab / cards], the host copy of a step's logits
+   int32_t *rec_host_ = nullptr;   // pinned: the step's segment records [kSegs16][kSegRec], then the drafter passes'
+   void pf_chunk(const int32_t *ids, int m, bool head_all, const std::function<void(int64_t, int)> &on_rows, bool last, int32_t next_tok);
+diff --git a/include/xenithium/arch/qwen35/mtp.hpp b/include/xenithium/arch/qwen35/mtp.hpp
+index 4492f0c..7f545ae 100644
+--- a/include/xenithium/arch/qwen35/mtp.hpp
++++ b/include/xenithium/arch/qwen35/mtp.hpp
+@@ -36,9 +36,19 @@
+ #include "xenithium/load/dense_store.hpp"
+ #include "xenithium/rt/fabric.hpp"
+ 
++namespace xenithium::arch::nemotron {
++class MoeSet;
++}
++
+ namespace xenithium::arch::qwen35 {
+ 
++// Arch nemotron (Config::nemotron; one card): the drafter is the checkpoint folder MtpOptions::dir, two blocks that make the same one
++// layer (arch/nemotron/arch.hpp: mtp_dense_plan): the fc is `eh_proj` in bf16, every norm plain (w x norm(x), one rounding), the
++// attention the target's (32 q / 2 kv heads x 128, int4 g64, no q / k norms, no gate, no positions), and the MLP one MoE block
++// (128 squared-ReLU experts + the shared one: nemotron::MoeSet). The hidden it takes is the target's after norm_f, a chained pass
++// the last pass's after final_layernorm (vLLM's NemotronHMultiTokenPredictor). Its draft vocabulary is ids [0, K + 128) of the target's lm_head.
+ struct MtpOptions {
++  std::string dir;  // arch nemotron: the drafter's own checkpoint folder (the others read mtp.* from the target's)
+   int dense_bytes = 1;                       // drafter matrices: 1 = int8 per row, 2 = bf16
+   kernels::QsaKv kv = kernels::QsaKv::i8;  // drafter KV (int8 accepts as bf16 at half the VRAM)
+   int threads = 16;
+@@ -76,6 +86,7 @@ struct MtpBytes {
+   size_t wire_error = 0;
+   size_t noise = 0;  // the slots' coupled-draft records
+   std::optional<MtpDeferredBytes> deferred;
++  size_t moe_scratch = 0;  // arch nemotron: the MoE block's scratch and output rows
+   [[nodiscard]] size_t state() const;    // what grows with the slots: the noise records, the deferred rows
+   [[nodiscard]] size_t scratch() const;  // the rest
+ };
+@@ -111,6 +122,9 @@ class Mtp {
+   // Rows src[i] of pass `which`'s hidden and drafts gathered into rows i of chain_hidden / chain_tokens (the first
+   // chained pass of several segments reads them). Submits only.
+   void gather_chain(int which, const std::vector<int> &src);
++  // The same from a caller's rows: rows src[i] of h[c] (bf16 [..][hidden], device) and of ids (device or pinned host) into rows i of
++  // chain_hidden / chain_tokens. Submits only.
++  void gather_rows(const std::vector<const bf16 *> &h, const int32_t *ids, const std::vector<int> &src);
+   const bf16 *chain_hidden(int c) const { return cards_[static_cast<size_t>(c)].gh; }
+   const int32_t *chain_tokens(int c) const { return cards_[static_cast<size_t>(c)].gid; }
+   // The drafter KV of m prompt rows at pos0 .. pos0 + m - 1 (KV only: fc, input norm, q|k|v and prep; no attention,
+@@ -198,6 +212,9 @@ class Mtp {
+   std::vector<kernels::DraftNoiseRec> noise_host_;  // [slots]
+   bool noise_any_ = false;                          // a slot samples: the passes run draft_gumbel
+   std::unique_ptr<load::DenseStore> dense_;
++  std::unique_ptr<nemotron::MoeSet> moe_;  // arch nemotron: the layer's MLP
++  std::unique_ptr<load::DenseStore> head_store_;  // arch nemotron: the draft vocabulary's rows, read from the target's folder
++  int plain_ = 0;                          // rms_norm's `plain` of every norm (arch nemotron: 2)
+   std::vector<Card> cards_;
+   std::vector<kernels::GqaShape> shape_;
+   int32_t *ids_host_ = nullptr;
+diff --git a/include/xenithium/arch/qwen35/step_model.hpp b/include/xenithium/arch/qwen35/step_model.hpp
+index 3eaee5c..de98817 100644
+--- a/include/xenithium/arch/qwen35/step_model.hpp
++++ b/include/xenithium/arch/qwen35/step_model.hpp
+@@ -20,6 +20,7 @@ class StepModelAdapter final : public core::StepModel {
+  public:
+   explicit StepModelAdapter(Model &m) : m_(m) {
+     if (m.dflash()) set_depths(m.step_rows() > kernels::kStepRows16 ? kDFlashDepths32 : kDFlashDepths);
++    if (m.config().nemotron) set_depths(kNemotronDepths);
+   }
+   int slots() const override { return m_.slots(); }
+   int64_t capacity() const override { return m_.capacity(); }
+@@ -66,6 +67,9 @@ class StepModelAdapter final : public core::StepModel {
+   // XEN_DRAFTER_MTP_FROM 5), 9 / 10 up to 2 (9 x 3 / 10 x 3 rows; the MTP layer's pass 1 + one chained pass) and 11-16
+   // up to 1 (16 x 2).
+   static constexpr int kDFlashDepths32[kDepthSeqs] = {7, 7, 4, 3, 3, 3, 3, 3, 2, 2, 1, 1, 1, 1, 1, 1};
++  // Arch nemotron's MTP layer in 32-row steps: 3 drafts each up to 8 sequences (a 4-row verify, Mamba-2's most), 2 at 9 and 10 (27 and
++  // 30 rows), 1 from 11 on. vLLM runs 3 at 10 (40 rows); 9 and 10 take 3 here only as the deeper class of unequal segments (kDeepMtp32).
++  static constexpr int kNemotronDepths[kDepthSeqs] = {3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 1, 1, 1, 1, 1, 1};
+   // Drafts per sequence in a step of n sequences: depth_[n - 1] (each segment <= Model::seg_rows_max() rows, the step <=
+   // max_rows()). Defaults: depth_'s own table (MTP) / kDFlashDepths (DFlash); set_depths replaces them.
+   int draft_depth(int sequences) const override {
+@@ -182,6 +186,9 @@ class StepModelAdapter final : public core::StepModel {
+   int cand_cards() const override { return m_.cards(); }
+   int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) override { return m_.logits_cands(rows, T, ids, vals); }
+   bool cand_masks() const override { return true; }
++  // top_p alone on candidate rows (arch nemotron: its recommended sampling is top_p 0.95 without top_k; one card)
++  bool offers_row_sums() const override { return m_.config().nemotron && m_.cards() == 1; }
++  int row_exp_sums(int rows, const float *inv_t, std::vector<float> &sums) override { return offers_row_sums() ? m_.row_exp_sums(rows, inv_t, sums) : 0; }
+   int logits_cands_masked(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals, const uint64_t *const *masks) override {
+     return m_.logits_cands(rows, T, ids, vals, masks);
+   }
+diff --git a/include/xenithium/core/batch_engine.hpp b/include/xenithium/core/batch_engine.hpp
+index 96e3892..d1596fb 100644
+--- a/include/xenithium/core/batch_engine.hpp
++++ b/include/xenithium/core/batch_engine.hpp
+@@ -301,6 +301,11 @@ class StepModel {
+   // largest T the model serves (0 = none: logits() only). The engine uses it when every host request of the step reads
+   // only its top_k (Sampler::cands_ok, no mask, no logprobs).
+   virtual int cand_tiles() const { return 0; }
++  // The whole rows' exp sums at each row's temperature, for requests with top_p alone on candidate rows (Sampler::
++  // prepare_cands_top_p): per row `chunks` pairs (a chunk's largest logit x inv_t[row], its sum of exp(logit x inv_t[row] - that)),
++  // the logits rounded as the candidates'. Returns the chunks per row, 0 = not offered (those requests then read full rows).
++  virtual int row_exp_sums(int rows, const float *inv_t, std::vector<float> &sums) { (void)rows, (void)inv_t, (void)sums; return 0; }
++  virtual bool offers_row_sums() const { return false; }
+   // The equal parts logits_cands' rows come in (cards: each part's top T tiles of 16 per HeadCands::run, a part's tiles
+   // together). 0 = unknown: no masked candidates (BatchEngine::masked_cands needs each part's bound).
+   virtual int cand_cards() const { return 0; }
+@@ -685,6 +690,7 @@ class BatchEngine final : public Engine {
+     const int32_t *cid = nullptr;  // the row's candidates instead of row (cn > 0)
+     const float *cval = nullptr;
+     int cn = 0;
++    const float *csum = nullptr;  // the row's exp sums (a top_p request on candidates: cand_top_p_)
+     bool cmasked = false;  // the candidates were selected under the request's mask (StepModel::logits_cands_masked)
+     int32_t tok = -1;
+     TokenLogprob lp;
+@@ -952,6 +958,13 @@ class BatchEngine final : public Engine {
+   void publish_early(std::vector<Event> &evs);
+   std::vector<float> logits_;
+   int cand_T_ = 0;  // the T of the step's candidate rows
++  // a request of the step draws top_p alone from its candidate rows (cands_for): the rows' exp sums, `cand_chunks_` pairs a row
++  mutable bool cand_top_p_ = false;
++  std::vector<float> cand_sums_, cand_inv_t_;
++  int cand_chunks_ = 0;
++  // Fetches them after the step's candidates (inv_t of row i = its request's; 1 for the others). False: not offered after all.
++  bool fetch_row_sums(int rows);
++  bool top_p_cands(const Req &r) const;  // the request reads its candidate rows by prepare_cands_top_p
+   std::vector<int32_t> cand_ids_;  // the step's candidate rows (StepModel:logits_cands)
+   std::vector<float> cand_vals_;
+   std::deque<std::pair<int, double>> pf_samples_;  // recent prefill calls: (rows, ms)
+diff --git a/include/xenithium/core/sampler.hpp b/include/xenithium/core/sampler.hpp
+index 3cdaeed..e807639 100644
+--- a/include/xenithium/core/sampler.hpp
++++ b/include/xenithium/core/sampler.hpp
+@@ -126,6 +126,17 @@ class Sampler {
+   bool greedy_pick() const { return p_.temperature <= 0.0f; }
+   void prepare_cands(const int32_t *ids, const float *vals, int n, Row &row) const;
+   int32_t sample_cands(const int32_t *ids, const float *vals, int n);
++  // top_p alone (temperature > 0, no top_k, min_p or modifier) from candidate rows and the whole row's exp sums, for a step model
++  // that offers them (StepModel::row_exp_sums). The candidates are `parts` runs of whole 16-value tiles, each run its part's best
++  // tiles by tile maximum, so no token outside them is above `bound` = the largest over the parts of a part's least tile maximum:
++  // the candidates above the bound are the row's best tokens in order. sums = the row's `chunks` pairs (m_c, s_c): a chunk's largest
++  // logit x 1 / T and its sum of exp(logit / T - m_c), so the row's total is sum s_c exp(m_c - m). The kept set is the full path's
++  // (the shortest prefix reaching top_p of the total, the same weights) whenever it ends above the bound; else the row is left
++  // empty and the full row decides, as for prepare_cands. The total is summed on the card in fp32: a cut within its rounding may
++  // fall one token apart from the full path's (the full path's own total is rounded too).
++  bool cands_ok_top_p() const;
++  void prepare_cands_top_p(const int32_t *ids, const float *vals, int n, int parts, const float *sums, int chunks, Row &row) const;
++  int32_t sample_cands_top_p(const int32_t *ids, const float *vals, int n, int parts, const float *sums, int chunks);
+ 
+  private:
+   // Greedy pick (T <= 0) or the kept set + weights (T > 0) into row; returns the greedy pick or -1. extra: tokens taken
+diff --git a/include/xenithium/memory/demand.hpp b/include/xenithium/memory/demand.hpp
+index ccb4c90..4df2cf8 100644
+--- a/include/xenithium/memory/demand.hpp
++++ b/include/xenithium/memory/demand.hpp
+@@ -36,6 +36,7 @@ struct KvDemand {
+   int64_t page_tokens = 64;
+   int64_t asked_tokens = 0;    // fixed: the pool asked for
+   int64_t least_tokens = 0;    // after_experts: the pool's least
++  int64_t most_tokens = 0;     // vram_left: the most the runtime's pool holds whatever the VRAM (its kernels' offsets), 0 = no such bound
+   double rings_gib = 0;        // sliding-window rings booked beside the pool's pages
+   // fixed / per_slot / vram_left: VRAM past the other parts the load's first pool check keeps free (it can be negative:
+   // VRAM the warm-up takes later is still free then), and what an auto pool leaves free (the reserve)
+diff --git a/include/xenithium/serve/backend.hpp b/include/xenithium/serve/backend.hpp
+index b812d0d..0c45dc6 100644
+--- a/include/xenithium/serve/backend.hpp
++++ b/include/xenithium/serve/backend.hpp
+@@ -75,6 +75,9 @@ class Backend {
+   virtual std::vector<server::Device> devices() const { return {}; }
+   // The drafter it runs, for GET /v1/models: "none", "mtp", "dflash2", "dspine" (with "+mtp" when both draft)
+   virtual std::string drafter() const { return {}; }
++  // Lookup (copy) drafting as this backend serves it: false = off whatever XEN_LOOKUP says (the batch engine's
++  // BatchConfig::lookup is set to 0). The settings an arch resolves for itself do not reach the batch engine otherwise.
++  virtual bool lookup_drafting() const { return true; }
+ };
+ 
+ struct BackendEntry {
+diff --git a/src/arch/nemotron/arch.cpp b/src/arch/nemotron/arch.cpp
+index 5d74f07..53319fa 100644
+--- a/src/arch/nemotron/arch.cpp
++++ b/src/arch/nemotron/arch.cpp
+@@ -251,7 +251,8 @@ class Nemotron final : public model::Arch {
+     const double s = 2.0 * c_.shared_inter * H * per_w * moe, r = c_.experts * H * 2 * moe;
+     row("shared expert" + x(moe), s, s, "int4 g64"), row("router" + x(moe), r, r, "bf16");
+     row("norms", (c_.blocks + 1) * H * 2, (c_.blocks + 1) * H * 2, "bf16");
+-    b.kv_bytes_per_token = attn * (2.0 * KD * p.kv_bytes + (p.kv_bytes == 1 ? 2.0 * c_.kv_heads * 4 : 0));
++    // (the MTP drafter, a checkpoint of its own, keeps one more attention layer's KV)
++    b.kv_bytes_per_token = (attn + (p.drafter ? 1 : 0)) * (2.0 * KD * p.kv_bytes + (p.kv_bytes == 1 ? 2.0 * c_.kv_heads * 4 : 0));
+     const double kv = b.kv_bytes_per_token * static_cast<double>(p.kv_tokens ? p.kv_tokens : p.context * p.seqs);
+     row("KV cache", kv, kv, p.kv_bytes == 1 ? "8-bit + scales; a step reads every held token" : "bf16; a step reads every held token");
+     b.expert_bytes = 2.0 * ((c_.moe_inter + 127) / 128 * 128) * H * (0.5 + 2.0 / c_.w_group);  // the blob is symmetric: no biases
+@@ -264,7 +265,7 @@ class Nemotron final : public model::Arch {
+     const double room = (p.vram_gib - p.reserve_gib) * (1ull << 30) - resident;
+     b.hot_experts_fit = room <= 0 ? 0 : std::min<int64_t>(b.experts_per_card, static_cast<int64_t>(room / b.expert_bytes));
+     b.floor_ms = (step + b.expert_step_bytes) / (p.bandwidth_gbs * 1e9) * 1e3;
+-    if (p.drafter) b.notes.push_back("no drafter in this checkpoint: --drafter ignored");
++    if (p.drafter) b.notes.push_back("the MTP drafter is a checkpoint of its own (--drafter-model): its weights are not counted here");
+     return b;
+   }
+ 
+diff --git a/src/arch/nemotron/mtp_plan.cpp b/src/arch/nemotron/mtp_plan.cpp
+new file mode 100644
+index 0000000..76aaf6b
+--- /dev/null
++++ b/src/arch/nemotron/mtp_plan.cpp
+@@ -0,0 +1,75 @@
++// Xenithium · arch nemotron: the MTP drafter's dense plan (the drafter's own checkpoint, `nemotron-3.5-lightning-mtp-w4a16`).
++//
++// The drafter is two blocks: `mtp.layers.0` (enorm, hnorm, eh_proj over [enorm(embedding) | hnorm(hidden)], norm, attention) and
++// `mtp.layers.1` (norm, the MoE, final_layernorm). The runtime's drafter (arch::qwen35::Mtp) reads one layer of a mixer and an MLP, so
++// the tensors are stored under the names it reads; the experts have their own store (MoeSet over mtp_moe_config).
++#include <stdexcept>
++#include <string>
++
++#include "xenithium/arch/nemotron/arch.hpp"
++
++namespace xenithium::arch::nemotron {
++
++using model::Component;
++using model::DType;
++
++std::vector<model::DenseSpec> mtp_dense_plan(const model::Checkpoint &ck, const qwen35::Config &c) {
++  using S = model::DenseSpec;
++  if (!c.nemotron) throw std::invalid_argument("nemotron mtp plan: an arch nemotron configuration");
++  const int64_t H = c.hidden, QD = static_cast<int64_t>(c.q_heads) * c.head_dim, KD = static_cast<int64_t>(c.kv_heads) * c.head_dim, G = c.w_group;
++  auto fmt = [](const std::vector<int64_t> &v) {
++    std::string s = "[";
++    for (size_t i = 0; i < v.size(); ++i) s += (i ? ", " : "") + std::to_string(v[i]);
++    return s + "]";
++  };
++  auto want = [&](const std::string &name, DType dt, const std::vector<int64_t> &shape) {
++    const model::TensorInfo *t = ck.find(name);
++    if (!t) throw std::runtime_error("nemotron mtp plan: missing " + name + " (not the Nemotron MTP drafter's checkpoint)");
++    if (t->dtype != dt || t->shape != shape)
++      throw std::runtime_error("nemotron mtp plan: " + name + ": " + t->dtype_str + " " + fmt(t->shape) + ", want " + std::string(model::dtype_name(dt)) + " " + fmt(shape));
++  };
++  auto want_w4 = [&](const std::string &module, int64_t n, int64_t k) {
++    want(module + ".weight_packed", DType::i32, {n, k / 8});
++    want(module + ".weight_scale", DType::bf16, {n, k / G});
++  };
++  const std::string A = "mtp.layers.0.", E = "mtp.layers.1.", K = "mtp.layers.0.";  // K: the runtime's one layer
++  for (const char *v : {"enorm.weight", "hnorm.weight", "norm.weight"}) want(A + v, DType::bf16, {H});
++  want(A + "eh_proj.weight", DType::bf16, {H, 2 * H});
++  want_w4(A + "mixer.q_proj", QD, H), want_w4(A + "mixer.k_proj", KD, H), want_w4(A + "mixer.v_proj", KD, H), want_w4(A + "mixer.o_proj", H, QD);
++  for (const char *v : {"norm.weight", "final_layernorm.weight"}) want(E + v, DType::bf16, {H});
++  want(E + "mixer.gate.weight", DType::bf16, {c.experts, H});
++  want(E + "mixer.gate.e_score_correction_bias", DType::f32, {c.experts});
++
++  std::vector<S> out;
++  auto add = [&](std::string name, std::string key, S::Split split, S::Store store) {
++    S sp;
++    sp.name = std::move(name), sp.key = std::move(key), sp.split = split, sp.store = store, sp.comp = Component::mtp, sp.layer = 0;
++    if (store == S::Store::w4) sp.w4_layout = S::W4Layout::ct64, sp.w4_group = c.w_group;
++    out.push_back(std::move(sp));
++  };
++  const auto R = S::Split::replicate;
++  add(A + "enorm.weight", "mtp.pre_fc_norm_embedding.weight", R, S::Store::raw);
++  add(A + "hnorm.weight", "mtp.pre_fc_norm_hidden.weight", R, S::Store::raw);
++  add(A + "eh_proj.weight", "mtp.fc.weight", S::Split::cols, S::Store::bf16);
++  add(A + "norm.weight", K + "input_layernorm.weight", R, S::Store::raw);
++  add(A + "mixer.q_proj.weight_packed", K + "self_attn.q_proj.weight_packed", S::Split::rows, S::Store::w4);
++  out.back().append = {A + "mixer.k_proj.weight_packed", A + "mixer.v_proj.weight_packed"};
++  add(A + "mixer.o_proj.weight_packed", K + "self_attn.o_proj.weight_packed", S::Split::cols, S::Store::w4);
++  add(E + "norm.weight", K + "post_attention_layernorm.weight", R, S::Store::raw);
++  add(E + "mixer.gate.weight", K + "mlp.gate.weight", R, S::Store::bf16);
++  add(E + "mixer.gate.e_score_correction_bias", K + "mlp.gate.e_score_correction_bias", R, S::Store::raw);
++  add(E + "final_layernorm.weight", "mtp.norm.weight", R, S::Store::raw);
++  return out;
++}
++
++qwen35::Config mtp_moe_config(const qwen35::Config &target) {
++  qwen35::Config c = target;
++  c.prefix = "mtp.";
++  c.layers = 1;
++  c.full_attention = {true};
++  c.moe = {true};
++  c.mixer_block = {0}, c.moe_block = {1};
++  return c;
++}
++
++}  // namespace xenithium::arch::nemotron
+diff --git a/src/arch/nemotron/settings.cpp b/src/arch/nemotron/settings.cpp
+index 743fb38..26d2fd3 100644
+--- a/src/arch/nemotron/settings.cpp
++++ b/src/arch/nemotron/settings.cpp
+@@ -1,8 +1,10 @@
+ // Xenithium · the nemotron arch's settings profile (Nemotron 3.5 Lightning on the qwen35 runtime): one card, 32-row steps of up to
+-// 16 streams, no drafter yet, no positional encoding (so no YaRN tiers), text only.
++// 16 streams, its MTP drafter from its own checkpoint folder (XEN_DRAFTER_MODEL; chains of up to 3 drafts), no positional encoding (so no YaRN tiers), text only.
+ #include "xenithium/arch/nemotron/settings.hpp"
+ 
+ #include <algorithm>
++#include <fstream>
++#include <sstream>
+ 
+ #include "xenithium/arch/qwen35/settings.hpp"
+ 
+@@ -10,11 +12,27 @@ namespace xenithium::arch::nemotron {
+ 
+ namespace st = settings;
+ 
++namespace {
++
++// XEN_DRAFTER_MODEL here is the folder of the model's own MTP layer (a Nemotron checkpoint with mtp.layers.*), not a block drafter:
++// its config.json names the target's architecture. The other folders a setting names have no reader on this arch.
++std::optional<st::PathVerdict> check_path(st::PathRole role, const std::string &dir) {
++  if (role != st::PathRole::block_drafter) return std::nullopt;
++  std::stringstream text;
++  text << std::ifstream(dir + "/config.json").rdbuf();
++  if (text.str().find("\"NemotronHForCausalLM\"") != std::string::npos) return std::nullopt;
++  return st::PathVerdict{.message = "config.json names no Nemotron checkpoint (the MTP layer's folder: NemotronHForCausalLM)", .warning = true};
++}
++
++}  // namespace
++
+ st::Profile settings_profile(const model::ModelConfig *) {
+-  st::Profile p = qwen35::runtime_profile({.arch = "nemotron", .drafts = false});
++  st::Profile p = qwen35::runtime_profile({.arch = "nemotron", .drafts = true});
+   p.no_positions = true;
++  p.check_path = check_path;
+   using C = st::Capability;
+-  p.has = {C::dense_runtime_cards, C::lm_head_formats, C::dense_step, C::gqa_prefill, C::int4_prefill_numerics};
++  p.has = {C::dense_runtime_cards, C::lm_head_formats, C::dense_step, C::gqa_prefill, C::int4_prefill_numerics, C::drafter_switch};
++  p.reads.push_back("XEN_DRAFTER_MODEL");  // its MTP layer's own checkpoint folder (not a block drafter: that capability stays off)
+   qwen35::refuse_dense27_features(p);
+   std::erase_if(p.narrow, [](const auto &n) { return n.key == "XEN_SLOTS" || n.key == "XEN_PREFILL_ATTN"; });
+   p.narrow.push_back({.key = "XEN_PREFILL_ATTN", .without = {"onednn", "int8", "int8-fast"}, .why = "q and k are not normed here: int8 q codes lose too much"});
+diff --git a/src/arch/nemotron/sources.cmake b/src/arch/nemotron/sources.cmake
+index 26b1b37..75b54ae 100644
+--- a/src/arch/nemotron/sources.cmake
++++ b/src/arch/nemotron/sources.cmake
+@@ -1,4 +1,4 @@
+ # nemotron (Nemotron 3.5 Lightning: Mamba-2 + attention + squared-ReLU MoE), on the qwen35 runtime
+ xenithium_arch_sources(
+-  HOST   arch.cpp settings.cpp
++  HOST   arch.cpp mtp_plan.cpp settings.cpp
+   DEVICE moe.cpp)
+diff --git a/src/arch/qwen35/model.cpp b/src/arch/qwen35/model.cpp
+index 2982615..416c81f 100644
+--- a/src/arch/qwen35/model.cpp
++++ b/src/arch/qwen35/model.cpp
+@@ -270,7 +270,8 @@ int64_t rope_table_rows(const Config &cfg, const ModelOptions &opt) {
+ bool loads_mtp(const ModelOptions &opt) { return opt.dflash_dir.empty() ? opt.mtp : opt.mtp_from > 0; }
+ 
+ MtpOptions mtp_options_of(const ModelOptions &opt, bool eight_rows) {
+-  return {.dense_bytes = opt.mtp_dense_bytes,
++  return {.dir = opt.mtp_dir,
++          .dense_bytes = opt.mtp_dense_bytes,
+           .kv = opt.mtp_kv,
+           .threads = opt.threads,
+           .vocab = opt.mtp_vocab,
+@@ -515,9 +516,11 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
+   // flint's tree verify needs a KV move the rings lack; Muse's group-16 heads are outside the tree kernel's groups
+   if ((flint || muse) && opt.dflash_tree > 0)
+     throw std::invalid_argument("qwen35 model: arch " + std::string(arch->id()) + " drafts chains (draft trees: dflash_tree 0)");
+-  // Mamba-2 replays chains of at most 4 rows and its state is one card's; the 4-row verify and the drafters come with a drafter for it
+-  if (nemotron && (opt.mtp || !opt.dflash_dir.empty() || opt.rows8 || !opt.lora_dir.empty() || opt.prefill_slices || opt.prefill_select > 0 || opt.attn_select > 0))
+-    throw std::invalid_argument("qwen35 model: arch nemotron runs without a drafter, an adapter, page selection or prefill slices");
++  // Mamba-2 replays chains of at most 4 rows (a fed token + 3 drafts) and its state is one card's. Its drafter is the MTP layer of
++  // its own checkpoint folder (mtp_dir); no block drafter, no deeper verify
++  if (nemotron && (!opt.dflash_dir.empty() || opt.rows8 || !opt.lora_dir.empty() || opt.prefill_slices || opt.prefill_select > 0 || opt.attn_select > 0))
++    throw std::invalid_argument("qwen35 model: arch nemotron runs without a block drafter, 8-row verifies, an adapter, page selection or prefill slices");
++  if (nemotron && opt.mtp && opt.mtp_dir.empty()) throw std::invalid_argument("qwen35 model: arch nemotron's drafter is its MTP checkpoint folder (mtp_dir)");
+   if (nemotron && fab.size() != 1) throw std::invalid_argument("qwen35 model: arch nemotron runs on one card (TP1)");
+   apply_arch_options(llama, flint);
+   const int C = static_cast<int>(fab.size());
+@@ -1042,6 +1045,7 @@ Model::~Model() {
+   moe_.reset();
+   if (rec_host_) fab_.release(rec_host_);
+   if (lg_host_) fab_.release(lg_host_);
++  if (rs_host_) fab_.release(rs_host_);
+   for (float *p : lp_raw_) fab_.release(p);
+   for (float *p : lp_dev_) fab_.release(p);
+   for (auto &cd : cards_)
+@@ -1521,7 +1525,8 @@ class PoolBuffers {
+ }  // namespace
+ 
+ // The kernels' offsets are int element indices: pages x kv heads x 64 tokens x 256 dims stays below 2^31.
+-static int64_t pool_pages_max(const k::GqaShape &s) { return (int64_t{2147483648} - 1) / (static_cast<int64_t>(s.hkv()) * k::kQsaPage * k::kQsaDim); }
++int64_t kv_pool_pages_max(int card_kv_heads) { return (int64_t{2147483648} - 1) / (static_cast<int64_t>(card_kv_heads) * k::kQsaPage * k::kQsaDim); }
++static int64_t pool_pages_max(const k::GqaShape &s) { return kv_pool_pages_max(s.hkv()); }
+ 
+ // (Re)allocates the K / V (+ scales) of every attention layer and the drafter for `pool` physical pages per card; the
+ // page table (slots x capacity / 64 ints per card) once. Every slot holds no page afterwards (or every page: fixed).
+@@ -2237,6 +2242,18 @@ void Model::run_layers(int rows, int seg_rows, int pb) {
+   const auto a = he.embed.get_profiling_info<sycl::info::event_profiling::command_start>();
+   const auto b = he.pick.get_profiling_info<sycl::info::event_profiling::command_end>();
+   prof_.span = static_cast<double>(b - a) * 1e-3;
++  // diagnostic (XEN_DEC_PROFILE, with profiling queues): every 50th step's launch sums on the profiled card, in ms
++  static const bool print = util::env_flag("XEN_DEC_PROFILE");
++  static int steps = 0;
++  if (print && ++steps % 50 == 0) {
++    const StepProfile &p = prof_;
++    std::fprintf(stderr,
++                 "dec-profile rows %d: span %.2f | embed %.2f norms %.2f | recurrent %.2f (proj %.2f core %.2f out %.2f) | attn %.2f (qkv %.2f prep %.2f attn %.2f merge %.2f o %.2f) | "
++                 "moe %.2f (router %.2f route %.2f up %.2f down %.2f combine %.2f) | mlp %.2f | head %.2f | the drafts before it %.2f ms\n",
++                 rows, p.span / 1e3, p.embed / 1e3, p.norms / 1e3, p.gdn / 1e3, p.gdn_parts[0] / 1e3, p.gdn_parts[1] / 1e3, p.gdn_parts[2] / 1e3, p.attn / 1e3, p.attn_parts[0] / 1e3,
++                 p.attn_parts[1] / 1e3, p.attn_parts[2] / 1e3, p.attn_parts[3] / 1e3, p.attn_parts[4] / 1e3, p.moe / 1e3, p.moe_parts[0] / 1e3, p.moe_parts[1] / 1e3, p.moe_parts[2] / 1e3,
++                 p.moe_parts[3] / 1e3, p.moe_parts[4] / 1e3, p.mlp / 1e3, p.head / 1e3, draft_ms_);
++  }
+ }
+ 
+ void Model::submit_layers(int rows, int seg_rows, int pb, StepEvents *sev) {
+@@ -2286,6 +2303,15 @@ void Model::submit_layers(int rows, int seg_rows, int pb, StepEvents *sev) {
+           asc.sel_key = cd.sel_keys + attn_row * k::kSegs16 * hkv * k::kGqaSelPagesMax;
+         }
+         gs.attn_pf = sopt_.attn_pf, gs.attn_grf = sopt_.attn_grf;
++        {  // diagnostic: the decode attention's rows per work-group and register file (XEN_DEC_ATTN_ROWS 1 / 2 / 4 / -1, XEN_DEC_ATTN_GRF 128 / 256)
++          static const int rows_env = std::atoi(std::string(util::env_text("XEN_DEC_ATTN_ROWS").value_or("0")).c_str());
++          static const int grf_env = std::atoi(std::string(util::env_text("XEN_DEC_ATTN_GRF").value_or("0")).c_str());
++          // Arch nemotron's drafted segments (2-4 rows of a chat): 2-row groups on the 256-register file. The kernel's own choice for
++          // group-16 heads (4-row groups at 128 registers) writes 62-98 tok/s after 133K tokens, this 161-262 (one B70); the same bits
++          if (cfg_.nemotron && rows > 1 && seg_rows != 1 && gs.attn_rows == 0) gs.attn_rows = 2, gs.attn_grf = gs.attn_grf > 0 ? gs.attn_grf : 256;
++          if (rows_env != 0) gs.attn_rows = rows_env;
++          if (grf_env > 0) gs.attn_grf = grf_env;
++        }
+         gs.tree = tree_attn_;
+         k::GqaShape ash = attn_.shape_of(static_cast<int>(c), l);
+         ash.dec_qk = sopt_.attn_qk, ash.dec_p_lo = sopt_.attn_p_lo;  // the decode attention numerics
+@@ -4454,9 +4480,21 @@ std::vector<std::vector<int32_t>> Model::mtp_run(const std::vector<const bf16 *>
+       w[k::kSegRope] = static_cast<int32_t>(seqs_[static_cast<size_t>(g.slot)].rope_delta);
+       w[k::kSegSlot] = g.slot;
+     }
++  // Arch nemotron: pass 1's drafts are read from one row a segment (its last kept row), and the layer's MoE block and head cost by the
++  // row. So pass 1 writes every row's drafter KV only, and the kept rows pass again alone for their drafts (the same K / V at their
++  // positions, the same attention: the rows before them are in the KV). Its records: one block after the passes'.
++  const bool kept_pass = cfg_.nemotron && !kv_only && rows > ns && passes < kMtpPasses;
++  if (kept_pass)
++    for (int i = 0; i < ns; ++i) {
++      const DSeg &g = segs[static_cast<size_t>(i)];
++      int32_t *w = rh + passes * kRecInts + i * k::kSegRec;
++      w[k::kSegPos] = static_cast<int32_t>(g.p0 + g.keep - 1);
++      w[k::kSegRope] = static_cast<int32_t>(seqs_[static_cast<size_t>(g.slot)].rope_delta);
++      w[k::kSegSlot] = g.slot;
++    }
+   int32_t *ids = mtp_->pinned_ids();
+   std::memcpy(ids, next, static_cast<size_t>(rows) * 4);
+-  for (size_t c = 0; c < C; ++c) fab_.compute(c).memcpy(mtp_pos_[c], rh, static_cast<size_t>(passes) * kRecInts * 4);
++  for (size_t c = 0; c < C; ++c) fab_.compute(c).memcpy(mtp_pos_[c], rh, static_cast<size_t>(passes + (kept_pass ? 1 : 0)) * kRecInts * 4);
+   mtp_->noise_upload();  // the slots' coupled-draft noise (set_draft_noise)
+   std::vector<const int32_t *> rec(C), id(C);
+   std::vector<const bf16 *> hh(C);
+@@ -4467,9 +4505,22 @@ std::vector<std::vector<int32_t>> Model::mtp_run(const std::vector<const bf16 *>
+     int64_t bound = b1;
+     if (k == 1) {  // every segment's chain starts from its last kept row of pass 1
+       std::vector<int> src;
+-      for (int i = 0; i < ns; ++i) src.push_back(r0s[i] + segs[static_cast<size_t>(i)].keep - 1);
++      for (int i = 0; i < ns; ++i) src.push_back(kept_pass ? i : r0s[i] + segs[static_cast<size_t>(i)].keep - 1);
+       mtp_->gather_chain(0, src);
+     }
++    if (k == 0 && kept_pass) {
++      for (size_t c = 0; c < C; ++c) rec[c] = mtp_pos_[c], hh[c] = h[c], id[c] = ids;
++      mtp_->pass(*head_, rows, hh, id, rec, code, static_cast<int>(std::min<int64_t>(cap_, b1)), 0, true, 0);  // every row's KV
++      std::vector<int> src;
++      int64_t kb = 0;
++      for (int i = 0; i < ns; ++i) src.push_back(r0s[i] + segs[static_cast<size_t>(i)].keep - 1), kb = std::max(kb, segs[static_cast<size_t>(i)].p0 + segs[static_cast<size_t>(i)].keep);
++      mtp_->gather_rows(h, ids, src);
++      for (size_t c = 0; c < C; ++c)
++        rec[c] = mtp_pos_[c] + passes * kRecInts, hh[c] = mtp_->chain_hidden(static_cast<int>(c)), id[c] = mtp_->chain_tokens(static_cast<int>(c));
++      mtp_->pass(*head_, ns, hh, id, rec, 1, static_cast<int>(std::min<int64_t>(cap_, kb)), 0, false, 0);
++      q0.memcpy(mtp_drafts_, mtp_->tokens(0, 0), static_cast<size_t>(ns) * 4);
++      continue;
++    }
+     if (k > 0) {
+       bound = 0;
+       for (const auto &g : segs) bound = std::max(bound, g.p0 + g.keep + k);
+@@ -4495,7 +4546,7 @@ std::vector<std::vector<int32_t>> Model::mtp_run(const std::vector<const bf16 *>
+     int32_t d[kMtpPasses * k::kStepRows32];
+     q0.memcpy(d, mtp_drafts_, static_cast<size_t>(passes) * k::kStepRows32 * 4).wait();
+     for (int i = 0; i < ns; ++i) {
+-      out[static_cast<size_t>(i)].push_back(d[r0s[i] + segs[static_cast<size_t>(i)].keep - 1]);
++      out[static_cast<size_t>(i)].push_back(d[kept_pass ? i : r0s[i] + segs[static_cast<size_t>(i)].keep - 1]);
+       for (int k = 1; k < passes; ++k) out[static_cast<size_t>(i)].push_back(d[k * k::kStepRows32 + i]);
+     }
+   }
+@@ -4624,6 +4675,44 @@ int Model::logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<
+   return cands_->run(lg, rows, T, ids, vals, masks, config().vocab);
+ }
+ 
++namespace {
++class RowExpSumK;
++constexpr int kRowSumChunk = 2048;  // tokens per chunk
++}  // namespace
++
++int Model::row_exp_sums(int rows, const float *inv_t, std::vector<float> &sums) {
++  if (cards_.size() != 1 || rows < 1 || rows > head_->rows()) return 0;
++  const int V = head_->vocab_per_card(), CH = (V + kRowSumChunk - 1) / kRowSumChunk, cap = head_->rows();
++  const size_t bytes = static_cast<size_t>(cap) * (2 * static_cast<size_t>(CH) + 1) * 4;
++  auto &q = fab_.compute(0);
++  if (!rs_dev_) {
++    rs_dev_ = static_cast<float *>(fab_.alloc(0, card_alloc_bytes(bytes)));
++    cards_[0]->mem.push_back(rs_dev_);
++    rs_host_ = static_cast<float *>(fab_.alloc_host(bytes));
++  }
++  std::memcpy(rs_host_, inv_t, static_cast<size_t>(rows) * 4);
++  q.memcpy(rs_dev_, rs_host_, static_cast<size_t>(rows) * 4);
++  const float *lg = head_->card(0).logits, *it = rs_dev_;
++  float *out = rs_dev_ + cap;
++  q.parallel_for<RowExpSumK>(sycl::range<1>(static_cast<size_t>(rows) * CH), [=](sycl::id<1> id) {
++    const int i = static_cast<int>(id[0]), r = i / CH, c = i % CH, n = std::min(kRowSumChunk, V - c * kRowSumChunk);
++    const float t = it[r];
++    const float *x = lg + static_cast<size_t>(r) * V + static_cast<size_t>(c) * kRowSumChunk;
++    const auto scaled = [=](int j) {  // the logit rounded to bf16 as the host copies round it (kernels::bf16_round_floats), x 1 / T
++      const uint32_t u = sycl::bit_cast<uint32_t>(x[j]);
++      return sycl::bit_cast<float>((u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u) * t;
++    };
++    float mx = -std::numeric_limits<float>::infinity(), sum = 0.f;
++    for (int j = 0; j < n; ++j) mx = sycl::fmax(mx, scaled(j));
++    if (mx > -std::numeric_limits<float>::infinity())
++      for (int j = 0; j < n; ++j) sum += sycl::exp(scaled(j) - mx);
++    out[2 * i] = mx, out[2 * i + 1] = sum;
++  });
++  q.memcpy(rs_host_ + cap, out, static_cast<size_t>(rows) * 2 * CH * 4).wait();
++  sums.assign(rs_host_ + cap, rs_host_ + cap + static_cast<size_t>(rows) * 2 * CH);
++  return CH;
++}
++
+ std::vector<uint16_t> Model::residual(int card, int rows) {
+   std::vector<uint16_t> v(static_cast<size_t>(rows) * cfg_.hidden);
+   fab_.compute(static_cast<size_t>(card)).memcpy(v.data(), head_->card(card).res, v.size() * 2).wait();
+diff --git a/src/arch/qwen35/mtp.cpp b/src/arch/qwen35/mtp.cpp
+index 7f3b104..c9e62eb 100644
+--- a/src/arch/qwen35/mtp.cpp
++++ b/src/arch/qwen35/mtp.cpp
+@@ -5,6 +5,9 @@
+ #include <stdexcept>
+ #include <string>
+ 
++#include "xenithium/arch/nemotron/arch.hpp"
++#include "xenithium/arch/nemotron/moe.hpp"
++#include "xenithium/arch/qwen35/attn.hpp"
+ #include "xenithium/kernels/drafter/dflash.hpp"
+ #include "xenithium/kernels/head/head.hpp"
+ #include "xenithium/kernels/gemm/mlp.hpp"
+@@ -27,6 +30,7 @@ int pass_rows_of(const MtpOptions &opt) { return opt.rows > 0 ? opt.rows : Mtp::
+ int cat_rows_of(const MtpOptions &opt) { return std::max({pass_rows_of(opt), opt.prefill_rows, opt.kv_defer}); }
+ // the drafter's attention layer on card `card`: the target's attention shape with the drafter's KV
+ k::GqaShape attn_shape_of(const Config &cfg, int cards, int card, k::QsaKv kv) {
++  if (cfg.nemotron) return AttnSet::layout(cfg, cards, kv).shape_of(card);  // the target's own attention shape
+   return k::GqaShape{cfg.hidden, cfg.q_heads, cfg.kv_heads, cards, card, static_cast<float>(cfg.rms_eps), kv};
+ }
+ }  // namespace
+@@ -41,7 +45,7 @@ size_t MtpBytes::scratch() const {
+   size_t b = card_alloc_bytes(chain_hidden) + card_alloc_bytes(chain_tokens) + card_alloc_bytes(attn_y) + card_alloc_bytes(attn_q) +
+              card_alloc_bytes(attn_part) + card_alloc_bytes(attn_o) + card_alloc_bytes(attn_partial) + kPassRowBuffers * card_alloc_bytes(row) +
+              card_alloc_bytes(part) + card_alloc_bytes(gate_up) + card_alloc_bytes(h) + 2 * (card_alloc_bytes(logits) + card_alloc_bytes(tokens)) +
+-             card_alloc_bytes(cat) + wire_inbox.value_or(0) + card_alloc_bytes(wire_error);
++             card_alloc_bytes(cat) + wire_inbox.value_or(0) + card_alloc_bytes(wire_error) + moe_scratch;
+   if (deferred) {
+     const MtpDeferredBytes &d = *deferred;
+     b += card_alloc_bytes(d.a) + card_alloc_bytes(d.b) + card_alloc_bytes(d.part) + card_alloc_bytes(d.pos4) + card_alloc_bytes(d.attn_y) +
+@@ -84,24 +88,37 @@ MtpBytes Mtp::bytes_of(const Config &cfg, int cards, int card, const MtpOptions
+           .wire_inbox = bytes_if(cards > 1, [&] { return k::pair_wire_words(cfg.hidden) * 4; }),
+           .wire_error = kStatusWordsBytes,
+           .noise = static_cast<size_t>(opt.slots) * sizeof(k::DraftNoiseRec),
+-          .deferred = opt.kv_defer > 0 ? std::optional(deferred()) : std::nullopt};
++          .deferred = opt.kv_defer > 0 ? std::optional(deferred()) : std::nullopt,
++          .moe_scratch = cfg.nemotron ? arch::nemotron::moe_scratch_bytes(cfg, rows) : 0};
+ }
+ 
+ Mtp::Mtp(Fabric &fab, const std::string &dir, const Config &cfg, int64_t capacity, const std::vector<const bf16 *> &rope, const MtpOptions &opt)
+-    : fab_(fab), cfg_(cfg), opt_(opt) {
++    : fab_(fab), cfg_(cfg), opt_(opt), plain_(cfg.nemotron ? 2 : 0) {
+   const int C = static_cast<int>(fab.size());
+   if (C < 1 || C > 2) throw std::runtime_error("qwen35 mtp: runs on one card (TP1) or two (TP2)");
+-  if (cfg.mtp_layers != 1 || cfg.mtp_dedicated_embeddings) throw std::runtime_error("qwen35 mtp: one layer with the target's embeddings expected");
++  const bool nemo = cfg.nemotron;
++  if (!nemo && (cfg.mtp_layers != 1 || cfg.mtp_dedicated_embeddings)) throw std::runtime_error("qwen35 mtp: one layer with the target's embeddings expected");
++  if (nemo && (C != 1 || opt.dir.empty())) throw std::invalid_argument("qwen35 mtp: arch nemotron's drafter runs on one card, from its own folder (MtpOptions::dir)");
+   if (capacity % k::kQsaPage || capacity > k::kQsaMaxTokens) throw std::runtime_error("qwen35 mtp: capacity");
+   if (opt.slots < 1 || opt.slots > k::kSegs16) throw std::invalid_argument("qwen35 mtp: slots 1..16");  // 16-row steps
+   if (opt.rows < 0 || opt.rows > kRows) throw std::invalid_argument("qwen35 mtp: rows 0..kRows");
+   rows_ = pass_rows_of(opt);
+   if (rope.size() != static_cast<size_t>(C)) throw std::invalid_argument("qwen35 mtp: one rope table per card");
+   cap_ = capacity;
+-  const model::Checkpoint ck = model::Checkpoint::open(dir);
++  const model::Checkpoint ck = model::Checkpoint::open(nemo ? opt.dir : dir);
+   dense_ = std::make_unique<load::DenseStore>(fab);
+   std::vector<std::pair<int64_t, int64_t>> head_rows;
+-  if (opt.vocab > 0) {  // the draft vocabulary: ids [0, K) + 128 rows at the first eos rounded down to 64
++  if (opt.vocab > 0 && nemo) {
++    // arch nemotron's draft vocabulary: token ids [0, K + 128) of the target's lm_head (its special tokens are the lowest ids, so no
++    // second range; the head's rows are in the target's folder, not the drafter's)
++    if (opt.vocab % 32 || opt.vocab + 128 > cfg.vocab) throw std::invalid_argument("qwen35 mtp: draft vocabulary K a multiple of 32, K + 128 <= the vocabulary");
++    sub_k_ = opt.vocab, sub_s0_ = opt.vocab;  // virtual index = token id
++    model::DenseSpec sp;
++    sp.name = "lm_head.weight", sp.split = model::DenseSpec::Split::rows, sp.store = opt.dense_bytes == 1 ? model::DenseSpec::Store::i8 : model::DenseSpec::Store::bf16;
++    sp.row_ranges = {{0, opt.vocab + 128}}, sp.key = kMtpHeadKey, sp.comp = model::Component::mtp, sp.layer = 0;
++    head_store_ = std::make_unique<load::DenseStore>(fab);
++    head_store_->load(model::Checkpoint::open(dir), {sp}, opt.threads);
++  } else if (opt.vocab > 0) {  // the draft vocabulary: ids [0, K) + 128 rows at the first eos rounded down to 64
+     if (opt.vocab % 32 || cfg.eos.empty()) throw std::invalid_argument("qwen35 mtp: draft vocabulary K a multiple of 32, and an eos id");
+     head_rows = draft_vocab_rows(opt.vocab, cfg.eos);
+     const int64_t s0 = head_rows.back().first;
+@@ -109,7 +126,11 @@ Mtp::Mtp(Fabric &fab, const std::string &dir, const Config &cfg, int64_t capacit
+     sub_k_ = opt.vocab;
+     sub_s0_ = static_cast<int>(s0);
+   }
+-  dense_->load(ck, mtp_dense_plan(ck, opt.dense_bytes, head_rows, opt.head_w4), opt.threads);
++  dense_->load(ck, nemo ? arch::nemotron::mtp_dense_plan(ck, cfg) : mtp_dense_plan(ck, opt.dense_bytes, head_rows, opt.head_w4), opt.threads);
++  if (nemo) {  // the layer's MLP: one MoE block, its experts read from the drafter's folder
++    moe_ = std::make_unique<arch::nemotron::MoeSet>(fab, ck, *dense_, arch::nemotron::mtp_moe_config(cfg), opt.threads);
++    moe_->reserve_rows(rows_);
++  }
+   const int H = cfg.hidden;
+   ipc_ = cfg.inter / C;
+   const std::string M = "mtp.", L = "mtp.layers.0.";
+@@ -126,20 +147,32 @@ Mtp::Mtp(Fabric &fab, const std::string &dir, const Config &cfg, int64_t capacit
+     cd.in_ln = vec(L + "input_layernorm.weight");
+     cd.post_ln = vec(L + "post_attention_layernorm.weight");
+     cd.fc = at(M + "fc.weight").dense();
+-    cd.gate_up = at(L + "mlp.gate_proj.weight").dense();
+-    cd.down = at(L + "mlp.down_proj.weight").dense();
+     const k::GqaShape s = attn_shape_of(cfg, C, c, opt.kv);
+     shape_.push_back(s);
+-    cd.attn.qkv_d = at(L + "self_attn.q_proj.weight").dense();
+-    cd.attn.o_d = at(L + "self_attn.o_proj.weight").dense();
+-    cd.attn.q_norm = vec(L + "self_attn.q_norm.weight");
+-    cd.attn.k_norm = vec(L + "self_attn.k_norm.weight");
+-    if (cd.fc.n != H || cd.fc.k != 2 * H / C || cd.gate_up.n != 2 * ipc_ || cd.gate_up.k != H || cd.down.n != H || cd.down.k != ipc_ ||
+-        cd.attn.qkv_d.n != s.qkv_n() || cd.attn.qkv_d.k != H || cd.attn.o_d.n != H || cd.attn.o_d.k != s.o_k())
+-      throw std::runtime_error("qwen35 mtp: unexpected drafter slice shapes");
++    if (nemo) {  // int4 g64 as the target's attention: q with k and v behind it, and o
++      auto w4 = [&](const char *mod) {
++        const load::W4Weights v = at(L + "self_attn." + mod + ".weight_packed").w4();
++        k::W4Mat m;
++        m.w = v.w, m.scales = v.scales, m.n = v.n, m.k = v.k;
++        return m;
++      };
++      cd.attn.qkv = w4("q_proj"), cd.attn.o = w4("o_proj");
++      if (cd.fc.n != H || cd.fc.k != 2 * H || cd.attn.qkv.n != s.qkv_n() || cd.attn.qkv.k != H || cd.attn.o.n != H || cd.attn.o.k != s.o_k())
++        throw std::runtime_error("qwen35 mtp: unexpected drafter shapes (arch nemotron)");
++    } else {
++      cd.gate_up = at(L + "mlp.gate_proj.weight").dense();
++      cd.down = at(L + "mlp.down_proj.weight").dense();
++      cd.attn.qkv_d = at(L + "self_attn.q_proj.weight").dense();
++      cd.attn.o_d = at(L + "self_attn.o_proj.weight").dense();
++      cd.attn.q_norm = vec(L + "self_attn.q_norm.weight");
++      cd.attn.k_norm = vec(L + "self_attn.k_norm.weight");
++      if (cd.fc.n != H || cd.fc.k != 2 * H / C || cd.gate_up.n != 2 * ipc_ || cd.gate_up.k != H || cd.down.n != H || cd.down.k != ipc_ ||
++          cd.attn.qkv_d.n != s.qkv_n() || cd.attn.qkv_d.k != H || cd.attn.o_d.n != H || cd.attn.o_d.k != s.o_k())
++        throw std::runtime_error("qwen35 mtp: unexpected drafter slice shapes");
++    }
+     cd.rope = rope[static_cast<size_t>(c)];
+     if (sub_k_ > 0) {
+-      head_w_.push_back(lm_mat(at(kMtpHeadKey)));
++      head_w_.push_back(lm_mat(head_store_ ? head_store_->at(c, kMtpHeadKey) : at(kMtpHeadKey)));
+       head_n_ = (sub_k_ + 128) / C;
+       if (head_w_.back().n != head_n_ || head_w_.back().k != H) throw std::runtime_error("qwen35 mtp: draft head slice shape");
+     }
+@@ -235,6 +268,9 @@ Mtp::~Mtp() {
+ size_t Mtp::card_bytes(int c) const {
+   size_t b = bytes_[static_cast<size_t>(c)];
+   for (const auto &kv : dense_->stats().card_bytes[static_cast<size_t>(c)]) b += kv.second;
++  if (moe_) b += moe_->bytes(c) + moe_->rows_bytes(c);
++  if (head_store_)
++    for (const auto &kv : head_store_->stats().card_bytes[static_cast<size_t>(c)]) b += kv.second;
+   return b;
+ }
+ 
+@@ -301,6 +337,20 @@ void Mtp::gather_chain(int which, const std::vector<int> &src) {
+   }
+ }
+ 
++void Mtp::gather_rows(const std::vector<const bf16 *> &h, const int32_t *ids, const std::vector<int> &src) {
++  const int H = cfg_.hidden;
++  if (src.empty() || src.size() > static_cast<size_t>(k::kSegs16) || h.size() != cards_.size()) throw std::invalid_argument("qwen35 mtp: chain rows 1..16");
++  for (size_t c = 0; c < cards_.size(); ++c) {
++    Card &cd = cards_[c];
++    auto &q = fab_.compute(c);
++    for (size_t i = 0; i < src.size(); ++i) {
++      if (src[i] < 0 || src[i] >= rows_) throw std::invalid_argument("qwen35 mtp: chain source row");
++      q.memcpy(cd.gh + i * H, h[c] + static_cast<size_t>(src[i]) * H, static_cast<size_t>(H) * 2);
++      q.memcpy(cd.gid + i, ids + src[i], 4);
++    }
++  }
++}
++
+ void Mtp::set_noise(int slot, uint64_t key, uint64_t pos, float inv_t) {
+   if (slot < 0 || slot >= opt_.slots) return;
+   if (noise_host_.size() != static_cast<size_t>(opt_.slots)) noise_host_.assign(static_cast<size_t>(opt_.slots), k::DraftNoiseRec{});
+@@ -332,32 +382,37 @@ void Mtp::pass(Head &head, int rows, const std::vector<const bf16 *> &h, const s
+     const k::PairWire *wire = C > 1 ? &cd.wire : nullptr;
+     if (C == 1) {  // TP1: both halves on the card, fc over the whole k (one fp32 sum, rounded once as the pair's)
+       head.gather_on(q, 0, ids[0], rows, cd.e);
+-      k::rms_norm(q, rows, H, cd.e, nullptr, nullptr, cd.norm_e, eps, cd.xin);
+-      k::rms_norm(q, rows, H, const_cast<bf16 *>(h[c]), nullptr, nullptr, cd.norm_h, eps, cd.xn);
++      k::rms_norm(q, rows, H, cd.e, nullptr, nullptr, cd.norm_e, eps, cd.xin, plain_);
++      k::rms_norm(q, rows, H, const_cast<bf16 *>(h[c]), nullptr, nullptr, cd.norm_h, eps, cd.xn, plain_);
+       concat(q, rows, cd.xin, cd.xn);
+       k::dense_gemm(q, rows, cd.cat, cd.fc, cd.part);
+     } else {
+       if (c == 0) {  // the embedding half of fc
+         head.gather_on(q, 0, ids[0], rows, cd.e);
+-        k::rms_norm(q, rows, H, cd.e, nullptr, nullptr, cd.norm_e, eps, cd.xin);
++        k::rms_norm(q, rows, H, cd.e, nullptr, nullptr, cd.norm_e, eps, cd.xin, plain_);
+       } else {  // the hidden half (rms_norm does not write res without an add)
+-        k::rms_norm(q, rows, H, const_cast<bf16 *>(h[c]), nullptr, nullptr, cd.norm_h, eps, cd.xin);
++        k::rms_norm(q, rows, H, const_cast<bf16 *>(h[c]), nullptr, nullptr, cd.norm_h, eps, cd.xin, plain_);
+       }
+       k::dense_gemm(q, rows, cd.xin, cd.fc, cd.part);
+     }
+     k::pair_reduce(q, rows, H, cd.part, wire, p_fc, cd.res);
+-    k::rms_norm(q, rows, H, cd.res, nullptr, nullptr, cd.in_ln, eps, cd.xn);
++    k::rms_norm(q, rows, H, cd.res, nullptr, nullptr, cd.in_ln, eps, cd.xn, plain_);
+     // a KV-only pass stops after the K / V rows (no attention, o or two-card sum: its output is unused)
+     k::GqaStep st{rec[c], pos_bound, k::kSegRec, seg_rows};
+     st.kv_only = kv_only;
+     k::gqa_decode(q, shape_[c], rows, cd.xn, cd.attn, cd.kv, cd.rope, st, cd.asc, wire, p_attn, kv_only ? nullptr : cd.mix);
+     if (kv_only) continue;
+-    k::rms_norm(q, rows, H, cd.res, cd.mix, nullptr, cd.post_ln, eps, cd.xn);
++    k::rms_norm(q, rows, H, cd.res, cd.mix, nullptr, cd.post_ln, eps, cd.xn, plain_);
++    if (moe_) {  // arch nemotron: the MoE block, then the final norm over res + its output
++      moe_->run(0, rows, {cd.xn});
++      k::rms_norm(q, rows, H, cd.res, moe_->out(0), nullptr, cd.norm_out, eps, cd.hout[which], plain_);
++      continue;
++    }
+     k::dense_gemm(q, rows, cd.xn, cd.gate_up, cd.gu);
+     k::swiglu(q, rows, ipc_, cd.gu, cd.h);
+     k::dense_gemm(q, rows, cd.h, cd.down, cd.part);
+     k::pair_reduce(q, rows, H, cd.part, wire, p_mlp, cd.mlp);
+-    k::rms_norm(q, rows, H, cd.res, cd.mlp, nullptr, cd.norm_out, eps, cd.hout[which]);
++    k::rms_norm(q, rows, H, cd.res, cd.mlp, nullptr, cd.norm_out, eps, cd.hout[which], plain_);
+   }
+   if (kv_only) return;  // one sum (fc p): the next pass starts at p ^ 1
+   std::vector<const bf16 *> x(C);
+@@ -406,21 +461,21 @@ void Mtp::prefill_kv(Head &head, int m, const std::vector<const bf16 *> &h, cons
+     if (C == 1) {  // TP1: [norm(e) | norm(h)] into the card's concat rows, fc over the whole k
+       if (m > cat_rows_) throw std::invalid_argument("qwen35 mtp: prefill rows past MtpOptions::prefill_rows");
+       head.gather_on(q, 0, ids_host_, m, b.a);
+-      k::rms_norm(q, m, H, b.a, nullptr, nullptr, cd.norm_e, eps, b.b);
+-      k::rms_norm(q, m, H, const_cast<bf16 *>(h[c]), nullptr, nullptr, cd.norm_h, eps, b.a);
++      k::rms_norm(q, m, H, b.a, nullptr, nullptr, cd.norm_e, eps, b.b, plain_);
++      k::rms_norm(q, m, H, const_cast<bf16 *>(h[c]), nullptr, nullptr, cd.norm_h, eps, b.a, plain_);
+       concat(q, m, b.b, b.a);
+       k::pf_dense(q, m, cd.fc, cd.cat, 2 * H, k::PfOut{b.part, nullptr, H});
+     } else {
+       if (c == 0) {
+         head.gather_on(q, 0, ids_host_, m, b.a);
+-        k::rms_norm(q, m, H, b.a, nullptr, nullptr, cd.norm_e, eps, b.b);
++        k::rms_norm(q, m, H, b.a, nullptr, nullptr, cd.norm_e, eps, b.b, plain_);
+       } else {
+-        k::rms_norm(q, m, H, const_cast<bf16 *>(h[c]), nullptr, nullptr, cd.norm_h, eps, b.b);
++        k::rms_norm(q, m, H, const_cast<bf16 *>(h[c]), nullptr, nullptr, cd.norm_h, eps, b.b, plain_);
+       }
+       k::pf_dense(q, m, cd.fc, b.b, H, k::PfOut{b.part, nullptr, H});
+     }
+     k::pair_reduce_rows(q, m, H, b.part, b.wire, parity, b.a);
+-    k::rms_norm(q, m, H, b.a, nullptr, nullptr, cd.in_ln, eps, b.b);
++    k::rms_norm(q, m, H, b.a, nullptr, nullptr, cd.in_ln, eps, b.b, plain_);
+     k::GqaCache kv = cd.kv;  // the slot's pages, as one sequence
+     kv.pages += static_cast<size_t>(slot) * kv.slot_pages;
+     kv.slot_pages = 0;
+@@ -500,21 +555,21 @@ void Mtp::flush(Head &head, int slot, int m) {
+     q.parallel_for<MtpPos4K>(sycl::range<1>(static_cast<size_t>(words)), [=](sycl::id<1> id) { w[id[0]] = base + 4 * static_cast<int>(id[0]); });
+     if (cards_.size() == 1) {  // TP1: both halves here, fc over the whole k
+       head.gather_on(q, 0, cd.bl_ids + static_cast<size_t>(slot) * B, m, cd.fl_a);
+-      k::rms_norm(q, m, H, cd.fl_a, nullptr, nullptr, cd.norm_e, eps, cd.fl_b);
+-      k::rms_norm(q, m, H, cd.bl_h + static_cast<size_t>(slot) * B * H, nullptr, nullptr, cd.norm_h, eps, cd.fl_a);
++      k::rms_norm(q, m, H, cd.fl_a, nullptr, nullptr, cd.norm_e, eps, cd.fl_b, plain_);
++      k::rms_norm(q, m, H, cd.bl_h + static_cast<size_t>(slot) * B * H, nullptr, nullptr, cd.norm_h, eps, cd.fl_a, plain_);
+       concat(q, m, cd.fl_b, cd.fl_a);
+       k::pf_dense(q, m, cd.fc, cd.cat, 2 * H, k::PfOut{cd.fl_part, nullptr, H});
+     } else {
+       if (c == 0) {
+         head.gather_on(q, 0, cd.bl_ids + static_cast<size_t>(slot) * B, m, cd.fl_a);
+-        k::rms_norm(q, m, H, cd.fl_a, nullptr, nullptr, cd.norm_e, eps, cd.fl_b);
++        k::rms_norm(q, m, H, cd.fl_a, nullptr, nullptr, cd.norm_e, eps, cd.fl_b, plain_);
+       } else {
+-        k::rms_norm(q, m, H, cd.bl_h + static_cast<size_t>(slot) * B * H, nullptr, nullptr, cd.norm_h, eps, cd.fl_b);
++        k::rms_norm(q, m, H, cd.bl_h + static_cast<size_t>(slot) * B * H, nullptr, nullptr, cd.norm_h, eps, cd.fl_b, plain_);
+       }
+       k::pf_dense(q, m, cd.fc, cd.fl_b, H, k::PfOut{cd.fl_part, nullptr, H});
+     }
+     k::pair_reduce_rows(q, m, H, cd.fl_part, cards_.size() > 1 ? &cd.fl_wire : nullptr, par, cd.fl_a);
+-    k::rms_norm(q, m, H, cd.fl_a, nullptr, nullptr, cd.in_ln, eps, cd.fl_b);
++    k::rms_norm(q, m, H, cd.fl_a, nullptr, nullptr, cd.in_ln, eps, cd.fl_b, plain_);
+     k::GqaCache kv = cd.kv;  // the slot's pages, as one sequence
+     kv.pages += static_cast<size_t>(slot) * kv.slot_pages;
+     kv.slot_pages = 0;
+diff --git a/src/arch/qwen35/serve.cpp b/src/arch/qwen35/serve.cpp
+index 119c721..61d7525 100644
+--- a/src/arch/qwen35/serve.cpp
++++ b/src/arch/qwen35/serve.cpp
+@@ -59,8 +59,17 @@ serve::Options resolve(serve::Options o, std::string_view arch_id) {
+   if (muse && o.drafter != 0 && !o.drafter_model.empty())
+     o.drafter_tree = 0, o.drafter_tree_seqs = 1, o.drafter_tree_noise = "off", o.drafter_wide = 0,
+     o.drafter_mtp_from = 0, o.draft_vocab = 0;
+-  if (nemotron) {  // no drafter yet, text only; its int4 matrices are affine (a symmetric g64 store): the dequantised prefill GEMMs
+-    o.drafter_model.clear(), o.drafter = 0;
++  if (nemotron) {  // text only; its int4 matrices are affine (a symmetric g64 store): the dequantised prefill GEMMs
++    // its drafter is the MTP layer of a checkpoint folder of its own (--drafter-model): chains over the whole lm_head, alone. Lookup
++    // (copy) drafting stays off: it only runs with a drafter, and on vLLM it dropped a line from this model's edits in 3 of 5 runs
++    if (o.drafter_model.empty()) o.drafter = 0;
++    if (o.drafter == 0) o.drafter_model.clear();
++    o.drafter_tree = 0, o.drafter_tree_seqs = 1, o.drafter_tree_noise = "off", o.drafter_wide = 0, o.drafter_mtp_from = 0, o.drafter_int4 = 0;
++    // no draft vocabulary: ids [0, K) lose more accepted drafts than the smaller head saves (one B70, 10 chats: 77 % accepted over the
++    // whole head, 73 % at K 65,536, 68 % at 32,768; the passes 3.7 -> 2.9 ms)
++    o.draft_vocab = 0;
++    o.lookup = 0;
++    o.mtp_depth = std::min(o.mtp_depth, 3);
+     if (o.prefill_w4 == "a8") o.prefill_w4 = "dequant";
+     // its q and k are not normed: int8 q codes are off by up to 0.16 of a row's rms (test_gqa_flint's data), not 0.03. "fast" is bf16 q
+     // with P hi only here (model_options): within 0.012, as close to the exact answers over whole texts, 9 % faster at 142K tokens
+@@ -250,7 +259,8 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
+   mo.attn_select = o.attn_select;
+   if (o.attn_select > 0 && !flint && o.select_heads == "auto") mo.select_self = kSelectSelfSteps;
+   mo.prefill_select = o.prefill_select;
+-  if (o.drafter != 0 && !o.drafter_model.empty()) {
++  if (c.nemotron) mo.mtp_dir = o.drafter_model;  // its MTP layer's own folder, not a block drafter
++  if (o.drafter != 0 && !o.drafter_model.empty() && !c.nemotron) {
+     if (!DFlashConfig::is_dflash(o.drafter_model)) throw serve::OptionError(backend_rule(BackendRule::drafter_not_block),
+                                "--drafter-model " + o.drafter_model + ": config.json names no block drafter (" + block_drafter_arch_names() + ")");
+     mo.dflash_dir = o.drafter_model;
+@@ -267,6 +277,10 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
+   // Depth 4..6 needs a 5- to 7-row verify: raise the GDN pending logs to 8 rows. DFlash / DSpine already do.
+   if (o.drafter != 0 && o.drafter_model.empty() && o.mtp_depth > 3) mo.rows8 = true;
+   std::vector<int> want;
++  if (c.nemotron && o.drafter != 0 && serve::parse_draft_depths(o.draft_depths, want))
++    for (int x : want)
++      if (x > 3) throw serve::OptionError(backend_rule(BackendRule::drafter_not_block), "--draft-depths: arch nemotron verifies at most 3 drafts a stream (Mamba-2 replays 4 rows)");
++  want.clear();
+   if (o.drafter != 0 && o.drafter_model.empty() && serve::parse_draft_depths(o.draft_depths, want))
+     for (int x : want)
+       if (x > 3) mo.rows8 = true;
+@@ -322,7 +336,7 @@ memory::Demand demand_of(const serve::Options &opt, const model::ModelConfig &cf
+   const model::Budget b = arch->budget(ck, p);
+   // the drafters: the MTP layer (the dense 27B's own; with a block drafter only when --drafter-mtp-from > 0), DFlash 2 / DSpine
+   int block = 0;  // 1 DFlash 2, 2 DSpine
+-  if (o.drafter != 0 && !o.drafter_model.empty() && !llama) {
++  if (o.drafter != 0 && !o.drafter_model.empty() && !llama && !c.nemotron) {
+     if (!DFlashConfig::is_dflash(o.drafter_model)) throw serve::OptionError(backend_rule(BackendRule::drafter_not_block),
+                                "--drafter-model " + o.drafter_model + ": config.json names no block drafter (" + block_drafter_arch_names() + ")");
+     const DFlashConfig dc = DFlashConfig::load(o.drafter_model, o.seg_rows >= 16 ? 16 : 8);
+@@ -347,8 +361,14 @@ memory::Demand demand_of(const serve::Options &opt, const model::ModelConfig &cf
+   const std::vector<size_t> dense_bytes = load::dense_card_bytes(ck, dense_plan_of(ck, *arch, mo), C);
+   const int chunk = o.prefill_chunk > 0 ? o.prefill_chunk : 2048;
+   // the MTP layer as its load reads it (its matrices and the draft vocabulary's head rows in their load format)
+-  const size_t mtp_bytes =
+-      mtp ? load::dense_card_bytes(ck, mtp_dense_plan(ck, mo.mtp_dense_bytes, draft_vocab_rows(mo.mtp_vocab, c.eos), draft_rows_w4(mo)), C).front() : 0;
++  size_t mtp_bytes = 0;
++  if (mtp && c.nemotron) {  // its own folder: the dense tensors and one MoE layer
++    const auto dck = model::Checkpoint::open(o.drafter_model);
++    mtp_bytes = load::dense_card_bytes(dck, arch::nemotron::mtp_dense_plan(dck, c), C).front() + arch::nemotron::moe_layer_bytes(c);
++    if (mo.mtp_vocab > 0) mtp_bytes += static_cast<size_t>(mo.mtp_vocab + 128) * static_cast<size_t>(c.hidden) * static_cast<size_t>(mo.mtp_dense_bytes);  // its draft rows of the lm_head
++  } else if (mtp) {
++    mtp_bytes = load::dense_card_bytes(ck, mtp_dense_plan(ck, mo.mtp_dense_bytes, draft_vocab_rows(mo.mtp_vocab, c.eos), draft_rows_w4(mo)), C).front();
++  }
+   // the block drafter as its load builds it: weights in their load format, per-slot rings, rope and prompt rows
+   std::optional<arch::DFlashVram> drafter;
+   if (block) drafter = arch::DFlash::vram(o.drafter_model, o.model_dir, c.eos, C, slot_capacity(mo), dflash_options_of(mo, llama || flint));
+@@ -449,6 +469,7 @@ memory::Demand demand_of(const serve::Options &opt, const model::ModelConfig &cf
+                  .bytes_per_token = kvb,
+                  .page_tokens = kPage,
+                  .asked_tokens = std::max<int64_t>(o.kv_pool_tokens, 0),
++                 .most_tokens = kv_pool_pages_max(c.kv_heads / C) * kPage,
+                  .rings_gib = rings / G,
+                  .first_check_keep_gib = kFirstUseKeepGib - later,
+                  .auto_keep_gib = reserve},
+@@ -480,7 +501,8 @@ class Backend final : public serve::Backend {
+     if (!o_.lora.empty())  // a bad adapter ends the start here (exit 2), before the cards are opened
+       lora_vram(o_, c, mo.mlp_columns, mo.prefill_chunk);
+     loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
+-    const bool pf_prof = util::env_flag("XEN_PF_PROFILE");  // diagnostic: profiling queues + the per-stage prefill times
++    // diagnostic: profiling queues + the per-stage prefill times (XEN_DEC_PROFILE: + a decode step's launch sums every 50 steps)
++    const bool pf_prof = util::env_flag("XEN_PF_PROFILE") || util::env_flag("XEN_DEC_PROFILE");
+     fab_ = std::make_unique<Fabric>(*loader_, serve::cards_for(*loader_, o_.tp, o_.card, arch_id, true), pf_prof);  // queue profiling only for XEN_PF_PROFILE
+     mo.loader = loader_.get();
+     mo.later_bytes = muse ? mvp.bytes : vp.bytes;  // the tower loads after the model: its VRAM stays free in the load's KV checks
+@@ -542,6 +564,7 @@ class Backend final : public serve::Backend {
+     const bool block = o_.drafter != 0 && !o_.drafter_model.empty();
+     return serve::drafter_name(block ? o_.drafter_model : std::string(), o_.drafter != 0 && (!block || o_.drafter_mtp_from > 0));
+   }
++  bool lookup_drafting() const override { return o_.lookup > 0; }  // (resolve(): arch nemotron serves without it)
+   int64_t vocab() const override { return model_->config().vocab; }
+   double prefill_part_ms() const override { return 25; }
+ 
+diff --git a/src/core/batch_engine.cpp b/src/core/batch_engine.cpp
+index 409de63..7f52c3d 100644
+--- a/src/core/batch_engine.cpp
++++ b/src/core/batch_engine.cpp
+@@ -597,7 +597,8 @@ void BatchEngine::sample_rows(std::vector<Pick> &picks) {
+     Pick &p = picks[i];
+     Req &r = *p.r;
+     if (p.cn > 0) {  // candidates (no logprobs); -1 = nothing finite kept, or a mask they cannot decide: the full row below
+-      p.tok = r.constraint ? masked_pick(r, p.cid, p.cval, p.cn, p.cmasked) : r.sampler->sample_cands(p.cid, p.cval, p.cn);
++      if (p.csum && top_p_cands(r)) p.tok = r.sampler->sample_cands_top_p(p.cid, p.cval, p.cn, p.cn / (cand_T_ * 16), p.csum, cand_chunks_);
++      else p.tok = r.constraint ? masked_pick(r, p.cid, p.cval, p.cn, p.cmasked) : r.sampler->sample_cands(p.cid, p.cval, p.cn);
+       return;
+     }
+     const uint64_t *allowed = r.constraint ? r.constraint->allowed() : nullptr;
+@@ -609,11 +610,33 @@ void BatchEngine::sample_rows(std::vector<Pick> &picks) {
+   });
+ }
+ 
++bool BatchEngine::top_p_cands(const Req &r) const {
++  return cand_top_p_ && r.sampler && !r.constraint && !r.sampler->cands_ok(cand_T_) && r.sampler->cands_ok_top_p();
++}
++
++bool BatchEngine::fetch_row_sums(int rows) {
++  cand_chunks_ = m_.row_exp_sums(rows, cand_inv_t_.data(), cand_sums_);
++  return cand_chunks_ > 0;
++}
++
+ int BatchEngine::cands_for(const std::vector<const Req *> &reqs) const {
++  cand_top_p_ = false;
+   const int tmax = m_.cand_tiles();
+   if (tmax <= 0) return 0;
++  // top_p alone on candidate rows, where the model offers the rows' exp sums: every tile there is, and no token mask in the step
++  bool top_p = false, constrained = false;
++  static const bool top_p_off = util::env_text("XEN_TOP_P_CANDS").value_or("") == "0";  // diagnostic: those requests on full rows
++  if (m_.offers_row_sums() && !top_p_off)
++    for (const Req *r : reqs)
++      if (r->host && r->sampler && !r->constraint && r->params.logprobs < 0 && !r->sampler->cands_ok(tmax) && r->sampler->cands_ok_top_p()) top_p = true;
++  for (const Req *r : reqs) constrained |= r->host && r->constraint != nullptr;
++  if (top_p && constrained) top_p = false;
+   int T = 0;
+   for (const Req *r : reqs) {
++    if (top_p && r->host && r->sampler && r->params.logprobs < 0 && !r->sampler->cands_ok(tmax) && r->sampler->cands_ok_top_p()) {
++      T = tmax;
++      continue;
++    }
+     if (!r->host) continue;
+     // logprobs of a candidate row come from the model's records (device_logprobs)
+     const bool lp_ok = r->params.logprobs < 0 || (m_.device_logprobs() && r->params.logprobs <= kDevLpTop);
+@@ -630,6 +653,7 @@ int BatchEngine::cands_for(const std::vector<const Req *> &reqs) const {
+     if (!r->sampler->cands_ok(tmax)) return 0;
+     T = std::max(T, r->params.top_k);
+   }
++  cand_top_p_ = top_p && T > 0;
+   return T;
+ }
+ 
+@@ -899,6 +923,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
+     segs.push_back({r.slot, t, rr[static_cast<size_t>(k)], tree ? r.tree.data() : nullptr});
+     host |= r.host;
+   }
++  const auto tp_verify = clock::now();  // (XEN_STEP_PARTS)
+   m_.verify(segs);
+   // the rows' masks while the cards verify (the picks below wait for them)
+   int cand_T = 0;
+@@ -920,13 +945,24 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
+   }
+   std::vector<int32_t> dev(static_cast<size_t>(rows));
+   m_.picks(rows, dev.data());
++  const auto tp_picks = clock::now();
+   // when every host request reads only its top_k, each row's candidates (both cards' top T tiles) instead of the
+   // whole rows; cn = candidates per row, 0 = full rows in logits_
+   int cn = 0;
+   if (host) {
+     if (cand_T > 0) cand_T_ = cand_T, cn = cands_masked(rows, cand_T, masks);
+     else m_.logits(rows, logits_);
++    if (cn > 0 && cand_top_p_) {  // the rows' exp sums at their requests' temperatures
++      cand_inv_t_.assign(static_cast<size_t>(rows), 1.0f);
++      for (int k = 0; k < N; ++k) {
++        const Req &r = *active_[dec[static_cast<size_t>(k)]];
++        if (!top_p_cands(r)) continue;
++        for (int j = 0; j < rr[static_cast<size_t>(k)]; ++j) cand_inv_t_[static_cast<size_t>(off[static_cast<size_t>(k)] + j)] = 1.0f / r.params.temperature;
++      }
++      if (!fetch_row_sums(rows)) cn = 0, m_.logits(rows, logits_);
++    }
+   }
++  const auto tp_rows = clock::now();
+   // device logprobs: every row of a greedy request that wants them (its token there is the pick)
+   std::vector<TokenLogprob> dlp;
+   bool any_dlp = false;
+@@ -963,8 +999,11 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
+       const auto [k, j] = jobs[q];
+       Req &r = *active_[dec[static_cast<size_t>(k)]];
+       const size_t row_i = static_cast<size_t>(off[static_cast<size_t>(k)]) + static_cast<size_t>(j);
+-      if (cn > 0) {  // every host request here is a plain top_k sampler (cands_for)
+-        r.sampler->prepare_cands(cand_ids_.data() + row_i * cn, cand_vals_.data() + row_i * cn, cn, r.prep[static_cast<size_t>(j)]);
++      if (cn > 0) {  // every host request here is a plain top_k sampler, or one with top_p alone (cands_for)
++        if (top_p_cands(r))
++          r.sampler->prepare_cands_top_p(cand_ids_.data() + row_i * cn, cand_vals_.data() + row_i * cn, cn, cn / (cand_T_ * 16),
++                                         cand_sums_.data() + row_i * 2 * static_cast<size_t>(cand_chunks_), cand_chunks_, r.prep[static_cast<size_t>(j)]);
++        else r.sampler->prepare_cands(cand_ids_.data() + row_i * cn, cand_vals_.data() + row_i * cn, cn, r.prep[static_cast<size_t>(j)]);
+         return;
+       }
+       const float *row = logits_.data() + row_i * V;
+@@ -1260,6 +1299,23 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
+   const auto t_acc0 = clock::now();
+   auto drafts = m_.accept(acc);
+   const auto t_acc1 = clock::now();
++  {  // diagnostic (XEN_STEP_PARTS): a speculative step's wall time by part, averaged over 100 steps
++    static const bool parts = util::env_flag("XEN_STEP_PARTS");
++    static double sum[5] = {};
++    static int n = 0, row_sum = 0;
++    static clock::time_point last{};
++    if (parts) {
++      const auto ms = [](clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
++      sum[0] += ms(tp_picks - tp_verify), sum[1] += ms(tp_rows - tp_picks), sum[2] += ms(t_acc0 - tp_rows), sum[3] += ms(t_acc1 - t_acc0);
++      if (last != clock::time_point{}) sum[4] += ms(tp_verify - last);
++      last = t_acc1, row_sum += rows;
++      if (++n == 100) {
++        std::fprintf(stderr, "step-parts %d streams, %.1f rows: verify to picks %.2f | rows off the card %.2f | draws and events %.2f | accept and drafts %.2f | between steps %.2f ms\n", N,
++                     row_sum / 100.0, sum[0] / 100, sum[1] / 100, sum[2] / 100, sum[3] / 100, sum[4] / 100);
++        std::fill(std::begin(sum), std::end(sum), 0.0), n = 0, row_sum = 0;
++      }
++    }
++  }
+   bool drafts_after = false;  // the accept ran a drafting pass
+   for (const auto &a : acc) drafts_after |= a.depth > 0;
+   for (int k = 0; k < N; ++k) {
+@@ -3584,6 +3640,12 @@ void BatchEngine::loop() {
+         if (host) {
+           if (cand_T > 0) cand_T_ = cand_T, cn = cands_masked(rows, cand_T, masks);
+           else m_.logits(rows, logits_);
++          if (cn > 0 && cand_top_p_) {  // the rows' exp sums at their requests' temperatures
++            cand_inv_t_.assign(static_cast<size_t>(rows), 1.0f);
++            for (int k = 0; k < rows; ++k)
++              if (const Req &r = *active_[dec[static_cast<size_t>(k)]]; top_p_cands(r)) cand_inv_t_[static_cast<size_t>(k)] = 1.0f / r.params.temperature;
++            if (!fetch_row_sums(rows)) cn = 0, m_.logits(rows, logits_);
++          }
+         }
+         std::vector<Pick> pk(static_cast<size_t>(rows));
+         std::vector<Pick> hp;  // the host rows
+@@ -3596,6 +3658,7 @@ void BatchEngine::loop() {
+             p.cval = cand_vals_.data() + static_cast<size_t>(k) * cn;
+             p.cn = cn;
+             p.cmasked = row_masked_[static_cast<size_t>(k)] != 0;
++            if (cand_top_p_) p.csum = cand_sums_.data() + static_cast<size_t>(k) * 2 * static_cast<size_t>(cand_chunks_);
+           } else if (p.r->host) {
+             p.row = logits_.data() + static_cast<size_t>(k) * static_cast<size_t>(m_.vocab());
+           }
+diff --git a/src/core/sampler.cpp b/src/core/sampler.cpp
+index 28989e6..67f96a9 100644
+--- a/src/core/sampler.cpp
++++ b/src/core/sampler.cpp
+@@ -436,6 +436,51 @@ int32_t Sampler::walk(const Row &row) const {
+   return out;
+ }
+ 
++bool Sampler::cands_ok_top_p() const {
++  return p_.temperature > 0.0f && p_.top_k <= 0 && p_.min_p <= 0.0f && p_.top_p < 1.0f && p_.top_p > 0.0f && p_.logit_bias.empty() &&
++         p_.repetition_penalty == 1.0f && p_.frequency_penalty == 0.0f && p_.presence_penalty == 0.0f;
++}
++
++void Sampler::prepare_cands_top_p(const int32_t *ids, const float *vals, int n, int parts, const float *sums, int chunks, Row &row) const {
++  constexpr int kTile = 16;
++  row.mods.clear();
++  row.idx.clear();
++  row.w.clear();
++  row.pick = -1;
++  if (parts < 1 || n % (parts * kTile) || chunks < 1) return;
++  const float inv_t = 1.0f / p_.temperature;
++  float bound = kNegInf;
++  for (int p = 0, per = n / parts; p < parts; ++p) {
++    float least = std::numeric_limits<float>::infinity();
++    for (int t = 0; t < per; t += kTile) least = std::min(least, *std::max_element(vals + p * per + t, vals + p * per + t + kTile));
++    bound = std::max(bound, least);
++  }
++  const float cut = bound * inv_t;  // (the full path orders the scaled values)
++  std::vector<std::pair<float, int32_t>> c;
++  c.reserve(static_cast<size_t>(n));
++  for (int i = 0; i < n; ++i)
++    if (const float x = vals[i] * inv_t; x > cut && x > kNegInf) c.push_back({x, ids[i]});
++  if (c.empty()) return;
++  std::sort(c.begin(), c.end(), [](const auto &a, const auto &b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
++  const float m = c[0].first;
++  double z = 0;
++  for (int i = 0; i < chunks; ++i) z += static_cast<double>(sums[2 * i + 1]) * std::exp(static_cast<double>(sums[2 * i]) - m);
++  const double need = static_cast<double>(p_.top_p) * z;
++  double before = 0;
++  for (size_t keep = 0; keep < c.size() && (keep == 0 || before < need); ++keep) {
++    row.idx.push_back(c[keep].second);
++    row.w.push_back(std::exp(static_cast<double>(c[keep].first) - m));
++    before += row.w.back();
++  }
++  if (!(before >= need)) row.idx.clear(), row.w.clear();  // the kept set reaches the bound: the full row decides
++}
++
++int32_t Sampler::sample_cands_top_p(const int32_t *ids, const float *vals, int n, int parts, const float *sums, int chunks) {
++  prepare_cands_top_p(ids, vals, n, parts, sums, chunks, cur_);
++  if (cur_.idx.empty()) return -1;  // the full row decides (sample())
++  return walk(cur_);
++}
++
+ int32_t Sampler::sample_cands(const int32_t *ids, const float *vals, int n) {
+   prepare_cands(ids, vals, n, cur_);
+   if (cur_.pick >= 0) return cur_.pick;  // greedy (a masked request: cands_ok_masked)
+diff --git a/src/memory/fit.cpp b/src/memory/fit.cpp
+index ec89af0..0937617 100644
+--- a/src/memory/fit.cpp
++++ b/src/memory/fit.cpp
+@@ -101,7 +101,10 @@ bool fit_pool(const Demand &d, double card_gib, Plan &p) {
+   switch (kv.sizing) {
+     case PoolSizing::per_slot: pool = slot_pages * d.slots; break;
+     case PoolSizing::fixed: pool = pages_of(kv.asked_tokens, kv.page_tokens); break;
+-    case PoolSizing::vram_left: pool = std::min<int64_t>(auto_fit, slot_pages * d.slots); break;
++    case PoolSizing::vram_left:
++      pool = std::min<int64_t>(auto_fit, slot_pages * d.slots);
++      if (kv.most_tokens > 0) pool = std::min(pool, std::max(slot_pages, kv.most_tokens / kv.page_tokens));  // (the load: Model::kv_fit)
++      break;
+     case PoolSizing::after_experts: break;
+   }
+   const auto refuse = [&](int64_t have, std::string_view what) {
+diff --git a/src/model/arch_settings.cpp b/src/model/arch_settings.cpp
+index 7e701d3..212d41b 100644
+--- a/src/model/arch_settings.cpp
++++ b/src/model/arch_settings.cpp
+@@ -73,7 +73,7 @@ st::Profile arch_settings(std::string_view arch_id, const ModelConfig *cfg) {
+   for (const auto &e : arch_registry())
+     if (e.id == arch_id && e.settings) p = e.settings(cfg);
+   if (cfg && !p.arch.empty()) p.trained_positions = trained_positions_of(*cfg);
+-  p.check_path = check_model_path;
++  if (!p.check_path) p.check_path = check_model_path;  // (an arch whose folders read differently brings its own: nemotron's drafter)
+   return p;
+ }
+ 
+diff --git a/src/settings/catalog/diagnostics.cpp b/src/settings/catalog/diagnostics.cpp
+index a172aad..b852c5d 100644
+--- a/src/settings/catalog/diagnostics.cpp
++++ b/src/settings/catalog/diagnostics.cpp
+@@ -31,6 +31,22 @@ constexpr Setting kEntries[] = {
+     {.key = "XEN_PF_LOG", .label = "Prefill call log", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+      .delivery = Delivery::environment, .hidden = true,
+      .brief = "Diagnostic: one log line per prompt-processing call, part and generation step."},
++    {.key = "XEN_STEP_PARTS", .label = "Step time by part", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
++     .delivery = Delivery::environment, .hidden = true,
++     .brief = "Diagnostic: every 100 drafting steps one log line with the step's time by part: the verify up to its picks, the rows copied off "
++         "the card, the draws, the accept with the drafter's passes, and the time between steps."},
++    {.key = "XEN_TOP_P_CANDS", .label = "top_p from candidate rows", .group = Group::diagnostics, .kind = Kind::toggle, .bounds = {.empty_ok = true},
++     .delivery = Delivery::environment, .hidden = true,
++     .brief = "Diagnostic, Nemotron: `0` makes requests with top_p alone read full logits rows again instead of the card's candidate rows and "
++         "exp sums. The same text either way; for comparing the two."},
++    {.key = "XEN_DEC_ATTN_ROWS", .label = "Decode attention rows per group", .group = Group::diagnostics, .kind = Kind::text, .bounds = {.empty_ok = true},
++     .delivery = Delivery::environment, .hidden = true,
++     .brief = "Diagnostic: rows of a chat that one attention work-group handles in a generation step (1, 2, 4; -1 = the per-row kernel) in place "
++         "of the built-in choice. The same output; the speed differs."},
++    {.key = "XEN_DEC_ATTN_GRF", .label = "Decode attention register file", .group = Group::diagnostics, .kind = Kind::text, .bounds = {.empty_ok = true},
++     .delivery = Delivery::environment, .hidden = true,
++     .brief = "Diagnostic: the register file (128 or 256) of the generation step's attention kernel in place of the built-in choice. The same "
++         "output; the speed differs."},
+     {.key = "XEN_VISION_PROFILE", .flag = "--vision-profile", .label = "Image encode profile", .group = Group::diagnostics, .kind = Kind::toggle,
+      .bind = bind<&serve::Options::vision_profile>(), .value_hint = "0|1", .needs = {Capability::vision}, .hidden = true,
+      .brief = "Diagnostic: the log line of each image encode also splits the vision encoder's time by kind of step (attention, MLP, norms, "
+diff --git a/tests/data/settings_catalog.json b/tests/data/settings_catalog.json
+index c834fe1..5016d22 100644
+--- a/tests/data/settings_catalog.json
++++ b/tests/data/settings_catalog.json
+@@ -169,6 +169,10 @@
+ {"key":"","flag":"--stub-tokens-per-step","group":"runtime","kind":"integer","default":"1","bounds":{"lo":1},"delivery":"flag","needs":[],"output":"same","hidden":true},
+ {"key":"XEN_REPORT_LAUNCH","flag":"--report-launch","group":"diagnostics","kind":"toggle","default":"0","bounds":{},"delivery":"flag","needs":[],"output":"same","hidden":false},
+ {"key":"XEN_PF_LOG","flag":"","group":"diagnostics","kind":"toggle","default":"","bounds":{"empty_ok":true},"delivery":"environment","needs":[],"output":"same","hidden":true},
++{"key":"XEN_STEP_PARTS","flag":"","group":"diagnostics","kind":"toggle","default":"","bounds":{"empty_ok":true},"delivery":"environment","needs":[],"output":"same","hidden":true},
++{"key":"XEN_TOP_P_CANDS","flag":"","group":"diagnostics","kind":"toggle","default":"","bounds":{"empty_ok":true},"delivery":"environment","needs":[],"output":"same","hidden":true},
++{"key":"XEN_DEC_ATTN_ROWS","flag":"","group":"diagnostics","kind":"text","default":"","bounds":{"empty_ok":true},"delivery":"environment","needs":[],"output":"same","hidden":true},
++{"key":"XEN_DEC_ATTN_GRF","flag":"","group":"diagnostics","kind":"text","default":"","bounds":{"empty_ok":true},"delivery":"environment","needs":[],"output":"same","hidden":true},
+ {"key":"XEN_VISION_PROFILE","flag":"--vision-profile","group":"diagnostics","kind":"toggle","default":"0","bounds":{},"delivery":"flag","needs":["vision"],"output":"same","hidden":true},
+ {"key":"XEN_MUSE_ANSWER_FALLBACK","flag":"","group":"diagnostics","kind":"toggle","default":"1","bounds":{"empty_ok":true},"delivery":"environment","needs":[],"output":"same","hidden":true},
+ {"key":"XEN_PF_PROFILE","flag":"","group":"diagnostics","kind":"choice","default":"","bounds":{"empty_ok":true,"choices":["","1","2","3"]},"delivery":"environment","needs":["layer_pipeline"],"output":"same","hidden":true},
+@@ -204,11 +208,11 @@
+ {"key":"XEN_STEERING","flag":"--steering","group":"adapters","kind":"path","default":"","bounds":{"empty_ok":true},"delivery":"flag","needs":["arch_listed"],"output":"numerics","hidden":false,"path":"file"}
+ ],
+ "applies": {
+-"qwen38": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_VISION","XEN_VISION_MAX_PIXELS","XEN_VISION_IMAGES","XEN_VISION_RAM_GIB","XEN_MEDIA_URLS","XEN_MEDIA_DOMAINS","XEN_VISION_FFMPEG","XEN_AUDIO","XEN_VIDEO_MAX_PIXELS","XEN_VIDEO_FPS","XEN_MEDIA_TIMEOUT","XEN_SLOTS","XEN_CONTEXT","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_Q38_TP","XEN_Q38_CARD","XEN_KV_POOL_TOKENS","XEN_KV","XEN_KV_V4_CENTRE","XEN_KV_SPLIT","XEN_HOT","XEN_RESERVE","XEN_HOT_RANK","XEN_MOE_CPU","XEN_MOE_CPU_THREADS","XEN_MOE_CPU_CORES","XEN_MOE_CPU_PCT","XEN_MOE_CPU_MIN_ROWS","XEN_MOE_CPU_MIN_COLD","XEN_MOE_CPU_TIMEOUT_MS","XEN_KV_LEND","XEN_KV_LEND_KEEP","XEN_KV_LEND_PARK_S","XEN_KV_LEND_PRESSURE","XEN_KV_LEND_GRACE_S","XEN_EXPERT_EXCHANGE","XEN_EXPERT_CACHE","XEN_EXPERT_CACHE_KEEP","XEN_MTP","XEN_DRAFTER_MODEL","XEN_DRAFTER_FEATURE","XEN_DRAFTER_MTP_FROM","XEN_DRAFTER_DEFER","XEN_DRAFTER_CUT","XEN_DRAFTER_TREE","XEN_DRAFTER_TREE_SEQS","XEN_STEP_ROWS","XEN_DRAFTER_INT4","XEN_DRAFT_VOCAB","XEN_ADAPTIVE_DEPTH","XEN_UNEQUAL_SEGMENTS","XEN_LOOKUP","XEN_LOOKUP_DEEP","XEN_JUMP_FORWARD","XEN_GRAMMAR_DRAFT_PICK","XEN_CONF_ROWS","XEN_MTP_DEPTH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFILL_COLD_STAGE","XEN_PREFILL_FETCH","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_PREFILL_MOE","XEN_PREFILL_DENSE","XEN_DECODE_MOE","XEN_GDN_W4","XEN_PREFILL_WIRE","XEN_TP_SPLIT","XEN_YARN_TIERS","XEN_PREFILL_W4","XEN_PREFILL_GEMM","XEN_LM_HEAD","XEN_GRAPHS","XEN_PREFILL_GRAPHS","XEN_PREFILL_OWNER_ROWS","XEN_PLE_READ_AHEAD","XEN_PLE_DIR","XEN_PLE_RAM","XEN_QSA_PREFILL","XEN_QSA_PREFILL_ROWS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_VISION_PROFILE","XEN_MUSE_ANSWER_FALLBACK","XEN_PF_PROFILE","XEN_QSA_PF_TILES","XEN_DEC_PROFILE","XEN_MOE_DEC_KS","XEN_HC_DEC_KS","XEN_GDN_DEC_KS","XEN_EXPERT_STATS","XEN_GRAMMAR_DRAFT_LOG","XEN_DRAFT_GRAPHS","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_SWAP_RAM_GIB","XEN_SWAP_DIR","XEN_SWAP_DISK_GIB","XEN_SWAP_TURN_S","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_DENSE_ONEDNN_LOG","XEN_PF_DENSE_ONEDNN_SLOTS","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_PF_DENSE_ONEDNN","XEN_LAUNCH_FORMS","XEN_STEERING"],
+-"qwen35": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_VISION","XEN_VISION_MAX_PIXELS","XEN_VISION_IMAGES","XEN_VISION_RAM_GIB","XEN_MEDIA_URLS","XEN_MEDIA_DOMAINS","XEN_VISION_FFMPEG","XEN_AUDIO","XEN_VIDEO_MAX_PIXELS","XEN_VIDEO_FPS","XEN_MEDIA_TIMEOUT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_KV_LEND","XEN_KV_LEND_KEEP","XEN_DRAFTER","XEN_DRAFTER_MODEL","XEN_DRAFTER_MTP_FROM","XEN_DRAFTER_DEFER","XEN_DRAFTER_CUT","XEN_DRAFTER_TREE","XEN_DRAFTER_TREE_SEQS","XEN_DRAFTER_TREE_NOISE","XEN_STEP_ROWS","XEN_SEG_ROWS","XEN_DRAFT_DEPTHS","XEN_DRAFTER_WIDE","XEN_DRAFTER_INT4","XEN_DRAFTER_TREE_WIDE","XEN_DRAFT_VOCAB","XEN_DRAFT_HEAD","XEN_ADAPTIVE_DEPTH","XEN_UNEQUAL_SEGMENTS","XEN_LOOKUP","XEN_LOOKUP_DEEP","XEN_JUMP_FORWARD","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFILL_MERGE","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_TP_SPLIT","XEN_YARN_TIERS","XEN_W4_ITEMS","XEN_ATTN_SELECT","XEN_SELECT_HEADS","XEN_PREFILL_SELECT","XEN_DECODE_W4","XEN_DECODE_ATTN","XEN_PREFILL_ATTN","XEN_PREFILL_W4","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_PREFILL_SHORT","XEN_PREFILL_GEMM","XEN_PREFILL_GEMM_ROWS","XEN_PREFILL_A8_BODY","XEN_PREFILL_A8_KEEP","XEN_LM_HEAD","XEN_LM_HEAD_TILES","XEN_STEP_GRAPHS","XEN_TRAINED_QSA_DELTA_DIR","XEN_TRAINED_QSA_TILED_SCORE","XEN_TRAINED_QSA_POOL_FP16","XEN_TRAINED_QSA_TREE","XEN_QSA_XMX_SCORE","XEN_QSA_GATHER","XEN_QSA_RESIDENT_SNAPSHOTS","XEN_QSA_RESIDENT_FORK_COPY","XEN_QSA_RESIDENT_KEEP","XEN_QSA_TRACK_SHORT","XEN_TRAINED_QSA_DECODE_MIN_POS","XEN_TRAINED_QSA_PREFILL_XMX","XEN_TRAINED_QSA_PREFILL_MIN_POS","XEN_TRAINED_QSA_PREFILL_4SLOT_SINGLE_SEG","XEN_TRAINED_QSA_PREFILL_MERGED","XEN_PF_SUBTILE_SKIP","XEN_TRAINED_QSA_SHARE_SCRATCH","XEN_TRAINED_QSA_STREAM_PROJECTION","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_VISION_PROFILE","XEN_MUSE_ANSWER_FALLBACK","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_QSA_TRIAL_ROUTE_LOG","XEN_QSA_PACK_CHECK","XEN_QSA_SCORE_CHECK","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS","XEN_LORA_ADAPTER"],
+-"llama": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_STEP_ROWS","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_YARN_TIERS","XEN_W4_ITEMS","XEN_PREFILL_ATTN","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_LM_HEAD","XEN_STEP_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_MUSE_ANSWER_FALLBACK","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS","XEN_LORA_ADAPTER"],
+-"flint": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_DRAFTER","XEN_DRAFTER_MODEL","XEN_DRAFTER_DEFER","XEN_DRAFTER_CUT","XEN_STEP_ROWS","XEN_DRAFT_DEPTHS","XEN_ADAPTIVE_DEPTH","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_W4_ITEMS","XEN_PREFILL_ATTN","XEN_PREFILL_W4","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_GRAPHS","XEN_STEP_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_MUSE_ANSWER_FALLBACK","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS"],
+-"muse_glimmer": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_VISION","XEN_VISION_MAX_PIXELS","XEN_VISION_IMAGES","XEN_VISION_RAM_GIB","XEN_MEDIA_URLS","XEN_MEDIA_DOMAINS","XEN_VISION_FFMPEG","XEN_AUDIO","XEN_VIDEO_MAX_PIXELS","XEN_VIDEO_FPS","XEN_MEDIA_TIMEOUT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_DRAFTER","XEN_DRAFTER_MODEL","XEN_DRAFTER_DEFER","XEN_DRAFTER_CUT","XEN_DRAFTER_TREE","XEN_DRAFTER_TREE_SEQS","XEN_DRAFTER_TREE_NOISE","XEN_STEP_ROWS","XEN_SEG_ROWS","XEN_DRAFT_DEPTHS","XEN_DRAFTER_WIDE","XEN_DRAFTER_INT4","XEN_DRAFTER_TREE_WIDE","XEN_DRAFT_VOCAB","XEN_ADAPTIVE_DEPTH","XEN_UNEQUAL_SEGMENTS","XEN_LOOKUP","XEN_LOOKUP_DEEP","XEN_JUMP_FORWARD","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_YARN_TIERS","XEN_W4_ITEMS","XEN_DECODE_W4","XEN_DECODE_ATTN","XEN_PREFILL_ATTN","XEN_PREFILL_W4","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_PREFILL_SHORT","XEN_PREFILL_GEMM","XEN_PREFILL_GEMM_ROWS","XEN_PREFILL_A8_BODY","XEN_PREFILL_A8_KEEP","XEN_LM_HEAD","XEN_STEP_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_VISION_PROFILE","XEN_MUSE_ANSWER_FALLBACK","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS","XEN_LORA_ADAPTER"],
+-"nemochonk": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_HOT","XEN_RESERVE","XEN_DRAFTER","XEN_STEP_ROWS","XEN_DRAFT_DEPTHS","XEN_DRAFT_HEAD","XEN_MTP_DEPTH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_GDN_W4","XEN_WIRE","XEN_PREFILL_WIRE","XEN_LM_HEAD","XEN_LM_HEAD_TILES","XEN_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_MUSE_ANSWER_FALLBACK","XEN_DRAFT_GRAPHS","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS"],
+-"nemotron": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_STEP_ROWS","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_W4_ITEMS","XEN_PREFILL_ATTN","XEN_PREFILL_W4","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_LM_HEAD","XEN_STEP_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_MUSE_ANSWER_FALLBACK","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS"]
++"qwen38": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_VISION","XEN_VISION_MAX_PIXELS","XEN_VISION_IMAGES","XEN_VISION_RAM_GIB","XEN_MEDIA_URLS","XEN_MEDIA_DOMAINS","XEN_VISION_FFMPEG","XEN_AUDIO","XEN_VIDEO_MAX_PIXELS","XEN_VIDEO_FPS","XEN_MEDIA_TIMEOUT","XEN_SLOTS","XEN_CONTEXT","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_Q38_TP","XEN_Q38_CARD","XEN_KV_POOL_TOKENS","XEN_KV","XEN_KV_V4_CENTRE","XEN_KV_SPLIT","XEN_HOT","XEN_RESERVE","XEN_HOT_RANK","XEN_MOE_CPU","XEN_MOE_CPU_THREADS","XEN_MOE_CPU_CORES","XEN_MOE_CPU_PCT","XEN_MOE_CPU_MIN_ROWS","XEN_MOE_CPU_MIN_COLD","XEN_MOE_CPU_TIMEOUT_MS","XEN_KV_LEND","XEN_KV_LEND_KEEP","XEN_KV_LEND_PARK_S","XEN_KV_LEND_PRESSURE","XEN_KV_LEND_GRACE_S","XEN_EXPERT_EXCHANGE","XEN_EXPERT_CACHE","XEN_EXPERT_CACHE_KEEP","XEN_MTP","XEN_DRAFTER_MODEL","XEN_DRAFTER_FEATURE","XEN_DRAFTER_MTP_FROM","XEN_DRAFTER_DEFER","XEN_DRAFTER_CUT","XEN_DRAFTER_TREE","XEN_DRAFTER_TREE_SEQS","XEN_STEP_ROWS","XEN_DRAFTER_INT4","XEN_DRAFT_VOCAB","XEN_ADAPTIVE_DEPTH","XEN_UNEQUAL_SEGMENTS","XEN_LOOKUP","XEN_LOOKUP_DEEP","XEN_JUMP_FORWARD","XEN_GRAMMAR_DRAFT_PICK","XEN_CONF_ROWS","XEN_MTP_DEPTH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFILL_COLD_STAGE","XEN_PREFILL_FETCH","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_PREFILL_MOE","XEN_PREFILL_DENSE","XEN_DECODE_MOE","XEN_GDN_W4","XEN_PREFILL_WIRE","XEN_TP_SPLIT","XEN_YARN_TIERS","XEN_PREFILL_W4","XEN_PREFILL_GEMM","XEN_LM_HEAD","XEN_GRAPHS","XEN_PREFILL_GRAPHS","XEN_PREFILL_OWNER_ROWS","XEN_PLE_READ_AHEAD","XEN_PLE_DIR","XEN_PLE_RAM","XEN_QSA_PREFILL","XEN_QSA_PREFILL_ROWS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_STEP_PARTS","XEN_TOP_P_CANDS","XEN_DEC_ATTN_ROWS","XEN_DEC_ATTN_GRF","XEN_VISION_PROFILE","XEN_MUSE_ANSWER_FALLBACK","XEN_PF_PROFILE","XEN_QSA_PF_TILES","XEN_DEC_PROFILE","XEN_MOE_DEC_KS","XEN_HC_DEC_KS","XEN_GDN_DEC_KS","XEN_EXPERT_STATS","XEN_GRAMMAR_DRAFT_LOG","XEN_DRAFT_GRAPHS","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_SWAP_RAM_GIB","XEN_SWAP_DIR","XEN_SWAP_DISK_GIB","XEN_SWAP_TURN_S","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_DENSE_ONEDNN_LOG","XEN_PF_DENSE_ONEDNN_SLOTS","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_PF_DENSE_ONEDNN","XEN_LAUNCH_FORMS","XEN_STEERING"],
++"qwen35": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_VISION","XEN_VISION_MAX_PIXELS","XEN_VISION_IMAGES","XEN_VISION_RAM_GIB","XEN_MEDIA_URLS","XEN_MEDIA_DOMAINS","XEN_VISION_FFMPEG","XEN_AUDIO","XEN_VIDEO_MAX_PIXELS","XEN_VIDEO_FPS","XEN_MEDIA_TIMEOUT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_KV_LEND","XEN_KV_LEND_KEEP","XEN_DRAFTER","XEN_DRAFTER_MODEL","XEN_DRAFTER_MTP_FROM","XEN_DRAFTER_DEFER","XEN_DRAFTER_CUT","XEN_DRAFTER_TREE","XEN_DRAFTER_TREE_SEQS","XEN_DRAFTER_TREE_NOISE","XEN_STEP_ROWS","XEN_SEG_ROWS","XEN_DRAFT_DEPTHS","XEN_DRAFTER_WIDE","XEN_DRAFTER_INT4","XEN_DRAFTER_TREE_WIDE","XEN_DRAFT_VOCAB","XEN_DRAFT_HEAD","XEN_ADAPTIVE_DEPTH","XEN_UNEQUAL_SEGMENTS","XEN_LOOKUP","XEN_LOOKUP_DEEP","XEN_JUMP_FORWARD","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFILL_MERGE","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_TP_SPLIT","XEN_YARN_TIERS","XEN_W4_ITEMS","XEN_ATTN_SELECT","XEN_SELECT_HEADS","XEN_PREFILL_SELECT","XEN_DECODE_W4","XEN_DECODE_ATTN","XEN_PREFILL_ATTN","XEN_PREFILL_W4","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_PREFILL_SHORT","XEN_PREFILL_GEMM","XEN_PREFILL_GEMM_ROWS","XEN_PREFILL_A8_BODY","XEN_PREFILL_A8_KEEP","XEN_LM_HEAD","XEN_LM_HEAD_TILES","XEN_STEP_GRAPHS","XEN_TRAINED_QSA_DELTA_DIR","XEN_TRAINED_QSA_TILED_SCORE","XEN_TRAINED_QSA_POOL_FP16","XEN_TRAINED_QSA_TREE","XEN_QSA_XMX_SCORE","XEN_QSA_GATHER","XEN_QSA_RESIDENT_SNAPSHOTS","XEN_QSA_RESIDENT_FORK_COPY","XEN_QSA_RESIDENT_KEEP","XEN_QSA_TRACK_SHORT","XEN_TRAINED_QSA_DECODE_MIN_POS","XEN_TRAINED_QSA_PREFILL_XMX","XEN_TRAINED_QSA_PREFILL_MIN_POS","XEN_TRAINED_QSA_PREFILL_4SLOT_SINGLE_SEG","XEN_TRAINED_QSA_PREFILL_MERGED","XEN_PF_SUBTILE_SKIP","XEN_TRAINED_QSA_SHARE_SCRATCH","XEN_TRAINED_QSA_STREAM_PROJECTION","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_STEP_PARTS","XEN_TOP_P_CANDS","XEN_DEC_ATTN_ROWS","XEN_DEC_ATTN_GRF","XEN_VISION_PROFILE","XEN_MUSE_ANSWER_FALLBACK","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_QSA_TRIAL_ROUTE_LOG","XEN_QSA_PACK_CHECK","XEN_QSA_SCORE_CHECK","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS","XEN_LORA_ADAPTER"],
++"llama": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_STEP_ROWS","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_YARN_TIERS","XEN_W4_ITEMS","XEN_PREFILL_ATTN","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_LM_HEAD","XEN_STEP_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_STEP_PARTS","XEN_TOP_P_CANDS","XEN_DEC_ATTN_ROWS","XEN_DEC_ATTN_GRF","XEN_MUSE_ANSWER_FALLBACK","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS","XEN_LORA_ADAPTER"],
++"flint": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_DRAFTER","XEN_DRAFTER_MODEL","XEN_DRAFTER_DEFER","XEN_DRAFTER_CUT","XEN_STEP_ROWS","XEN_DRAFT_DEPTHS","XEN_ADAPTIVE_DEPTH","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_W4_ITEMS","XEN_PREFILL_ATTN","XEN_PREFILL_W4","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_GRAPHS","XEN_STEP_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_STEP_PARTS","XEN_TOP_P_CANDS","XEN_DEC_ATTN_ROWS","XEN_DEC_ATTN_GRF","XEN_MUSE_ANSWER_FALLBACK","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS"],
++"muse_glimmer": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_VISION","XEN_VISION_MAX_PIXELS","XEN_VISION_IMAGES","XEN_VISION_RAM_GIB","XEN_MEDIA_URLS","XEN_MEDIA_DOMAINS","XEN_VISION_FFMPEG","XEN_AUDIO","XEN_VIDEO_MAX_PIXELS","XEN_VIDEO_FPS","XEN_MEDIA_TIMEOUT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_DRAFTER","XEN_DRAFTER_MODEL","XEN_DRAFTER_DEFER","XEN_DRAFTER_CUT","XEN_DRAFTER_TREE","XEN_DRAFTER_TREE_SEQS","XEN_DRAFTER_TREE_NOISE","XEN_STEP_ROWS","XEN_SEG_ROWS","XEN_DRAFT_DEPTHS","XEN_DRAFTER_WIDE","XEN_DRAFTER_INT4","XEN_DRAFTER_TREE_WIDE","XEN_DRAFT_VOCAB","XEN_ADAPTIVE_DEPTH","XEN_UNEQUAL_SEGMENTS","XEN_LOOKUP","XEN_LOOKUP_DEEP","XEN_JUMP_FORWARD","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_YARN_TIERS","XEN_W4_ITEMS","XEN_DECODE_W4","XEN_DECODE_ATTN","XEN_PREFILL_ATTN","XEN_PREFILL_W4","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_PREFILL_SHORT","XEN_PREFILL_GEMM","XEN_PREFILL_GEMM_ROWS","XEN_PREFILL_A8_BODY","XEN_PREFILL_A8_KEEP","XEN_LM_HEAD","XEN_STEP_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_STEP_PARTS","XEN_TOP_P_CANDS","XEN_DEC_ATTN_ROWS","XEN_DEC_ATTN_GRF","XEN_VISION_PROFILE","XEN_MUSE_ANSWER_FALLBACK","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS","XEN_LORA_ADAPTER"],
++"nemochonk": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_HOT","XEN_RESERVE","XEN_DRAFTER","XEN_STEP_ROWS","XEN_DRAFT_DEPTHS","XEN_DRAFT_HEAD","XEN_MTP_DEPTH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_GDN_W4","XEN_WIRE","XEN_PREFILL_WIRE","XEN_LM_HEAD","XEN_LM_HEAD_TILES","XEN_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_STEP_PARTS","XEN_TOP_P_CANDS","XEN_DEC_ATTN_ROWS","XEN_DEC_ATTN_GRF","XEN_MUSE_ANSWER_FALLBACK","XEN_DRAFT_GRAPHS","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS"],
++"nemotron": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_DRAFTER","XEN_DRAFTER_MODEL","XEN_STEP_ROWS","XEN_DRAFT_DEPTHS","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_W4_ITEMS","XEN_PREFILL_ATTN","XEN_PREFILL_W4","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_LM_HEAD","XEN_STEP_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_STEP_PARTS","XEN_TOP_P_CANDS","XEN_DEC_ATTN_ROWS","XEN_DEC_ATTN_GRF","XEN_MUSE_ANSWER_FALLBACK","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS"]
+ }}
+diff --git a/tests/test_nemotron.cpp b/tests/test_nemotron.cpp
+index 8ba45f8..8ac95ae 100644
+--- a/tests/test_nemotron.cpp
++++ b/tests/test_nemotron.cpp
+@@ -154,6 +154,43 @@ int main() {
+     }
+     expect(said.find("backbone.layers.1.mixer.gate.weight: BF16 [64, 2688]") != std::string::npos, "the load refuses a misshaped tensor by name: " + said.substr(0, 160));
+     throws([&] { (void)arch->dense_plan(ck, {.cards = 1}); }, "missing", "the dense plan refuses the checkpoint");
++
++    // the drafter's own checkpoint: its tensors under the names the runtime's drafter reads
++    {
++      Dir dd;
++      dd.config(fixture());
++      const std::vector<T> good = {
++          {"mtp.layers.0.enorm.weight", "BF16", {2688}}, {"mtp.layers.0.hnorm.weight", "BF16", {2688}}, {"mtp.layers.0.norm.weight", "BF16", {2688}},
++          {"mtp.layers.0.eh_proj.weight", "BF16", {2688, 5376}},
++          {"mtp.layers.0.mixer.q_proj.weight_packed", "I32", {4096, 336}}, {"mtp.layers.0.mixer.q_proj.weight_scale", "BF16", {4096, 42}},
++          {"mtp.layers.0.mixer.k_proj.weight_packed", "I32", {256, 336}}, {"mtp.layers.0.mixer.k_proj.weight_scale", "BF16", {256, 42}},
++          {"mtp.layers.0.mixer.v_proj.weight_packed", "I32", {256, 336}}, {"mtp.layers.0.mixer.v_proj.weight_scale", "BF16", {256, 42}},
++          {"mtp.layers.0.mixer.o_proj.weight_packed", "I32", {2688, 512}}, {"mtp.layers.0.mixer.o_proj.weight_scale", "BF16", {2688, 64}},
++          {"mtp.layers.1.norm.weight", "BF16", {2688}}, {"mtp.layers.1.final_layernorm.weight", "BF16", {2688}},
++          {"mtp.layers.1.mixer.gate.weight", "BF16", {128, 2688}}, {"mtp.layers.1.mixer.gate.e_score_correction_bias", "F32", {128}}};
++      write_shard(dd.path / "model.safetensors", good);
++      const auto plan = nm::mtp_dense_plan(m::Checkpoint::open(dd.path.string()), r);
++      std::vector<std::string> keys;
++      for (const auto &sp : plan) keys.push_back(sp.key);
++      expect(plan.size() == 10, "the drafter's plan: 10 stored tensors");
++      for (const char *k : {"mtp.pre_fc_norm_embedding.weight", "mtp.pre_fc_norm_hidden.weight", "mtp.fc.weight", "mtp.norm.weight", "mtp.layers.0.input_layernorm.weight",
++                            "mtp.layers.0.post_attention_layernorm.weight", "mtp.layers.0.self_attn.q_proj.weight_packed", "mtp.layers.0.self_attn.o_proj.weight_packed",
++                            "mtp.layers.0.mlp.gate.weight", "mtp.layers.0.mlp.gate.e_score_correction_bias"})
++        expect(std::ranges::find(keys, std::string(k)) != keys.end(), std::string("the drafter's plan stores ") + k);
++      for (const auto &sp : plan)
++        if (sp.key == "mtp.layers.0.self_attn.q_proj.weight_packed")
++          expect(sp.append.size() == 2 && sp.store == m::DenseSpec::Store::w4 && sp.w4_layout == m::DenseSpec::W4Layout::ct64 && sp.w4_group == 64, "q with k and v behind it, int4 g64");
++      const auto mm = nm::mtp_moe_config(r);
++      expect(mm.layers == 1 && mm.prefix == "mtp." && mm.moe_block == std::vector<int>{1} && mm.moe == std::vector<bool>{true} && mm.experts == 128, "the drafter's MoE layer for MoeSet");
++      auto bad_one = good;
++      bad_one[3].shape = {2688, 2688};
++      write_shard(dd.path / "model.safetensors", bad_one);
++      throws([&] { (void)nm::mtp_dense_plan(m::Checkpoint::open(dd.path.string()), r); }, "mtp.layers.0.eh_proj.weight: BF16 [2688, 2688], want BF16 [2688, 5376]", "a misshaped eh_proj is refused by name");
++      bad_one = good;
++      bad_one.erase(bad_one.begin() + 3);
++      write_shard(dd.path / "model.safetensors", bad_one);
++      throws([&] { (void)nm::mtp_dense_plan(m::Checkpoint::open(dd.path.string()), r); }, "missing mtp.layers.0.eh_proj.weight", "a missing eh_proj is refused by name");
++    }
+   } catch (const std::exception &e) {
+     expect(false, std::string("exception: ") + e.what());
+   }
+diff --git a/tests/test_sampler_top_p.cpp b/tests/test_sampler_top_p.cpp
+index 76d0311..e22576b 100644
+--- a/tests/test_sampler_top_p.cpp
++++ b/tests/test_sampler_top_p.cpp
+@@ -71,6 +71,69 @@ int main() {
+         else ++g_n;
+       }
+   expect(g_fail == 0, "80 rows of 131,072: the kept tokens, their order and weights (" + std::to_string(edges) + " cut within the total's rounding)");
++  // The same kept set from candidate rows and the rows' exp sums (prepare_cands_top_p), as a card would hand them over: each half of the
++  // vocabulary's 32 best 16-value tiles by tile maximum, and per 2,048 tokens the largest scaled logit and the fp32 sum of exp below it.
++  {
++    constexpr int kT = 32, kParts = 2, kChunk = 2048;
++    int decided = 0, undecided = 0, cand_edges = 0, wrong = 0;
++    for (const float peak : {4.f, 10.f, 25.f, 200.f})
++      for (const float t : {0.3f, 0.7f, 1.0f, 2.0f})
++        for (const float p : {0.1f, 0.8f, 0.95f, 0.9999f}) {
++          std::normal_distribution<float> n(0.f, 2.5f);
++          std::vector<float> x(kV);
++          for (float &v : x) v = std::round(n(rng) * 16) / 16;
++          for (int j = 0; j < 40; ++j) x[rng() % kV] += peak * static_cast<float>(j) / 40;
++          for (int j = 0; j < 900; ++j) x[kV - 1 - j] = -INFINITY;
++          std::vector<int32_t> ids;
++          std::vector<float> vals;
++          for (int part = 0, per = kV / kParts; part < kParts; ++part) {
++            std::vector<std::pair<float, int>> tiles;
++            for (int b = part * per; b < (part + 1) * per; b += 16) tiles.push_back({*std::max_element(x.begin() + b, x.begin() + b + 16), b});
++            std::partial_sort(tiles.begin(), tiles.begin() + kT, tiles.end(), [](const auto &l, const auto &r) { return l.first > r.first || (l.first == r.first && l.second < r.second); });
++            tiles.resize(kT);
++            std::sort(tiles.begin(), tiles.end(), [](const auto &l, const auto &r) { return l.second < r.second; });
++            for (const auto &tile : tiles)
++              for (int j = 0; j < 16; ++j) ids.push_back(tile.second + j), vals.push_back(x[static_cast<size_t>(tile.second + j)]);
++          }
++          const float inv = 1.0f / t;
++          std::vector<float> sums;
++          for (int b = 0; b < kV; b += kChunk) {
++            float mx = -INFINITY, sum = 0;
++            for (int j = b; j < b + kChunk; ++j) mx = std::max(mx, x[static_cast<size_t>(j)] * inv);
++            for (int j = b; j < b + kChunk && mx > -INFINITY; ++j) sum += std::exp(x[static_cast<size_t>(j)] * inv - mx);
++            sums.push_back(mx), sums.push_back(sum);
++          }
++          xenithium::core::SamplingParams sp;
++          sp.temperature = t, sp.top_p = p, sp.top_k = 0;
++          const xenithium::core::Sampler s(sp, {});
++          s.prepare_cands_top_p(ids.data(), vals.data(), static_cast<int>(ids.size()), kParts, sums.data(), kV / kChunk, row);
++          const Kept want = plain(x, t, p);
++          if (row.idx.empty()) {
++            ++undecided;
++            continue;
++          }
++          ++decided;
++          const size_t a = row.idx.size(), b = want.idx.size(), c = std::min(a, b);
++          const bool same = row.idx == want.idx;
++          double off = 0;
++          for (size_t i = 0; same && i < want.w.size(); ++i) off = std::max(off, std::fabs(row.w[i] - want.w[i]));
++          const std::vector<double> &longer = a > b ? row.w : want.w;
++          const double extra = std::accumulate(longer.begin() + static_cast<std::ptrdiff_t>(c), longer.end(), 0.0), mass = std::accumulate(want.w.begin(), want.w.end(), 0.0);
++          const bool edge = !same && std::equal(row.idx.begin(), row.idx.begin() + static_cast<std::ptrdiff_t>(c), want.idx.begin()) && extra < 1e-6 * mass;
++          cand_edges += edge, wrong += !(same && off == 0) && !edge;
++        }
++    expect(wrong == 0, "candidate rows: a decided row keeps the full row's tokens, order and weights (" + std::to_string(decided) + " decided, " + std::to_string(undecided) +
++                           " left to the full row, " + std::to_string(cand_edges) + " cut within the total's rounding)");
++    expect(decided >= 16 && undecided >= 1, "candidate rows: peaked rows are decided, flat ones are left to the full row");
++    xenithium::core::SamplingParams k20;
++    k20.temperature = 0.7f, k20.top_p = 0.95f, k20.top_k = 20;
++    xenithium::core::SamplingParams plain_t;
++    plain_t.temperature = 0.7f, plain_t.top_p = 1.0f, plain_t.top_k = 0;
++    xenithium::core::SamplingParams tp;
++    tp.temperature = 0.7f, tp.top_p = 0.95f, tp.top_k = 0;
++    expect(xenithium::core::Sampler(tp, {}).cands_ok_top_p() && !xenithium::core::Sampler(k20, {}).cands_ok_top_p() && !xenithium::core::Sampler(plain_t, {}).cands_ok_top_p(),
++           "only top_p alone takes this path");
++  }
+   std::normal_distribution<float> n(0.f, 2.5f);
+   std::vector<float> x(kV);
+   for (float &v : x) v = n(rng);
+diff --git a/tools/server/main.cpp b/tools/server/main.cpp
+index ef48d42..e247891 100644
+--- a/tools/server/main.cpp
++++ b/tools/server/main.cpp
+@@ -356,6 +356,10 @@ int server_main(int argc, char **argv) {
+     }
+     vocab = backend->vocab();
+     core::BatchConfig bc = batch_config(o, info, eos, adm, backend->prefill_part_ms());
++    if (bc.lookup > 0 && !backend->lookup_drafting()) {  // the arch's own resolution of the setting (said once: the settings report shows the asked value)
++      bc.lookup = 0;
++      std::fprintf(stderr, "server: lookup drafting off for arch %s (XEN_LOOKUP %d not applied)\n", std::string(arch->id()).c_str(), o.lookup);
++    }
+     if (xenithium::server::MediaHook *mh = backend->media()) {  // Image ids -> the image token
+       bc.media_token = mh->image_token();
+       bc.media_token_of = [mh](int32_t id) { return mh->pad_token(id); };

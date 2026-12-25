@@ -1,0 +1,1147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Treggat <taggert2222@gmail.com>
+Date: Wed, 23 Dec 2026 18:39:41 -0700
+Subject: [PATCH] nemotron: the whole model on the qwen35 runtime, without a
+ drafter
+
+The qwen35 runtime takes a second kind of layer (cfg.nemotron): Mamba-2 state per chat beside the KV pages, the ReLU
+expert block, grouped-query attention with 8-bit KV, and the head. Prefix cache, slots and the shared pool work as for
+the other models on this runtime. The pool is capped at the kernels' offset limit, 4,194,240 tokens.
+
+On one B70, the W4A16 checkpoint, 400,000 tokens a chat, 16 slots: 144 t/s for one chat, 350 for four, 443 for ten.
+
+Co-Authored-By: Claude <claude@treggat.us>
+---
+ include/xenithium/arch/flint/moe.hpp        |  37 +++--
+ include/xenithium/arch/nemotron/moe.hpp     |  57 ++++++++
+ include/xenithium/arch/qwen35/gdn.hpp       |  20 ++-
+ include/xenithium/arch/qwen35/model.hpp     |   5 +-
+ include/xenithium/arch/qwen35/moe_block.hpp |  46 ++++++
+ include/xenithium/settings/profile.hpp      |   1 +
+ src/arch/nemotron/arch.cpp                  |   3 +-
+ src/arch/nemotron/moe.cpp                   | 149 ++++++++++++++++++++
+ src/arch/nemotron/settings.cpp              |   4 +-
+ src/arch/nemotron/sources.cmake             |   4 +-
+ src/arch/qwen35/attn.cpp                    |   7 +-
+ src/arch/qwen35/gdn.cpp                     |  61 +++++++-
+ src/arch/qwen35/head.cpp                    |   2 +-
+ src/arch/qwen35/model.cpp                   |  71 ++++++----
+ src/arch/qwen35/runtime_vram.cpp            |   7 +-
+ src/arch/qwen35/serve.cpp                   |  21 ++-
+ src/kernels/attention/gqa_fa.cpp            |   5 +-
+ src/settings/rules.cpp                      |   1 +
+ tests/test_gqa_flint.cpp                    |  64 ++++++++-
+ 19 files changed, 497 insertions(+), 68 deletions(-)
+ create mode 100644 include/xenithium/arch/nemotron/moe.hpp
+ create mode 100644 include/xenithium/arch/qwen35/moe_block.hpp
+ create mode 100644 src/arch/nemotron/moe.cpp
+
+diff --git a/include/xenithium/arch/flint/moe.hpp b/include/xenithium/arch/flint/moe.hpp
+index 1498709..c32fbbf 100644
+--- a/include/xenithium/arch/flint/moe.hpp
++++ b/include/xenithium/arch/flint/moe.hpp
+@@ -13,6 +13,7 @@
+ #include <vector>
+ 
+ #include "xenithium/arch/qwen35/arch.hpp"
++#include "xenithium/arch/qwen35/moe_block.hpp"
+ #include "xenithium/kernels/moe/moe_aff.hpp"
+ #include "xenithium/kernels/comm/wire.hpp"
+ #include "xenithium/load/dense_store.hpp"
+@@ -28,36 +29,32 @@ namespace xenithium::arch::flint {
+ // plan counts it.
+ [[nodiscard]] size_t moe_rows_card_bytes(const qwen35::Config &cfg, int cards, int rows_max);
+ 
+-class MoeSet {
++class MoeSet final : public qwen35::MoeBlock {
+  public:
+-  using bf16 = sycl::ext::oneapi::bfloat16;
+-
+   // Loads every Config::moe layer (threads: the host packing threads). Throws on a shape the kernels do not take.
+   MoeSet(Fabric &fab, const model::Checkpoint &ck, const load::DenseStore &dense, const qwen35::Config &cfg, int threads);
+-  MoeSet(const MoeSet &) = delete;
+-  MoeSet &operator=(const MoeSet &) = delete;
+-  ~MoeSet();
++  ~MoeSet() override;
+ 
+-  bool has(int layer) const { return layer >= 0 && layer < static_cast<int>(layers_.size()) && layers_[static_cast<size_t>(layer)].on; }
++  bool has(int layer) const override { return layer >= 0 && layer < static_cast<int>(layers_.size()) && layers_[static_cast<size_t>(layer)].on; }
+   // One layer on every card: x[c] bf16 [row_shape(rows)][hidden] (finite); out(c) bf16 [rows][hidden] afterwards.
+   // Submits and returns; parity alternates per call (both cards' calls in the same order).
+-  void run(int layer, int rows, const std::vector<const bf16 *> &x);
+-  bf16 *out(int c) const { return cards_[static_cast<size_t>(c)].out; }
++  void run(int layer, int rows, const std::vector<const bf16 *> &x) override;
++  bf16 *out(int c) const override { return cards_[static_cast<size_t>(c)].out; }
+   // Prefill: the many-row block's scratch for up to rows_max rows on every card (once), then m rows of one layer on
+   // every card (kernels::moe_aff_rows): x[c] bf16 [m][hidden]; wire[c] the chunk-sized two-card wire (null with one
+   // card; split: the fp32 partial stays in rows_part(c) for the caller's split sum, out unused); out[c] bf16 [m][hidden].
+-  void reserve_rows(int rows_max);
++  void reserve_rows(int rows_max) override;
+   void run_rows(int layer, int m, const std::vector<const bf16 *> &x, const std::vector<const kernels::PairRowsWire *> &wire, int parity,
+-                const std::vector<bf16 *> &out);
+-  const float *rows_part(int c) const { return cards_[static_cast<size_t>(c)].rows.part; }
+-  size_t rows_bytes(int c) const { return cards_[static_cast<size_t>(c)].rows_bytes; }  // the many-row scratch on card c
+-  const kernels::MoeAffEvents &events(int c) const { return ev_[static_cast<size_t>(c)]; }
+-  void set_wire_bf16(bool on);
+-  int parity() const { return parity_; }  // the wire's parity (step graphs: recorded state)
+-  void set_parity(int p) { parity_ = p & 1; }
+-  size_t bytes(int c) const { return cards_[static_cast<size_t>(c)].bytes; }  // expert blobs on card c
+-  uint32_t wire_error(int c);
+-  double load_seconds() const { return load_s_; }
++                const std::vector<bf16 *> &out) override;
++  const float *rows_part(int c) const override { return cards_[static_cast<size_t>(c)].rows.part; }
++  size_t rows_bytes(int c) const override { return cards_[static_cast<size_t>(c)].rows_bytes; }  // the many-row scratch on card c
++  const kernels::MoeAffEvents &events(int c) const override { return ev_[static_cast<size_t>(c)]; }
++  void set_wire_bf16(bool on) override;
++  int parity() const override { return parity_; }  // the wire's parity (step graphs: recorded state)
++  void set_parity(int p) override { parity_ = p & 1; }
++  size_t bytes(int c) const override { return cards_[static_cast<size_t>(c)].bytes; }  // expert blobs on card c
++  uint32_t wire_error(int c) override;
++  double load_seconds() const override { return load_s_; }
+ 
+  private:
+   struct Layer {
+diff --git a/include/xenithium/arch/nemotron/moe.hpp b/include/xenithium/arch/nemotron/moe.hpp
+new file mode 100644
+index 0000000..536cb73
+--- /dev/null
++++ b/include/xenithium/arch/nemotron/moe.hpp
+@@ -0,0 +1,57 @@
++// Xenithium · arch nemotron: the MoE layers on the card for the runtime (arch::qwen35::Model with Config::nemotron). One card.
++//
++// Every MoE layer's 128 routed experts and its shared expert as kernels::moe_relu blobs, packed at load from the checkpoint's own
++// block (Config::moe_block). The router and the selection bias come from the dense store. Decode steps and prompt chunks run the
++// same kernel over one scratch.
++#pragma once
++
++#include "xenithium/arch/qwen35/arch.hpp"
++#include "xenithium/arch/qwen35/moe_block.hpp"
++#include "xenithium/kernels/moe/moe_relu.hpp"
++#include "xenithium/load/dense_store.hpp"
++#include "xenithium/model/checkpoint.hpp"
++#include "xenithium/rt/fabric.hpp"
++
++namespace xenithium::arch::nemotron {
++
++[[nodiscard]] kernels::MoeReluShape moe_shape(const qwen35::Config &cfg);
++// What the memory plan counts: one layer's blobs, and the scratch MoeSet holds for chunks of rows_max rows (with the step's output).
++[[nodiscard]] size_t moe_layer_bytes(const qwen35::Config &cfg);
++[[nodiscard]] size_t moe_scratch_bytes(const qwen35::Config &cfg, int rows_max);
++
++class MoeSet final : public qwen35::MoeBlock {
++ public:
++  // Loads every Config::moe layer (threads: the host packing threads). Throws on a shape the kernels do not take.
++  MoeSet(Fabric &fab, const model::Checkpoint &ck, const load::DenseStore &dense, const qwen35::Config &cfg, int threads);
++  ~MoeSet() override;
++
++  bool has(int layer) const override { return layer >= 0 && layer < static_cast<int>(layers_.size()) && layers_[static_cast<size_t>(layer)].blobs; }
++  void run(int layer, int rows, const std::vector<const bf16 *> &x) override;
++  bf16 *out(int) const override { return out_; }
++  void reserve_rows(int rows_max) override;
++  void run_rows(int layer, int m, const std::vector<const bf16 *> &x, const std::vector<const kernels::PairRowsWire *> &wire, int parity,
++                const std::vector<bf16 *> &out) override;
++  const float *rows_part(int) const override { return nullptr; }  // (one card: no two-card sum)
++  size_t rows_bytes(int) const override { return scratch_bytes_; }
++  const kernels::MoeAffEvents &events(int) const override { return ev_; }
++  void set_wire_bf16(bool) override {}
++  int parity() const override { return 0; }
++  void set_parity(int) override {}
++  size_t bytes(int) const override { return bytes_; }
++  uint32_t wire_error(int) override { return 0; }
++  double load_seconds() const override { return load_s_; }
++
++ private:
++  const kernels::MoeReluWeights &layer(int l) const;
++  Fabric &fab_;
++  kernels::MoeReluShape shape_;
++  std::vector<kernels::MoeReluWeights> layers_;  // (blobs null: no MoE)
++  kernels::MoeReluScratch sc_;
++  std::vector<void *> mem_, scratch_mem_;
++  bf16 *out_ = nullptr;
++  kernels::MoeAffEvents ev_;
++  size_t bytes_ = 0, scratch_bytes_ = 0;
++  double load_s_ = 0;
++};
++
++}  // namespace xenithium::arch::nemotron
+diff --git a/include/xenithium/arch/qwen35/gdn.hpp b/include/xenithium/arch/qwen35/gdn.hpp
+index 485bfae..ab65a03 100644
+--- a/include/xenithium/arch/qwen35/gdn.hpp
++++ b/include/xenithium/arch/qwen35/gdn.hpp
+@@ -4,12 +4,18 @@
+ // in_proj_b raw bf16 rows (read by the core kernel), conv1d by the same sections (raw bf16), A_log and dt_bias by value
+ // head (raw), norm replicated, out_proj split along k (W4). The same kernel as qwen38's with the W4 GEMMs and the swish
+ // output gate (GdnShape::swish: y = norm(o) x silu(z)).
++//
++// Arch nemotron's linear layers are Mamba-2 (kernels/linear_attention/mamba2.hpp), whose state has the GDN's form: `shape` then
++// holds the sizes that give Mamba-2's S (64 heads x 64 x 128) and convolution window (6,144 channels), so slots, resets and
++// snapshots are the GDN's. The projections' width and the launches go through the functions below, which know both kinds.
+ #pragma once
+ 
+ #include <vector>
+ 
+ #include "xenithium/arch/qwen35/arch.hpp"
+ #include "xenithium/kernels/linear_attention/gdn.hpp"
++#include "xenithium/kernels/linear_attention/gdn_rows.hpp"
++#include "xenithium/kernels/linear_attention/mamba2.hpp"
+ #include "xenithium/load/dense_store.hpp"
+ 
+ namespace xenithium::arch::qwen35 {
+@@ -17,12 +23,24 @@ namespace xenithium::arch::qwen35 {
+ struct GdnSet {
+   kernels::GdnShape shape;                          // card = 0; use shape_of(c)
+   std::vector<int> layers;                          // the linear-attention layers, ascending
+-  std::vector<std::vector<kernels::GdnWeights>> w;  // [card][layer] (default weights on other layers)
++  std::vector<std::vector<kernels::GdnWeights>> w;  // [card][layer] (default weights on other layers; Mamba-2: the matrices and strides)
++  bool mamba = false;
++  kernels::MambaShape mshape;
++  std::vector<kernels::MambaWeights> mw;  // [layer], one card
+   kernels::GdnShape shape_of(int card) const {
+     kernels::GdnShape s = shape;
+     s.card = card;
+     return s;
+   }
++  int proj_n(int card) const { return mamba ? mshape.proj_n() : shape_of(card).qkvz_n(); }  // the input projection's rows on this card
++  // The many-row scratch by GdnRowsScratch's fields (Mamba-2 uses yq, cv, gate, y and partial).
++  kernels::GdnRowsSizes rows_sizes(int card, int rows_max) const;
++  kernels::GdnScanSizes scan_sizes(int card, int rows_max) const;
++  // Layer l on `card`: kernels::gdn_decode / gdn_rows, or Mamba-2's.
++  kernels::GdnEvents decode(sycl::queue &q, int card, int l, int rows, const kernels::gdn_bf16 *x, const kernels::GdnState &st, int parity,
++                            const kernels::GdnScratch &sc, const kernels::PairWire *wire, int wire_parity, kernels::gdn_bf16 *out) const;
++  kernels::GdnEvents rows(sycl::queue &q, int card, int l, int m, const kernels::gdn_bf16 *x, const kernels::GdnRowsState &st, const kernels::GdnRowsScratch &sc,
++                          const kernels::PairRowsWire *wire, int wire_parity, kernels::gdn_bf16 *out) const;
+   // The shape and the layers from the config alone, no weights (`w` empty): what from() fills, and what the memory
+   // plan sizes the GDN buffers from before a load.
+   [[nodiscard]] static GdnSet layout(const Config &cfg, int cards, const std::vector<int> &only = {});
+diff --git a/include/xenithium/arch/qwen35/model.hpp b/include/xenithium/arch/qwen35/model.hpp
+index b91c9f9..a2cc4db 100644
+--- a/include/xenithium/arch/qwen35/model.hpp
++++ b/include/xenithium/arch/qwen35/model.hpp
+@@ -44,6 +44,7 @@
+ #include "xenithium/arch/qwen35/head.hpp"
+ #include "xenithium/arch/qwen35/lora.hpp"
+ #include "xenithium/arch/qwen35/mlp.hpp"
++#include "xenithium/arch/qwen35/moe_block.hpp"
+ #include "xenithium/arch/qwen35/mtp.hpp"
+ #include "xenithium/arch/qwen35/runtime_vram.hpp"
+ #include "xenithium/kernels/linear_attention/gdn.hpp"
+@@ -836,7 +837,7 @@ class Model {
+   // arch llama / flint: opt_ as arch_options gives it, their W4 GEMMs without W4A8 (model.cpp)
+   void apply_arch_options(bool llama, bool flint);
+   // the decoder norms (kernels::rms_norm plain): 0 = (1 + w), 1 = arch llama's bf16(w x bf16(y)), 2 = arch flint's bf16(w x y)
+-  int plain_norm() const { return cfg_.flint ? 2 : !cfg_.norm_offset ? 1 : 0; }
++  int plain_norm() const { return cfg_.flint || cfg_.nemotron ? 2 : !cfg_.norm_offset ? 1 : 0; }
+   struct DSeg {  // a segment the drafter runs: its slot, the position of its pass-1 row 0, its kept rows
+     int slot = 0;
+     int64_t p0 = 0;
+@@ -1006,7 +1007,7 @@ class Model {
+   std::unique_ptr<Head> head_;
+   std::unique_ptr<HeadCands> cands_;  // the sampling candidates (logits_cands)
+   std::unique_ptr<Mlp> mlp_;
+-  std::unique_ptr<flint::MoeSet> moe_;  // arch flint: the MoE layers (Config::moe)
++  std::unique_ptr<MoeBlock> moe_;  // archs flint and nemotron: the MoE layers (Config::moe)
+   int ring_rows_ = 0;                   // arch flint: the rows a sliding layer's KV ring holds beyond its window
+   GdnSet gdn_;
+   AttnSet attn_;
+diff --git a/include/xenithium/arch/qwen35/moe_block.hpp b/include/xenithium/arch/qwen35/moe_block.hpp
+new file mode 100644
+index 0000000..96f95c1
+--- /dev/null
++++ b/include/xenithium/arch/qwen35/moe_block.hpp
+@@ -0,0 +1,46 @@
++// Xenithium · the qwen35 runtime's MoE layers, whatever the arch: arch flint's gated experts (flint/moe.hpp) and arch nemotron's
++// squared-ReLU ones (nemotron/moe.hpp) behind one interface.
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++#include <sycl/sycl.hpp>
++
++#include "xenithium/kernels/comm/wire.hpp"
++#include "xenithium/kernels/moe/moe_aff.hpp"
++
++namespace xenithium::arch::qwen35 {
++
++class MoeBlock {
++ public:
++  using bf16 = sycl::ext::oneapi::bfloat16;
++
++  MoeBlock() = default;
++  MoeBlock(const MoeBlock &) = delete;
++  MoeBlock &operator=(const MoeBlock &) = delete;
++  virtual ~MoeBlock() = default;
++
++  [[nodiscard]] virtual bool has(int layer) const = 0;
++  // One layer of a decode step on every card: x[c] bf16 [row_shape(rows)][hidden] (finite); out(c) bf16 [rows][hidden] afterwards.
++  // Submits and returns; parity alternates per call (both cards' calls in the same order).
++  virtual void run(int layer, int rows, const std::vector<const bf16 *> &x) = 0;
++  [[nodiscard]] virtual bf16 *out(int c) const = 0;
++  // Prompts: the many-row block's scratch for up to rows_max rows on every card (once), then m rows of one layer on every card: x[c]
++  // bf16 [m][hidden]; wire[c] the chunk-sized two-card wire (null with one card; split: the fp32 partial stays in rows_part(c) for
++  // the caller's split sum, out unused); out[c] bf16 [m][hidden].
++  virtual void reserve_rows(int rows_max) = 0;
++  virtual void run_rows(int layer, int m, const std::vector<const bf16 *> &x, const std::vector<const kernels::PairRowsWire *> &wire, int parity,
++                        const std::vector<bf16 *> &out) = 0;
++  [[nodiscard]] virtual const float *rows_part(int c) const = 0;
++  [[nodiscard]] virtual size_t rows_bytes(int c) const = 0;  // the many-row scratch on card c
++  [[nodiscard]] virtual const kernels::MoeAffEvents &events(int c) const = 0;
++  virtual void set_wire_bf16(bool on) = 0;
++  [[nodiscard]] virtual int parity() const = 0;  // the wire's parity (step graphs: recorded state)
++  virtual void set_parity(int p) = 0;
++  [[nodiscard]] virtual size_t bytes(int c) const = 0;  // expert blobs on card c
++  virtual uint32_t wire_error(int c) = 0;
++  [[nodiscard]] virtual double load_seconds() const = 0;
++};
++
++}  // namespace xenithium::arch::qwen35
+diff --git a/include/xenithium/settings/profile.hpp b/include/xenithium/settings/profile.hpp
+index 5be70a3..58da9fd 100644
+--- a/include/xenithium/settings/profile.hpp
++++ b/include/xenithium/settings/profile.hpp
+@@ -50,6 +50,7 @@ struct Profile {
+   int64_t trained_positions = 0;  // the checkpoint's positions past which the load scales the rotary (0 = unknown)
+   int64_t max_hot = 0;  // the routed experts over all MoE layers (the cap of XEN_HOT; 0 = none)
+   bool windowed_rotary = false;  // the rotary attends within windows: no YaRN past the trained positions
++  bool no_positions = false;  // no positional encoding at all (nemotron): nothing to stretch past the trained positions
+   PathCheck check_path = nullptr;  // the checkpoint, drafter and bank formats (model::arch_settings sets it)
+ };
+ 
+diff --git a/src/arch/nemotron/arch.cpp b/src/arch/nemotron/arch.cpp
+index a94d16d..edc45a7 100644
+--- a/src/arch/nemotron/arch.cpp
++++ b/src/arch/nemotron/arch.cpp
+@@ -272,7 +272,7 @@ class Nemotron final : public model::Arch {
+   // as self_attn.*, the router as mlp.gate.*, Mamba-2 as mamba.*. The routed and shared experts have their own store (moe.hpp).
+   std::vector<model::DenseSpec> dense_plan(const model::Checkpoint &ck, const model::DeployParams &p) const override {
+     using S = model::DenseSpec;
+-    if (p.cards != 1) throw std::runtime_error("nemotron dense plan: one card only");
++    // (the split hints say how two cards would share a tensor; the runtime runs one)
+     std::vector<S> out;
+     auto there = [&](const std::string &name) {
+       if (!ck.find(name)) throw std::runtime_error("nemotron dense plan: missing " + name);
+@@ -339,6 +339,7 @@ qwen35::Config runtime_config(const ModelConfig &mc) {
+   c.w_bits = n.w_bits, c.w_group = n.w_group, c.w_sym = true, c.w_scale_bf16 = true;
+   c.w_method = "compressed-tensors", c.w_format = "pack-quantized";
+   c.bos = n.bos, c.eos = n.eos;
++  c.inter = 128;  // no dense MLP: the least the runtime's MLP object takes, never run
+   c.experts = n.experts, c.topk = n.topk, c.moe_inter = n.moe_inter, c.shared_inter = n.shared_inter, c.moe_scale = n.moe_scale;
+   c.mixer_block = n.mixer_block, c.moe_block = n.moe_block;
+   for (const int b : n.moe_block) c.moe.push_back(b >= 0);
+diff --git a/src/arch/nemotron/moe.cpp b/src/arch/nemotron/moe.cpp
+new file mode 100644
+index 0000000..fbdb8bc
+--- /dev/null
++++ b/src/arch/nemotron/moe.cpp
+@@ -0,0 +1,149 @@
++#include "xenithium/arch/nemotron/moe.hpp"
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <stdexcept>
++#include <string>
++#include <thread>
++
++#include "xenithium/kernels/rows.hpp"
++#include "xenithium/model/bulk_read.hpp"
++
++namespace xenithium::arch::nemotron {
++
++namespace k = xenithium::kernels;
++
++namespace {
++
++constexpr size_t kLeast = 4096;       // an allocation's least bytes
++constexpr size_t kSegCountBytes = 64;  // the segment count, on its own line
++
++// The scratch's buffers in reserve_rows' order: logits, ids, topw, slot, row, seg, seg_n, h, y.
++std::array<size_t, 9> scratch_parts(const k::MoeReluShape &s, int rows_max) {
++  const k::MoeReluSizes z = k::moe_relu_sizes(s, rows_max);
++  std::array<size_t, 9> b = {z.logits * 4, z.ids * 4, z.ids * 4, z.ids * 4, z.ids * 4, z.seg * 4, kSegCountBytes, z.h * 2, z.y * 4};
++  for (size_t &x : b) x = std::max(x, kLeast);
++  return b;
++}
++
++size_t out_bytes(const qwen35::Config &cfg) { return std::max(static_cast<size_t>(k::kStepRows32) * static_cast<size_t>(cfg.hidden) * 2, kLeast); }
++
++}  // namespace
++
++k::MoeReluShape moe_shape(const qwen35::Config &cfg) {
++  return {.hidden = cfg.hidden, .inter = cfg.moe_inter, .experts = cfg.experts, .topk = cfg.topk, .shared_inter = cfg.shared_inter, .scale = cfg.moe_scale};
++}
++
++size_t moe_layer_bytes(const qwen35::Config &cfg) {
++  return k::moe_relu_layout(cfg.hidden, cfg.moe_inter).bytes * static_cast<size_t>(cfg.experts) + k::moe_relu_layout(cfg.hidden, cfg.shared_inter).bytes;
++}
++
++size_t moe_scratch_bytes(const qwen35::Config &cfg, int rows_max) {
++  size_t t = out_bytes(cfg);
++  for (const size_t b : scratch_parts(moe_shape(cfg), std::max(rows_max, k::kStepRows32))) t += b;
++  return t;
++}
++
++MoeSet::MoeSet(Fabric &fab, const model::Checkpoint &ck, const load::DenseStore &dense, const qwen35::Config &cfg, int threads) : fab_(fab), shape_(moe_shape(cfg)) {
++  const auto t0 = std::chrono::steady_clock::now();
++  if (!cfg.nemotron || fab.size() != 1) throw std::invalid_argument("nemotron moe: an arch nemotron configuration on one card");
++  const int64_t H = cfg.hidden, E = cfg.experts;
++  const k::MoeReluLayout lay = k::moe_relu_layout(cfg.hidden, cfg.moe_inter), slay = k::moe_relu_layout(cfg.hidden, cfg.shared_inter);
++  layers_.resize(static_cast<size_t>(cfg.layers));
++  auto &q = fab.compute(0);
++  out_ = static_cast<bf16 *>(fab.alloc(0, out_bytes(cfg)));
++  mem_.push_back(out_);
++  const int nt = std::max(1, threads);
++  std::vector<uint8_t> host(moe_layer_bytes(cfg));
++  for (int l = 0; l < cfg.layers; ++l) {
++    if (!cfg.moe[static_cast<size_t>(l)]) continue;
++    const std::string P = cfg.prefix + "layers." + std::to_string(cfg.moe_block[static_cast<size_t>(l)]) + ".mixer.", L = cfg.prefix + "layers." + std::to_string(l) + ".mlp.gate.";
++    auto module = [&](int64_t e) { return P + (e < E ? "experts." + std::to_string(e) : std::string("shared_experts")) + "."; };
++    std::vector<const model::TensorInfo *> ts;
++    for (int64_t e = 0; e <= E; ++e) {
++      const int64_t I = e < E ? cfg.moe_inter : cfg.shared_inter;
++      auto take = [&](const std::string &name, int64_t n, int64_t kk) {
++        const model::TensorInfo &t = ck.at(name);
++        if (t.shape != std::vector<int64_t>{n, kk}) throw std::runtime_error("nemotron moe: unexpected shape of " + name);
++        ts.push_back(&t);
++      };
++      take(module(e) + "up_proj.weight_packed", I, H / 8), take(module(e) + "up_proj.weight_scale", I, H / 64);
++      take(module(e) + "down_proj.weight_packed", H, I / 8), take(module(e) + "down_proj.weight_scale", H, I / 64);
++    }
++    model::BulkOptions bo;
++    bo.threads = nt;
++    const auto buf = model::bulk_read(ck, ts, bo);
++    std::atomic<int64_t> next{0};
++    std::vector<std::thread> pool;
++    for (int t = 0; t < nt; ++t)
++      pool.emplace_back([&] {
++        for (int64_t e = next++; e <= E; e = next++) {
++          const size_t i = static_cast<size_t>(e) * 4;
++          auto u32 = [&](size_t j) { return reinterpret_cast<const uint32_t *>(buf.data(*ts[j])); };
++          auto u16 = [&](size_t j) { return reinterpret_cast<const uint16_t *>(buf.data(*ts[j])); };
++          const k::MoeReluSrc src{.up_w = u32(i), .dn_w = u32(i + 2), .up_s = u16(i + 1), .dn_s = u16(i + 3), .inter = e < E ? cfg.moe_inter : cfg.shared_inter};
++          k::moe_relu_pack(cfg.hidden, src, e < E ? lay : slay, host.data() + static_cast<size_t>(e) * lay.bytes);
++        }
++      });
++    for (auto &th : pool) th.join();
++    auto *blob = static_cast<uint8_t *>(fab.alloc(0, host.size()));
++    mem_.push_back(blob);
++    bytes_ += host.size();
++    q.memcpy(blob, host.data(), host.size()).wait();
++    std::vector<const uint8_t *> table(static_cast<size_t>(E) + 1);
++    for (size_t e = 0; e < table.size(); ++e) table[e] = blob + e * lay.bytes;
++    auto *dt = static_cast<const uint8_t **>(fab.alloc(0, std::max(table.size() * sizeof(void *), kLeast)));
++    mem_.push_back(dt);
++    q.memcpy(dt, table.data(), table.size() * sizeof(void *)).wait();
++    k::MoeReluWeights &w = layers_[static_cast<size_t>(l)];
++    w.router = dense.at(0, L + "weight").dense();
++    w.select_bias = reinterpret_cast<const float *>(dense.at(0, L + "e_score_correction_bias").ptr);
++    w.blobs = dt, w.blob = lay, w.shared = slay;
++    if (w.router.kind != k::DenseKind::bf16 || w.router.n != E || w.router.k != H) throw std::runtime_error("nemotron moe: the router must be bf16 [experts][hidden]");
++  }
++  load_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
++}
++
++MoeSet::~MoeSet() {
++  fab_.compute(0).wait();
++  for (void *p : scratch_mem_) fab_.release(p);
++  for (void *p : mem_) fab_.release(p);
++}
++
++void MoeSet::reserve_rows(int rows_max) {
++  rows_max = std::max(rows_max, k::kStepRows32);
++  if (sc_.rows_max >= rows_max) return;
++  fab_.compute(0).wait();
++  for (void *p : scratch_mem_) fab_.release(p);
++  scratch_mem_.clear(), scratch_bytes_ = 0;
++  for (const size_t b : scratch_parts(shape_, rows_max)) {
++    scratch_mem_.push_back(fab_.alloc(0, b));
++    fab_.compute(0).memset(scratch_mem_.back(), 0, b);
++    scratch_bytes_ += b;
++  }
++  fab_.compute(0).wait();
++  const auto at = [&](size_t i) { return scratch_mem_[i]; };
++  sc_.logits = static_cast<float *>(at(0)), sc_.ids = static_cast<int32_t *>(at(1)), sc_.topw = static_cast<float *>(at(2));
++  sc_.slot = static_cast<int32_t *>(at(3)), sc_.row = static_cast<int32_t *>(at(4)), sc_.seg = static_cast<int32_t *>(at(5));
++  sc_.seg_n = static_cast<int32_t *>(at(6)), sc_.h = static_cast<bf16 *>(at(7)), sc_.y = static_cast<float *>(at(8));
++  sc_.rows_max = rows_max;
++}
++
++const k::MoeReluWeights &MoeSet::layer(int l) const {
++  if (!has(l)) throw std::invalid_argument("nemotron moe: layer " + std::to_string(l) + " has no experts");
++  return layers_[static_cast<size_t>(l)];
++}
++
++void MoeSet::run(int l, int rows, const std::vector<const bf16 *> &x) {
++  if (x.size() != 1 || rows > k::kStepRows32) throw std::invalid_argument("nemotron moe: a step of up to 32 rows on one card");
++  ev_ = k::moe_relu(fab_.compute(0), shape_, rows, x[0], layer(l), sc_, out_);
++}
++
++void MoeSet::run_rows(int l, int m, const std::vector<const bf16 *> &x, const std::vector<const k::PairRowsWire *> &, int, const std::vector<bf16 *> &out) {
++  if (x.size() != 1 || out.size() != 1) throw std::invalid_argument("nemotron moe: one card");
++  ev_ = k::moe_relu(fab_.compute(0), shape_, m, x[0], layer(l), sc_, out[0]);
++}
++
++}  // namespace xenithium::arch::nemotron
+diff --git a/src/arch/nemotron/settings.cpp b/src/arch/nemotron/settings.cpp
+index 61cbe5b..9e6f2d5 100644
+--- a/src/arch/nemotron/settings.cpp
++++ b/src/arch/nemotron/settings.cpp
+@@ -12,10 +12,12 @@ namespace st = settings;
+ 
+ st::Profile settings_profile(const model::ModelConfig *) {
+   st::Profile p = qwen35::runtime_profile({.arch = "nemotron", .drafts = false});
++  p.no_positions = true;
+   using C = st::Capability;
+   p.has = {C::dense_runtime_cards, C::lm_head_formats, C::dense_step, C::gqa_prefill, C::int4_prefill_numerics};
+   qwen35::refuse_dense27_features(p);
+-  std::erase_if(p.narrow, [](const auto &n) { return n.key == "XEN_SLOTS"; });
++  std::erase_if(p.narrow, [](const auto &n) { return n.key == "XEN_SLOTS" || n.key == "XEN_PREFILL_ATTN"; });
++  p.narrow.push_back({.key = "XEN_PREFILL_ATTN", .without = {"onednn", "fast", "int8", "int8-fast"}, .why = "q and k are not normed here: only the exact attention keeps the answers"});
+   p.narrow.push_back({.key = "XEN_SLOTS", .lo = 1, .hi = 16});
+   const st::Rule own[] = {
+       {.id = "nemotron.one-card", .kind = st::RuleKind::refuses, .keys = {"XEN_TP"}, .when = st::is_not("XEN_TP", "1"), .why = "nemotron runs on one card (XEN_TP 1)"},
+diff --git a/src/arch/nemotron/sources.cmake b/src/arch/nemotron/sources.cmake
+index 5e758cc..26b1b37 100644
+--- a/src/arch/nemotron/sources.cmake
++++ b/src/arch/nemotron/sources.cmake
+@@ -1,2 +1,4 @@
+ # nemotron (Nemotron 3.5 Lightning: Mamba-2 + attention + squared-ReLU MoE), on the qwen35 runtime
+-xenithium_arch_sources(HOST arch.cpp settings.cpp)
++xenithium_arch_sources(
++  HOST   arch.cpp settings.cpp
++  DEVICE moe.cpp)
+diff --git a/src/arch/qwen35/attn.cpp b/src/arch/qwen35/attn.cpp
+index 07c7c08..cc38a6a 100644
+--- a/src/arch/qwen35/attn.cpp
++++ b/src/arch/qwen35/attn.cpp
+@@ -13,14 +13,17 @@ AttnSet AttnSet::layout(const Config &cfg, int cards, kernels::QsaKv kv, const s
+                      static_cast<int>(cfg.sliding.size()) == cfg.layers;
+   const bool muse = cfg.muse && cfg.head_dim == 128 && cfg.q_heads == 16 * cfg.kv_heads && cfg.qk_norm &&
+                     static_cast<int>(cfg.sliding.size()) == cfg.layers;
+-  if (!qwen && !llama && !flint && !muse)
++  // nemotron: q, k and v as projected, every layer over the whole context without positions
++  const bool nemotron = cfg.nemotron && cfg.head_dim == 128 && cfg.q_heads == 16 * cfg.kv_heads && !cfg.qk_norm && !cfg.attn_output_gate && cfg.partial_rotary == 0;
++  if (!qwen && !llama && !flint && !muse && !nemotron)
+     throw std::runtime_error("qwen35 attention: the kernels are built for head_dim 256 + output gate + q/k norms + 64 rotary dims (qwen35), "
+                              "head_dim 128, 7 q heads per kv head, full rotary, no gate / norms (llama), head_dim 128, 8 q heads per kv head, "
+                              "plain q / k norms, sinks, sliding rotary + full NoPE layers (flint), or head_dim 128, group 16, weightless q / k "
+-                             "norms with a query scale, a separate gate and sliding rotary + full NoPE layers (muse_glimmer)");
++                             "norms with a query scale, a separate gate and sliding rotary + full NoPE layers (muse_glimmer), or head_dim 128, group 16, no norms, gate or rotary (nemotron)");
+   AttnSet a;
+   a.shape = kernels::GqaShape{cfg.hidden, cfg.q_heads, cfg.kv_heads, cards, 0, static_cast<float>(cfg.rms_eps), kv};
+   if (llama) a.shape.head_dim = 128, a.shape.gate = false, a.shape.qk_norm = false, a.shape.rot = 128;
++  if (nemotron) a.shape.head_dim = 128, a.shape.gate = false, a.shape.qk_norm = false, a.shape.rot = 0, a.shape.split_merge = true;
+   if (flint) {
+     a.shape.head_dim = 128, a.shape.gate = false, a.shape.qk_norm = true, a.shape.norm_plus1 = false, a.shape.rot = 128;
+     a.shape.split_merge = true;  // the merge across its items
+diff --git a/src/arch/qwen35/gdn.cpp b/src/arch/qwen35/gdn.cpp
+index 8dc46a8..d68e164 100644
+--- a/src/arch/qwen35/gdn.cpp
++++ b/src/arch/qwen35/gdn.cpp
+@@ -8,7 +8,14 @@ namespace xenithium::arch::qwen35 {
+ 
+ GdnSet GdnSet::layout(const Config &cfg, int cards, const std::vector<int> &only) {
+   GdnSet g;
+-  g.shape = kernels::GdnShape{cfg.hidden, cfg.lin_k_heads, cfg.lin_v_heads, cfg.lin_k_dim, cfg.lin_v_dim, cards, 0, static_cast<float>(cfg.rms_eps),
++  if (cfg.nemotron) {
++    if (cards != 1) throw std::invalid_argument("qwen35 gdn: Mamba-2 runs on one card");
++    g.mamba = true;
++    g.mshape = kernels::MambaShape{cfg.hidden, cfg.m_heads, cfg.m_head_dim, cfg.m_state, cfg.m_groups, static_cast<float>(cfg.rms_eps)};
++    g.shape = kernels::GdnShape{cfg.hidden, cfg.m_groups, cfg.m_heads, cfg.m_state, cfg.m_head_dim, 1, 0, static_cast<float>(cfg.rms_eps), false};
++    if (kernels::gdn_S_elems(g.shape) != kernels::mamba_S_elems(g.mshape) || kernels::gdn_win_elems(g.shape) != kernels::mamba_win_elems(g.mshape))
++      throw std::logic_error("qwen35 gdn: Mamba-2's state does not have the GDN's sizes");
++  } else g.shape = kernels::GdnShape{cfg.hidden, cfg.lin_k_heads, cfg.lin_v_heads, cfg.lin_k_dim, cfg.lin_v_dim, cards, 0, static_cast<float>(cfg.rms_eps),
+                               cfg.output_gate == "swish"};
+   for (int l = 0; l < cfg.layers; ++l) {
+     if (cfg.full_attention[l]) continue;
+@@ -21,6 +28,28 @@ GdnSet GdnSet::layout(const Config &cfg, int cards, const std::vector<int> &only
+ GdnSet GdnSet::from(const load::DenseStore &dense, const Config &cfg, int cards, const std::vector<int> &only) {
+   GdnSet g = layout(cfg, cards, only);
+   g.w.assign(static_cast<size_t>(cards), std::vector<kernels::GdnWeights>(static_cast<size_t>(cfg.layers)));
++  if (g.mamba) {
++    g.mw.resize(static_cast<size_t>(cfg.layers));
++    for (const int l : g.layers) {
++      const std::string L = cfg.prefix + "layers." + std::to_string(l) + ".mamba.";
++      auto raw = [&](const char *t) { return reinterpret_cast<const kernels::gdn_bf16 *>(dense.at(0, L + t).ptr); };
++      auto w4 = [&](const char *mod) {
++        const load::W4Weights v = dense.at(0, L + mod + ".weight_packed").w4();
++        kernels::W4Mat m;
++        m.w = v.w, m.scales = v.scales, m.n = v.n, m.k = v.k;
++        return m;
++      };
++      kernels::MambaWeights &m = g.mw[static_cast<size_t>(l)];
++      m.in = w4("in_proj"), m.out = w4("out_proj");
++      m.conv = raw("conv1d.weight"), m.conv_bias = raw("conv1d.bias"), m.a_log = raw("A_log"), m.d = raw("D"), m.dt_bias = raw("dt_bias"), m.norm = raw("norm.weight");
++      if (m.in.n != g.mshape.proj_n() || m.in.k != cfg.hidden || m.out.n != cfg.hidden || m.out.k != g.mshape.inner())
++        throw std::runtime_error("qwen35 gdn: unexpected Mamba-2 shapes for layer " + std::to_string(l));
++      kernels::GdnWeights &w = g.w[0][static_cast<size_t>(l)];
++      w.qkvz4 = m.in, w.out4 = m.out;
++      w.qkvz.n = m.in.n, w.qkvz.k = m.in.k, w.out.n = m.out.n, w.out.k = m.out.k;
++    }
++    return g;
++  }
+   for (const int l : g.layers) {
+     for (int c = 0; c < cards; ++c) {
+       const auto s = g.shape_of(c);
+@@ -58,4 +87,34 @@ GdnSet GdnSet::from(const load::DenseStore &dense, const Config &cfg, int cards,
+   return g;
+ }
+ 
++kernels::GdnRowsSizes GdnSet::rows_sizes(int card, int rows_max) const {
++  if (!mamba) return kernels::gdn_rows_sizes(shape_of(card), proj_n(card), rows_max);
++  const kernels::MambaRowsSizes z = kernels::mamba_rows_sizes(mshape, rows_max);
++  return {.yq = z.yq, .ab = 0, .cv = (z.cv + 1) / 2, .qk = 0, .gate = z.gates, .lgate = 0, .o = z.y, .partial = z.partial};  // (cv: bf16 in a fp32 buffer)
++}
++
++kernels::GdnScanSizes GdnSet::scan_sizes(int card, int rows_max) const { return mamba ? kernels::GdnScanSizes{} : kernels::gdn_scan_sizes(shape_of(card), rows_max); }
++
++namespace {
++kernels::GdnEvents events_of(const kernels::MambaEvents &e) {
++  kernels::GdnEvents g;
++  g.qkvz = e.in, g.core = e.core, g.out = e.out, g.reduce = e.reduce;
++  return g;
++}
++}  // namespace
++
++kernels::GdnEvents GdnSet::decode(sycl::queue &q, int card, int l, int rows, const kernels::gdn_bf16 *x, const kernels::GdnState &st, int parity,
++                                  const kernels::GdnScratch &sc, const kernels::PairWire *wire, int wire_parity, kernels::gdn_bf16 *out) const {
++  if (!mamba) return kernels::gdn_decode(q, shape_of(card), rows, x, w[static_cast<size_t>(card)][static_cast<size_t>(l)], st, parity, sc, wire, wire_parity, out);
++  return events_of(kernels::mamba_decode(q, mshape, rows, x, mw[static_cast<size_t>(l)], st, parity, {.core = sc.core, .y = sc.y, .partial = sc.partial}, out));
++}
++
++kernels::GdnEvents GdnSet::rows(sycl::queue &q, int card, int l, int m, const kernels::gdn_bf16 *x, const kernels::GdnRowsState &st, const kernels::GdnRowsScratch &sc,
++                                const kernels::PairRowsWire *wire, int wire_parity, kernels::gdn_bf16 *out) const {
++  if (!mamba) return kernels::gdn_rows(q, shape_of(card), m, x, w[static_cast<size_t>(card)][static_cast<size_t>(l)], st, sc, wire, wire_parity, out);
++  if (sc.qkvz_ready) throw std::logic_error("qwen35 gdn: Mamba-2 projects its own rows");
++  return events_of(kernels::mamba_rows(q, mshape, m, x, mw[static_cast<size_t>(l)], st,
++                                       {.yq = sc.yq, .cv = reinterpret_cast<kernels::gdn_bf16 *>(sc.cv), .gates = sc.gate, .y = sc.y, .partial = sc.partial, .out_later = sc.out_later}, out));
++}
++
+ }  // namespace xenithium::arch::qwen35
+diff --git a/src/arch/qwen35/head.cpp b/src/arch/qwen35/head.cpp
+index 38380bd..e97783d 100644
+--- a/src/arch/qwen35/head.cpp
++++ b/src/arch/qwen35/head.cpp
+@@ -54,7 +54,7 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, bool i
+   muse_ = cfg.muse;
+   embed_eps_ = static_cast<float>(cfg.rms_eps);
+   eps_ = static_cast<float>(cfg.rms_eps);  // the final norm uses rms_norm_eps, not post_norm_eps
+-  plain_ = cfg.muse ? 2 : cfg.flint ? 2 : !cfg.norm_offset ? 1 : 0;  // llama: w x bf16(norm(x)); flint / Muse: bf16(w x norm(x))
++  plain_ = cfg.muse || cfg.nemotron ? 2 : cfg.flint ? 2 : !cfg.norm_offset ? 1 : 0;  // llama: w x bf16(norm(x)); flint / Muse: bf16(w x norm(x))
+   soft_cap_ = cfg.muse_logit_cap;
+   soft_mult_ = cfg.muse_out_mult;
+   const std::string P = cfg.prefix;
+diff --git a/src/arch/qwen35/model.cpp b/src/arch/qwen35/model.cpp
+index c35d04b..2982615 100644
+--- a/src/arch/qwen35/model.cpp
++++ b/src/arch/qwen35/model.cpp
+@@ -27,6 +27,8 @@
+ #include "xenithium/arch/flint/moe.hpp"
+ #include "xenithium/arch/llama/arch.hpp"
+ #include "xenithium/arch/muse_glimmer/arch.hpp"
++#include "xenithium/arch/nemotron/arch.hpp"
++#include "xenithium/arch/nemotron/moe.hpp"
+ #include "xenithium/kernels/linear_attention/gdn.hpp"
+ #include "xenithium/kernels/linear_attention/gdn_rows.hpp"
+ #include "xenithium/kernels/gemm/onednn_pf.hpp"
+@@ -165,7 +167,8 @@ ModelOptions arch_options(ModelOptions o, bool llama, bool flint) { return arch_
+ 
+ void Model::apply_arch_options(bool llama, bool flint) {
+   opt_ = arch_options(opt_, llama, flint, cfg_.muse);
+-  if (llama || flint) k::w4a16_pf_set_a8(false);  // (process-wide)
++  if (cfg_.nemotron) opt_.prefill_w4_a8 = false;  // (affine int4 g64, as flint)
++  if (llama || flint || cfg_.nemotron) k::w4a16_pf_set_a8(false);  // (process-wide)
+ }
+ 
+ // The W4A8 body that auto picks: on one card (no two-card sums, so no sends hide the consumer GEMMs) the direct body;
+@@ -246,7 +249,7 @@ int ring_rows_of(const Config &cfg, const ModelOptions &opt, int rows_cap) {
+ 
+ int prefill_chunk_rows(const ModelOptions &opt) { return opt.prefill_chunk_run > 0 ? opt.prefill_chunk_run : opt.prefill_chunk; }
+ 
+-k::QsaYarn rope_yarn_of(const Config &cfg, int64_t capacity) { return cfg.flint ? k::QsaYarn{} : k::qsa_yarn_for(capacity, cfg.max_positions); }
++k::QsaYarn rope_yarn_of(const Config &cfg, int64_t capacity) { return cfg.flint || cfg.nemotron ? k::QsaYarn{} : k::qsa_yarn_for(capacity, cfg.max_positions); }
+ 
+ std::vector<int64_t> rope_tier_positions(const Config &cfg, const ModelOptions &opt) {
+   const int64_t capacity = slot_capacity(opt);
+@@ -311,7 +314,7 @@ ModelDims model_dims(const Config &cfg, const ModelOptions &opt, int cards, bool
+ GdnSlotElems gdn_slot_elems(const GdnSet &gdn, int card, int seg_rows) {
+   const k::GdnShape gs = gdn.shape_of(card);
+   const size_t rows = static_cast<size_t>(seg_rows);
+-  return {.S = k::gdn_S_elems(gs), .win = k::gdn_win_elems(gs), .y = rows * static_cast<size_t>(gs.qkvz_n()), .ab = rows * static_cast<size_t>(gs.ab_n())};
++  return {.S = k::gdn_S_elems(gs), .win = k::gdn_win_elems(gs), .y = rows * static_cast<size_t>(gdn.proj_n(card)), .ab = rows * static_cast<size_t>(gs.ab_n())};
+ }
+ 
+ size_t ModelStepBytes::state() const {
+@@ -347,7 +350,7 @@ ModelStepBytes model_step_bytes(const Config &cfg, const ModelOptions &opt, cons
+           .gdn_ab = NS * e.ab * 4,
+           .tree_S = bytes_if(tree, [&] { return k::gdn_tree_S_elems(gs) * 4; }),
+           .tree_rows = bytes_if(tree, [&] { return R * H * 2; }),  // every row of a step
+-          .gdn_y_rows = bytes_if(has_gdn, [&] { return R * static_cast<size_t>(gs.qkvz_n()) * 4; }),
++          .gdn_y_rows = bytes_if(has_gdn, [&] { return R * static_cast<size_t>(gdn.proj_n(card)) * 4; }),
+           .gdn_core = R * static_cast<size_t>(gs.val_w()) * 2,
+           .gdn_partial = R * H * 4,
+           .attn_y = R * static_cast<size_t>(as.qkv_n()) * 4,
+@@ -374,9 +377,8 @@ PfArenaBytes pf_arena_bytes(const Config &cfg, const GdnSet &gdn, const AttnSet
+   const k::GqaShape as = attn.shape_of(card);
+   const size_t R = static_cast<size_t>(rows);
+   const auto gdn_set = [&] {  // the pieces Model's constructor carves for the many-row GDN, in its order
+-    const k::GdnShape gs = gdn.shape_of(card);
+-    const k::GdnRowsSizes z = k::gdn_rows_sizes(gs, gs.qkvz_n(), rows);
+-    const k::GdnScanSizes zs = k::gdn_scan_sizes(gs, rows);
++    const k::GdnRowsSizes z = gdn.rows_sizes(card, rows);
++    const k::GdnScanSizes zs = gdn.scan_sizes(card, rows);
+     constexpr auto al = pf_arena_aligned;
+     return al(z.yq * 4) + al(z.ab * 4) + al(z.cv * 4) + 2 * al(z.qk * 4) + al(z.gate * 4) + al(z.lgate * 4) + 4 * al(zs.wk * 2) + al(zs.mt * 2) +
+            al(zs.uv * 4) + al(zs.gc * 4) + 2 * al(z.o * 2);
+@@ -496,12 +498,13 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
+   const auto arch = model::open_arch(mc);
+   // arch llama (Nanbeige4.3): the same dense decoder with Llama semantics (Config flags: every layer full attention,
+   // head_dim 128 without gate or q / k norms, plain RMSNorm, int4 g32 with zero points)
+-  const bool llama = arch->id() == "llama", flint = arch->id() == "flint", muse = arch->id() == "muse_glimmer";
+-  if (arch->id() != "qwen35" && !llama && !flint && !muse)
++  const bool llama = arch->id() == "llama", flint = arch->id() == "flint", muse = arch->id() == "muse_glimmer", nemotron = arch->id() == "nemotron";
++  if (arch->id() != "qwen35" && !llama && !flint && !muse && !nemotron)
+     throw std::runtime_error("qwen35 model: " + dir + " is arch " + std::string(arch->id()));
+   cfg_ = llama ? arch::llama::parse_config(mc)
+                : flint ? arch::flint::runtime_config(mc)
+                : muse ? arch::muse_glimmer::Config::parse(mc).runtime
++               : nemotron ? arch::nemotron::runtime_config(mc)
+                : Config::parse(mc);
+   // arch flint takes a DFlash 2 drafter (Flint-DFlash2); neither arch has an MTP layer
+   if (llama && (opt.mtp || !opt.dflash_dir.empty())) throw std::invalid_argument("qwen35 model: arch llama has no drafter");
+@@ -512,6 +515,10 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
+   // flint's tree verify needs a KV move the rings lack; Muse's group-16 heads are outside the tree kernel's groups
+   if ((flint || muse) && opt.dflash_tree > 0)
+     throw std::invalid_argument("qwen35 model: arch " + std::string(arch->id()) + " drafts chains (draft trees: dflash_tree 0)");
++  // Mamba-2 replays chains of at most 4 rows and its state is one card's; the 4-row verify and the drafters come with a drafter for it
++  if (nemotron && (opt.mtp || !opt.dflash_dir.empty() || opt.rows8 || !opt.lora_dir.empty() || opt.prefill_slices || opt.prefill_select > 0 || opt.attn_select > 0))
++    throw std::invalid_argument("qwen35 model: arch nemotron runs without a drafter, an adapter, page selection or prefill slices");
++  if (nemotron && fab.size() != 1) throw std::invalid_argument("qwen35 model: arch nemotron runs on one card (TP1)");
+   apply_arch_options(llama, flint);
+   const int C = static_cast<int>(fab.size());
+   if (C < 1 || C > 2) throw std::runtime_error("qwen35 model: runs on one card (TP1) or two (TP2)");
+@@ -608,7 +615,8 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
+   mlp_ = std::make_unique<Mlp>(fab, cfg_, opt_.mlp_columns, rows_cap_);
+   // (its many-row scratch after the cards' stage arenas, h inside them)
+   if (cfg_.flint) moe_ = std::make_unique<arch::flint::MoeSet>(fab, ck, *dense_, cfg_, opt.threads);
+-  if (cfg_.flint && !opt_.prefill_slices) {  // the many-row MoE's scratch and the affine GEMMs' row sums
++  if (cfg_.nemotron) moe_ = std::make_unique<arch::nemotron::MoeSet>(fab, ck, *dense_, cfg_, opt.threads);
++  if (moe_ && !opt_.prefill_slices) {  // the many-row MoE's scratch and the affine GEMMs' row sums
+     moe_->reserve_rows(opt.prefill_chunk);
+     for (int c = 0; c < C; ++c) k::w4a16_pf_aff_reserve(fab.compute(static_cast<size_t>(c)), opt.prefill_chunk, prefill_aff_max_k(cfg_, opt_.mlp_columns));
+   }
+@@ -644,7 +652,8 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
+   // 513-token window (relative distances stay inside the trained ones) and its full-attention layers have no rotary.
+   const k::QsaYarn yarn = rope_yarn_of(cfg_, cap_);
+   yarn_factor_ = yarn.factor;
+-  auto rope = k::qsa_rope_table(cap_, attn_.shape.rot, cfg_.rope_theta, yarn);
++  // (arch nemotron: no positional encoding, no table)
++  auto rope = attn_.shape.rot > 0 ? k::qsa_rope_table(cap_, attn_.shape.rot, cfg_.rope_theta, yarn) : std::vector<uint16_t>{};
+   // the tiers below the context's factor follow its table (the last tier starts at row 0: a sequence there has the bits
+   // of one factor for all); a sequence's rows read row P + delta, the delta from its tier (the M-RoPE delta word: with
+   // plain rope too, arch llama; a text row's composed row is the table's row P + delta)
+@@ -681,11 +690,10 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
+         cd->post_norm.push_back(reinterpret_cast<const bf16 *>(dense_->at(c, Lp + "pre_feedforward_layernorm.weight").ptr));
+         cd->post_att_norm.push_back(reinterpret_cast<const bf16 *>(dense_->at(c, Lp + "post_attention_layernorm.weight").ptr));
+         cd->post_ff_norm.push_back(reinterpret_cast<const bf16 *>(dense_->at(c, Lp + "post_feedforward_layernorm.weight").ptr));
+-      } else {
+-        cd->post_norm.push_back(reinterpret_cast<const bf16 *>(dense_->at(c, Lp + "post_attention_layernorm.weight").ptr));
++      } else {  // (a layer that is its mixer alone has none)
++        cd->post_norm.push_back(cfg_.has_mlp(l) ? reinterpret_cast<const bf16 *>(dense_->at(c, Lp + "post_attention_layernorm.weight").ptr) : nullptr);
+       }
+     }
+-    const auto gs = gdn_.shape_of(c);
+     const auto as = attn_.shape_of(c);
+     const ModelStepBytes sb = model_step_bytes(cfg_, opt_, gdn_, attn_, dims, c);
+     cd->gdn.resize(static_cast<size_t>(L));
+@@ -778,8 +786,8 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
+         };
+         auto *partial = static_cast<float *>(dev(pr.partial));
+         if (!gdn_.layers.empty()) {  // the many-row GDN's scratch (pf_arena_bytes sums these pieces)
+-          const k::GdnRowsSizes z = k::gdn_rows_sizes(gs, gs.qkvz_n(), R);
+-          const k::GdnScanSizes zs = k::gdn_scan_sizes(gs, R);
++          const k::GdnRowsSizes z = gdn_.rows_sizes(c, R);
++          const k::GdnScanSizes zs = gdn_.scan_sizes(c, R);
+           auto &g = cd->pf_gdn;
+           g.yq = static_cast<float *>(carve(z.yq * 4));
+           g.ab = static_cast<float *>(carve(z.ab * 4));
+@@ -1512,14 +1520,16 @@ class PoolBuffers {
+ };
+ }  // namespace
+ 
++// The kernels' offsets are int element indices: pages x kv heads x 64 tokens x 256 dims stays below 2^31.
++static int64_t pool_pages_max(const k::GqaShape &s) { return (int64_t{2147483648} - 1) / (static_cast<int64_t>(s.hkv()) * k::kQsaPage * k::kQsaDim); }
++
+ // (Re)allocates the K / V (+ scales) of every attention layer and the drafter for `pool` physical pages per card; the
+ // page table (slots x capacity / 64 ints per card) once. Every slot holds no page afterwards (or every page: fixed).
+ void Model::kv_alloc(int64_t pool, KvBlocks blocks) {
+   for(auto &r:snaps_) r.qsa_owner=-1;
+   const int C = static_cast<int>(cards_.size()), slot_pages = static_cast<int>(cap_ / k::kQsaPage);
+   pool = std::min<int64_t>(pool, static_cast<int64_t>(slot_pages) * opt_.slots);  // more could never be used
+-  // kernel offsets are int element indices: pages x kv heads x 64 tokens x 256 dims stays below 2^31
+-  if (static_cast<double>(pool) * attn_.shape_of(0).hkv() * k::kQsaPage * k::kQsaDim >= 2147483648.0)
++  if (pool > pool_pages_max(attn_.shape_of(0)))
+     throw std::runtime_error("qwen35 model: the KV pool exceeds the kernels' int offsets (2^31 elements per layer)");
+   kv_release();
+   if (opt_.kv_pool_tokens == 0) kvp_ = model::KvPages(opt_.slots, slot_pages, static_cast<int>(pool), false);
+@@ -1613,6 +1623,7 @@ int64_t Model::kv_fit(double reserve_gib) {
+     fit = std::min<int64_t>(fit, have > 0 ? static_cast<int64_t>(have / static_cast<double>(kv_page_bytes(static_cast<int>(c)))) : 0);
+   }
+   const int64_t slot_pages = cap_ / k::kQsaPage;
++  fit = std::min(fit, std::max(slot_pages, pool_pages_max(attn_.shape_of(0))));  // (a model with little KV per token has the VRAM for more)
+   if (fit < slot_pages) {
+     kv_alloc(slot_pages, KvBlocks::large);  // the load's one context again, so the model stays whole
+     throw std::runtime_error("qwen35 model: the VRAM left (" + std::to_string(free) + " GiB free) holds less than one context of KV");
+@@ -2250,7 +2261,7 @@ void Model::submit_layers(int rows, int seg_rows, int pb, StepEvents *sev) {
+   std::vector<sycl::event> q_ready(C);
+   size_t attn_row = 0;  // the attention layers before layer l
+   for (int l = 0; l < cfg_.layers; attn_row += cfg_.full_attention[l] ? 1 : 0, ++l) {
+-    const bool full = cfg_.full_attention[l];
++    const bool full = cfg_.full_attention[l], mlp = cfg_.has_mlp(l);
+     for (size_t c = 0; c < C; ++c) {
+       auto &q = fab_.compute(c);
+       Card &cd = *cards_[c];
+@@ -2289,10 +2300,12 @@ void Model::submit_layers(int rows, int seg_rows, int pb, StepEvents *sev) {
+         st.accept_max = gdn_accept_max_;
+         st.commit = gdn_commit_;
+         st.tree = tree_gdn_, st.tree_S = cd.tree_S;
+-        auto ev = k::gdn_decode(q, gdn_.shape_of(static_cast<int>(c)), rows, x, gdn_.w[c][l], st, parity_, cd.gsc, wire, mix_parity_, cd.mix);
++        auto ev = gdn_.decode(q, static_cast<int>(c), l, rows, x, st, parity_, cd.gsc, wire, mix_parity_, cd.mix);
+         if (pc) sev->gev.push_back(ev);
+       }
+-      {
++      if (!mlp) {  // the layer is its mixer alone: the next norm adds the mixer's output
++        mlp_out[c] = cd.mix;
++      } else {
+         auto e = k::rms_norm(q, rows, H, res, cd.mix, nullptr, cd.post_norm[l], eps, x, plain_norm(), post_of(cd.post_att_norm, l));
+         if (pc) sev->norms.push_back(e);
+       }
+@@ -2308,7 +2321,8 @@ void Model::submit_layers(int rows, int seg_rows, int pb, StepEvents *sev) {
+       }
+     }
+     mix_parity_ ^= 1;
+-    if (moe_ && moe_->has(l)) {  // arch flint: the MoE block
++    if (!mlp) continue;
++    if (moe_ && moe_->has(l)) {  // archs flint, nemotron: the MoE block
+       moe_->run(l, rows, xn);
+       for (size_t c = 0; c < C; ++c) mlp_out[c] = moe_->out(static_cast<int>(c));
+       if (pr) sev->moev.push_back(moe_->events(opt_.profile_card));
+@@ -3532,7 +3546,9 @@ bool Model::pf_step(int layers) {
+   auto post_of = [&](const std::vector<const bf16 *> &w, int l) { return cfg_.muse ? k::RmsPostNorm{w[static_cast<size_t>(l)], eps_post} : k::RmsPostNorm{}; };
+   bool stale = false;  // the residual's peer rows are stale on each card (the last norm ran on the owner's rows only)
+   for (int l = l0; l < l1; ++l) {
+-    const bool full = cfg_.full_attention[l];
++    const bool full = cfg_.full_attention[l], mlp = cfg_.has_mlp(l);
++    // a layer that is its mixer alone (arch nemotron, one card) leaves the mixer's output where the next norm reads the MLP's
++    auto mix_to = [&](const Card &cd) { return mlp ? cd.pf_mix : cd.pf_mlp; };
+     std::array<k::GqaTrainedPrefill,2> pf_plan{};
+     // with the last MLP sum pending, the mixer's first GEMM runs on the card's own rows before the wait
+     const uint32_t pend_in = l > 0 ? pend_seq_ : 0;
+@@ -3629,7 +3645,7 @@ bool Model::pf_step(int layers) {
+           continue;
+         }
+         const auto e = k::gqa_rows(fab_.compute(c), ash, m, cd.pf_xn, attn_.w[c][l], kv_view(cd.kv[l], slot_), cd.rope, cd.pf_pos,
+-                                   static_cast<int>(pos_), sc, C > 1 ? &pw : nullptr, pf_parity_, cd.pf_mix, opt_.prefill_attn, opt_.prefill_attn_rows,
++                                   static_cast<int>(pos_), sc, C > 1 ? &pw : nullptr, pf_parity_, mix_to(cd), opt_.prefill_attn, opt_.prefill_attn_rows,
+                                    opt_.prefill_attn_p_lo, opt_.prefill_attn_qk,
+                                    k::GqaRowsSelect{.pages = opt_.prefill_select, .dense_last_block = ends_prompt},
+                                    pf_plan[c].pages ? &pf_plan[c] : nullptr);
+@@ -3680,7 +3696,7 @@ bool Model::pf_step(int layers) {
+         auto &q = fab_.compute(c);
+         Card &cd = *cards_[c];
+         const bf16 *x = cd.pf_xn + s * sl;
+-        bf16 *out = cd.pf_mix + s * sl;
++        bf16 *out = mix_to(cd) + s * sl;
+         if (full) {
+           const int pb = static_cast<int>(std::min<int64_t>(cap_, pos[s] + rows[s]));
+           k::gqa_decode(q, attn_.shape_of(static_cast<int>(c), l), rows[s], x, attn_.w[c][l], kv_view(cd.kv[l], slot_), cd.rope, k::GqaStep{cd.pf_pos + s, pb}, cd.asc,
+@@ -3688,7 +3704,7 @@ bool Model::pf_step(int layers) {
+         } else if (!rows_mode) {
+           k::GdnState st = gdn_view(cd.gdn[l], slot_);
+           st.accept = cd.pf_acc + s;
+-          k::gdn_decode(q, gdn_.shape_of(static_cast<int>(c)), rows[s], x, gdn_.w[c][l], st, par[s], cd.gsc, C > 1 ? &cd.wire : nullptr, mix_parity_, out);
++          gdn_.decode(q, static_cast<int>(c), l, rows[s], x, st, par[s], cd.gsc, C > 1 ? &cd.wire : nullptr, mix_parity_, out);
+         }
+       }
+       if (full || !rows_mode) mix_parity_ ^= 1;
+@@ -3746,7 +3762,7 @@ bool Model::pf_step(int layers) {
+         pw.send = send_of(c);
+         k::GdnRowsScratch sc = cd.pf_gdn;
+         sc.qkvz_ready = pre_in;
+-        const auto e = k::gdn_rows(fab_.compute(c), gdn_.shape_of(static_cast<int>(c)), m, cd.pf_xn, gdn_.w[c][l], rs, sc, C > 1 ? &pw : nullptr, pf_parity_, cd.pf_mix);
++        const auto e = gdn_.rows(fab_.compute(c), static_cast<int>(c), l, m, cd.pf_xn, rs, sc, C > 1 ? &pw : nullptr, pf_parity_, mix_to(cd));
+         if (c == 0) ge = e;
+       }
+       if (split) split_sum([&](int c) { return static_cast<const float *>(cards_[c]->pf_gdn.partial); }, &Card::pf_mix, send, post_mode != PfNorm::both);
+@@ -3776,6 +3792,7 @@ bool Model::pf_step(int layers) {
+       pf_parity_ ^= 1;
+     }
+     mark(full ? pf_prof_.attn : pf_prof_.gdn);
++    if (!mlp) continue;
+     // with the mixer sum pending, the MLP's gate|up runs on the card's own rows before the wait
+     const uint32_t pend_mid = pend_seq_;
+     const bool moe_l = moe_ && moe_->has(l);  // arch flint: the MoE block
+diff --git a/src/arch/qwen35/runtime_vram.cpp b/src/arch/qwen35/runtime_vram.cpp
+index 0aa87c4..e8e0260 100644
+--- a/src/arch/qwen35/runtime_vram.cpp
++++ b/src/arch/qwen35/runtime_vram.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "xenithium/arch/common/head_cands.hpp"
+ #include "xenithium/arch/flint/moe.hpp"
++#include "xenithium/arch/nemotron/moe.hpp"
+ #include "xenithium/arch/qwen35/model.hpp"
+ #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
+ 
+@@ -32,8 +33,10 @@ ModelVram card_vram(const Config &cfg, const ModelOptions &opt, const GdnSet &gd
+   if (cfg.flint && !opt.prefill_slices)
+     v.scratch_bytes += flint::moe_rows_card_bytes(cfg, dims.cards, opt.prefill_chunk) +
+                        kernels::w4a16_pf_aff_scratch_bytes(opt.prefill_chunk, prefill_aff_max_k(cfg, opt.mlp_columns));
+-  if (opt.prefill_w4_a8) v.scratch_bytes += kernels::w4a16_pf_a8_scratch_bytes(opt.prefill_chunk, prefill_a8_max_k(cfg));
+-  if (!eight_rows) v.scratch_bytes += kernels::w4a8_rows_scratch_bytes(decode_a8_max_k(cfg, opt.mlp_columns));  // (Model::a8_rows_init)
++  if (cfg.nemotron)
++    v.scratch_bytes += nemotron::moe_scratch_bytes(cfg, opt.prefill_chunk) + kernels::w4a16_pf_aff_scratch_bytes(opt.prefill_chunk, prefill_aff_max_k(cfg, opt.mlp_columns));
++  if (opt.prefill_w4_a8 && !cfg.nemotron) v.scratch_bytes += kernels::w4a16_pf_a8_scratch_bytes(opt.prefill_chunk, prefill_a8_max_k(cfg));
++  if (!eight_rows && !cfg.nemotron) v.scratch_bytes += kernels::w4a8_rows_scratch_bytes(decode_a8_max_k(cfg, opt.mlp_columns));  // (Model::a8_rows_init)
+   return v;
+ }
+ 
+diff --git a/src/arch/qwen35/serve.cpp b/src/arch/qwen35/serve.cpp
+index 3c5169b..6eb9e7e 100644
+--- a/src/arch/qwen35/serve.cpp
++++ b/src/arch/qwen35/serve.cpp
+@@ -17,6 +17,8 @@
+ #include "xenithium/arch/common/drafter_archs.hpp"
+ #include "xenithium/arch/common/vision.hpp"
+ #include "xenithium/arch/muse_glimmer/arch.hpp"
++#include "xenithium/arch/nemotron/arch.hpp"
++#include "xenithium/arch/nemotron/moe.hpp"
+ #include "xenithium/arch/muse_glimmer/vision_device.hpp"
+ #include "xenithium/arch/flint/arch.hpp"
+ #include "xenithium/arch/flint/moe.hpp"
+@@ -49,7 +51,7 @@ int cards_of(const serve::Options &o) { return o.tp == 1 ? 1 : 2; }
+ // The settings as this arch serves them: `auto` values resolved, options the arch has no use for switched off. What it
+ // refuses is its settings profile's (src/arch/<id>/settings.cpp: serve::open_backend checks it first).
+ serve::Options resolve(serve::Options o, std::string_view arch_id) {
+-  const bool llama = arch_id == "llama", flint = arch_id == "flint", muse = arch_id == "muse_glimmer";
++  const bool llama = arch_id == "llama", flint = arch_id == "flint", muse = arch_id == "muse_glimmer", nemotron = arch_id == "nemotron";
+   o.ple_read_ahead = false;  // (qwen38's n-gram table: these archs have none to read)
+   // Muse has no MTP layer: its block drafter runs alone, drafts chains (the tree verify is built for
+   // the dense 27B's heads, not group 16) over the whole lm_head. Without a drafter checkpoint it serves without drafts.
+@@ -57,6 +59,13 @@ serve::Options resolve(serve::Options o, std::string_view arch_id) {
+   if (muse && o.drafter != 0 && !o.drafter_model.empty())
+     o.drafter_tree = 0, o.drafter_tree_seqs = 1, o.drafter_tree_noise = "off", o.drafter_wide = 0,
+     o.drafter_mtp_from = 0, o.draft_vocab = 0;
++  if (nemotron) {  // no drafter yet, text only; its int4 matrices are affine (a symmetric g64 store): the dequantised prefill GEMMs
++    o.drafter_model.clear(), o.drafter = 0;
++    if (o.prefill_w4 == "a8") o.prefill_w4 = "dequant";
++    // its q and k are not normed: the int8 q codes with P hi only are off by up to 0.16 of a row's rms (test_gqa_flint's data), not 0.03
++    if (o.prefill_attn == "auto") o.prefill_attn = "exact";
++    if (o.decode_attn == "auto") o.decode_attn = "exact";
++  }
+   const bool kv8 = o.kv != "bf16";  // int8 K codes (int8 or int8-v4)
+   const bool pf_attn_auto = o.prefill_attn == "auto";
+   if (pf_attn_auto) o.prefill_attn = kv8 ? "int8-fast" : "fast";
+@@ -115,6 +124,7 @@ Config runtime_config(const model::ModelConfig &cfg, std::string_view arch_id) {
+   return arch_id == "llama" ? arch::llama::parse_config(cfg)
+          : arch_id == "flint" ? arch::flint::runtime_config(cfg)
+          : arch_id == "muse_glimmer" ? arch::muse_glimmer::Config::parse(cfg).runtime
++         : arch_id == "nemotron" ? arch::nemotron::runtime_config(cfg)
+          : Config::parse(cfg);
+ }
+ 
+@@ -386,6 +396,7 @@ memory::Demand demand_of(const serve::Options &opt, const model::ModelConfig &cf
+     memory::CardDemand m{.reserve_gib = o.reserve_gib};  // runtime_gib: the runtime's scratch, the reserve apart
+     m.weights_gib = static_cast<double>(dense_bytes[static_cast<size_t>(card)]) / G;
+     if (flint) m.weights_gib += static_cast<double>(std::ranges::count(c.moe, true)) * arch::flint::moe_layer_card_bytes(c, C) / G;
++    if (c.nemotron) m.weights_gib += static_cast<double>(std::ranges::count(c.moe, true)) * static_cast<double>(arch::nemotron::moe_layer_bytes(c)) / G;
+     if (mtp) m.weights_gib += static_cast<double>(mtp_bytes) / G;
+     if (drafter) {
+       m.weights_gib += drafter->weights_bytes / G;
+@@ -576,7 +587,8 @@ class Backend final : public serve::Backend {
+     else if (m.has_drafter())
+       drafter = "MTP drafter (depth " + std::to_string(o_.mtp_depth) + ", draft vocabulary " +
+                  std::to_string(m.drafter()->draft_vocab()) + ")";
+-    const char *what = arch_ == "llama" ? "llama (dense, qwen35 runtime)" : arch_ == "flint" ? "flint (MoE, qwen35 runtime, step graphs)" : "qwen35";
++    const char *what = arch_ == "llama" ? "llama (dense, qwen35 runtime)" : arch_ == "flint" ? "flint (MoE, qwen35 runtime, step graphs)"
++                       : arch_ == "nemotron" ? "nemotron (Mamba-2 MoE, qwen35 runtime)" : "qwen35";
+     std::fprintf(stderr, "server: %s model loaded in %.1f s (%s); %d slots x %lld tokens, KV %s, prefill chunk %d (attention %s, W4 %s), lm_head %s, W4 split %d items; %s\n",
+                  what, m.load_seconds(), tp_desc.c_str(), m.slots(), static_cast<long long>(m.capacity()), o_.kv.c_str(), m.prefill_chunk(), o_.prefill_attn.c_str(),
+                  o_.prefill_w4.c_str(), head_desc.c_str(), o_.w4_items, drafter.c_str());
+@@ -588,7 +600,8 @@ class Backend final : public serve::Backend {
+       std::fprintf(stderr, "server: dense MLP split between the cards (--tp-split): %s requested, %s effective\n", o_.tp_split.c_str(),
+                    mlp_split_text(m.config(), m.options().mlp_columns).c_str());
+     serve::log_rope(m.capacity(), m.config().max_positions, m.yarn_factor(),
+-                    arch_ == "flint" ? "its rotary layers attend within a window, its full-attention layers have no rotary" : nullptr, m.rope_tiers() > 1);
++                    arch_ == "flint" ? "its rotary layers attend within a window, its full-attention layers have no rotary"
++                    : arch_ == "nemotron" ? "it has no positional encoding" : nullptr, m.rope_tiers() > 1);
+     if (m.rope_tiers() > 1) {
+       std::vector<std::pair<int64_t, double>> tiers;
+       for (int i = 0; i < m.rope_tiers(); ++i) tiers.emplace_back(m.rope_tier_limit(i), m.rope_tier_factor(i));
+@@ -627,7 +640,7 @@ class Backend final : public serve::Backend {
+ }  // namespace
+ 
+ serve::BackendEntry serve_entry() {
+-  return {"qwen35", {"qwen35", "llama", "flint", "muse_glimmer"},
++  return {"qwen35", {"qwen35", "llama", "flint", "muse_glimmer", "nemotron"},
+           [](const serve::Options &o, const model::ModelConfig &cfg, std::string_view arch_id) -> std::unique_ptr<serve::Backend> {
+             return std::make_unique<Backend>(o, cfg, arch_id);
+           },
+diff --git a/src/kernels/attention/gqa_fa.cpp b/src/kernels/attention/gqa_fa.cpp
+index 38b57b3..9c83a9e 100644
+--- a/src/kernels/attention/gqa_fa.cpp
++++ b/src/kernels/attention/gqa_fa.cpp
+@@ -112,6 +112,7 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
+   static_assert(!SEL || (D == 256 && !FL), "page sets: head_dim 256, no window / ring");
+   constexpr int kD = D;
+   constexpr bool kGate = D == 256 || G == 16;         // qwen35's gate (256); Muse's gate at head_dim 128 (G 16)
++  const bool gated = G != 16 || s.gate;               // group 16 also runs without one (arch nemotron: GqaShape::gate false)
+   constexpr int kDc = kD / 16;                        // 16-dim chunks per head
+   constexpr int kVOff = kDc * kSubs * kOpBytes;       // V operands [sub][dc]
+   constexpr int kSlm = 2 * kDc * kSubs * kOpBytes;    // 64 KB (D 256), 32 KB (D 128)
+@@ -541,7 +542,7 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
+             esimd::simd<float, 16> a;
+             if constexpr (FL) a = esimd::simd<bf16, 16>(ov * E / L);
+             else a = esimd::simd<bf16, 16>(ov / L);
+-            if constexpr (kGate) {
++            if (kGate && gated) {
+               const int gate_stride = s.muse ? kD : 2 * kD, gate_base = s.muse ? s.gate_off() : kD;
+               const float *gp = y + static_cast<size_t>(row) * ldy + gate_base + hh * gate_stride;
+               const esimd::simd<float, 16> gt = esimd::simd<bf16, 16>(esimd::block_load<float, 16>(gp + dc * 16));
+@@ -827,7 +828,7 @@ sycl::event gqa_attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache
+     throw std::invalid_argument("gqa_attn_fa: grp 8 runs 16 / 24 / 32 rows per group");
+   }
+   if (s.head_dim == 128 && s.grp() == 16) {  // arch muse_glimmer: window, ring, gate; 1 / 2 x 16 = 16 / 32 items
+-    if (!s.muse) throw std::invalid_argument("gqa_attn_fa: grp 16 at head_dim 128 is the Muse shape (s.muse)");
++    if (s.muse != s.gate) throw std::invalid_argument("gqa_attn_fa: grp 16 at head_dim 128 is the Muse shape (s.muse) or, without a gate, nemotron's");
+     if (sinks) throw std::invalid_argument("gqa_attn_fa: grp 16 (Muse) runs without sinks");
+     if (qk != 0 && qk != 1) throw std::invalid_argument("gqa_attn_fa: grp 16 (Muse): qk 0, or 1 (int8 q) on the int8 KV");
+     if (qk && !qsa_kv_scaled(s.kv)) throw std::invalid_argument("gqa_attn_fa: int8 q.k needs the int8 KV");
+diff --git a/src/settings/rules.cpp b/src/settings/rules.cpp
+index 61e71a4..26eadb5 100644
+--- a/src/settings/rules.cpp
++++ b/src/settings/rules.cpp
+@@ -113,6 +113,7 @@ std::string yarn_note(const View &v) {
+   if (!ctx || p.trained_positions <= 0) return "";
+   const int64_t cap = context_pages_tokens(*ctx);
+   if (cap <= p.trained_positions) return "";
++  if (p.no_positions) return "past the " + with_commas(p.trained_positions) + " trained positions: no YaRN (it has no positional encoding)";
+   if (p.windowed_rotary)
+     return "past the " + with_commas(p.trained_positions) + " trained positions: no YaRN needed (its rotary layers attend within a window)";
+   char f[32];
+diff --git a/tests/test_gqa_flint.cpp b/tests/test_gqa_flint.cpp
+index afe71d3..6c16c08 100644
+--- a/tests/test_gqa_flint.cpp
++++ b/tests/test_gqa_flint.cpp
+@@ -88,20 +88,21 @@ struct Rig {
+ };
+ 
+ // sliding: window 513 + rope + a ring of `ring` pages; else full (no rope, linear pages over cap)
+-Rig make_rig(Ctx &cx, k::QsaKv kv, int cap, bool sliding, int ring, uint32_t seed, bool sinks = true, bool muse = false) {
++Rig make_rig(Ctx &cx, k::QsaKv kv, int cap, bool sliding, int ring, uint32_t seed, bool sinks = true, bool muse = false, bool plain = false) {
+   Rig r;
+   r.s = k::GqaShape{512, 32, 4, 1, 0, 1e-6f, kv};
+   r.s.head_dim = 128, r.s.gate = false, r.s.qk_norm = true, r.s.norm_plus1 = false;
+   if (muse) {  // arch muse_glimmer: 16 q heads per kv head, weightless norms with a query scale, a gate of its own
+     r.s.kv_heads = 2, r.s.gate = true, r.s.muse = true, r.s.norm_weighted = false, r.s.q_scale = 1.5f;
+   }
++  if (plain) r.s.kv_heads = 2, r.s.qk_norm = false;  // arch nemotron: 16 q heads per kv head, q and k as projected, no gate, no positions
+   r.s.rot = sliding ? 128 : 0;
+   r.s.window = sliding ? 513 : 0;
+   r.s.split_merge = !muse && std::getenv("XEN_T_WALK_MERGE") == nullptr;
+   r.cap = cap;
+   std::mt19937 rng(seed);
+   // x / 8 below keeps q.k / sqrt(128) of order +-8 after the norms
+-  r.w.qkv = make_w4(cx, r.s.qkv_n(), r.s.hidden, 1.f, rng);
++  r.w.qkv = make_w4(cx, r.s.qkv_n(), r.s.hidden, plain ? 1.f / std::sqrt(static_cast<float>(r.s.hidden)) : 1.f, rng);
+   r.w.o = make_w4(cx, r.s.hidden, r.s.o_k(), 1.f / std::sqrt(static_cast<float>(r.s.o_k())), rng);
+   const int D = 128, hkv = r.s.hkv(), hq = r.s.hq();
+   std::uniform_real_distribution<float> un(0.4f, 1.6f), usk(-4.f, 6.f);
+@@ -112,7 +113,7 @@ Rig make_rig(Ctx &cx, k::QsaKv kv, int cap, bool sliding, int ring, uint32_t see
+     cx.q.memcpy(p, v.data(), v.size() * 2).wait();
+     return p;
+   };
+-  if (!muse) r.w.q_norm = up16(r.qn_h), r.w.k_norm = up16(r.kn_h);
++  if (!muse && !plain) r.w.q_norm = up16(r.qn_h), r.w.k_norm = up16(r.kn_h);
+   if (sinks) r.w.sinks = up16(r.sink_h);
+   r.phys = sliding ? ring : cap / 64;
+   r.c.max_tokens = cap;
+@@ -212,6 +213,8 @@ void check(Ctx &cx, Rig &r, int rows, int p, const std::vector<uint16_t> &attn,
+     for (int d = 0; d < D; ++d) ss += static_cast<double>(bfr(v[d])) * bfr(v[d]);
+     const float inv = 1.f / std::sqrt(static_cast<float>(ss / D) + r.s.eps);
+     for (int d = 0; d < D; ++d) n[d] = bfr(bfr(v[d]) * inv * k::bf16_value(nw[d]));
++    if (!r.s.qk_norm)
++      for (int d = 0; d < D; ++d) n[d] = bfr(v[d]);  // (a loop of its own: the one above keeps its rounding)
+     for (int d = 0; d < D; ++d) {
+       if (!r.s.rot) {
+         o[d] = n[d];
+@@ -495,6 +498,59 @@ void run_muse(Ctx &cx, bool sliding, int m, int pos0) {
+   cx.clear();
+ }
+ 
++// Arch nemotron (group 16 at head_dim 128, no norms, gate or positions): prompt rows and decode rows against the reference; prompt rows
++// regrouped, and decode rows alone, bit for bit.
++void run_nemotron(Ctx &cx, k::QsaKv kv, int m, int pos0) {
++  Rig r = make_rig(cx, kv, 4608, false, 0, 900 + pos0, false, false, true);
++  const int H = r.s.hidden;
++  const std::string kn = kv == k::QsaKv::i8 ? "int8" : "bf16";
++  std::mt19937 rng(23 + m);
++  std::normal_distribution<float> nd(0.f, 1.f);
++  std::vector<bf16> xh(static_cast<size_t>(m) * H);
++  for (auto &v : xh) v = bf16(nd(rng));
++  auto *x = cx.alloc<bf16>(xh.size());
++  cx.q.memcpy(x, xh.data(), xh.size() * 2).wait();
++  auto *dp4 = cx.alloc<int32_t>((m + 3) / 4);
++  k::GqaRowsScratch sc;
++  sc.y = cx.alloc<float>(static_cast<size_t>(m) * r.s.qkv_n());
++  sc.q = cx.alloc<bf16>(static_cast<size_t>(m) * r.s.o_k());
++  sc.part = cx.alloc<float>(k::gqa_part_floats(r.s, k::kGqaRowsBatch));
++  sc.attn = cx.alloc<bf16>(static_cast<size_t>(m) * r.s.o_k());
++  sc.partial = cx.alloc<float>(static_cast<size_t>(m) * H);
++  auto *out = cx.alloc<bf16>(static_cast<size_t>(m) * H);
++  const int slot_pages = r.c.slot_pages;
++  auto rows = [&](int skip) {
++    std::vector<int32_t> p4((m - skip + 3) / 4);
++    for (size_t i = 0; i < p4.size(); ++i) p4[i] = pos0 + skip + 4 * static_cast<int>(i);
++    cx.q.memcpy(dp4, p4.data(), p4.size() * 4).wait();
++    r.c.slot_pages = 0;
++    k::gqa_rows(cx.q, r.s, m - skip, x + static_cast<size_t>(skip) * H, r.w, r.c, r.rope, dp4, pos0 + skip, sc, nullptr, 0, out, k::kGqaAttnFa, 0, true, 0);
++    cx.q.wait_and_throw();
++    r.c.slot_pages = slot_pages;
++    std::vector<uint16_t> a(static_cast<size_t>(m - skip) * r.s.o_k());
++    cx.q.memcpy(a.data(), sc.attn, a.size() * 2).wait();
++    return a;
++  };
++  const auto a = rows(0);
++  const std::string lab = "nemotron " + kn + ", " + std::to_string(m) + " prompt rows at " + std::to_string(pos0);
++  check(cx, r, std::min(m, 40), pos0, a, lab, sc.y, sc.q, 2.0 / 128);
++  if (m > 8) {
++    const auto b = rows(4);
++    expect(std::equal(b.begin(), b.end(), a.begin() + 4 * r.s.o_k()), lab + " == the same rows grouped 4 later, bit for bit");
++  }
++  const int p = pos0 + m;
++  const std::string dec = "nemotron " + kn + " decode, 4 rows at " + std::to_string(p);
++  const auto four = step(cx, r, 4, p);
++  check(cx, r, 4, p, four, dec, nullptr, nullptr, 2.0 / 128);
++  bool same = true;
++  for (int i = 0; i < 4; ++i) {
++    const auto one = step(cx, r, 1, p + i, 0, 0, r.x + static_cast<size_t>(i) * H);
++    same &= std::equal(one.begin(), one.end(), four.begin() + static_cast<size_t>(i) * r.s.o_k());
++  }
++  expect(same, dec + " == 4 one-row steps, bit for bit");
++  cx.clear();
++}
++
+ }  // namespace
+ 
+ int main() {
+@@ -508,6 +564,8 @@ int main() {
+     Ctx cx{dev, dev.compute(), {}};
+     for (const bool sl : {true, false})
+       for (const auto &[m, pos0] : std::vector<std::pair<int, int>>{{300, 0}, {300, 1000}, {700, 300}}) run_muse(cx, sl, m, pos0);
++    for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16})
++      for (const auto &[m, pos0] : std::vector<std::pair<int, int>>{{1, 0}, {300, 0}, {300, 4096}, {2048, 100}}) run_nemotron(cx, kv, m, pos0);
+     for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16})
+       for (const bool sl : {true, false}) run(cx, kv, sl);
+     for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16})

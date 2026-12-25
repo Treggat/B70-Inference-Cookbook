@@ -1,0 +1,1298 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Treggat <taggert2222@gmail.com>
+Date: Wed, 23 Dec 2026 21:07:50 -0700
+Subject: [PATCH] nemotron: faster sampling, prompts on the whole card, expert
+ rows as blocks
+
+- sampler: top_p over the whole vocabulary in bulk, 1.5 ms -> 0.16 ms a chat and token. Shared code: every model that
+  samples with top_p alone gains. The same tokens except at the cut's edge (under 1e-6 of the mass).
+- mamba2: the prompt recurrence ran on 8 of 32 cores (a barrier pins a work-group to one core); now on all: independent
+  items, no work-group.
+- moe_relu and w4_sym: a prompt's expert rows are copied side by side and read as 2D blocks, two column tiles at once.
+- what a review of the port found: among it, a row that is not a number kept its expert ids out of range and reset the
+  card for every chat (moe-relu has the test).
+
+One B70: 187 / 420 / 575 t/s for 1 / 4 / 10 chats; a fresh prompt of 33k / 131k / 255k tokens is read at
+6,687 / 4,504 / 3,204 t/s with the one-part prompt attention this patch makes the default. A later patch takes that
+default back: it made thinking replies loop behind 326k tokens.
+
+Tests: sampler-top-p (new), mamba2, moe-relu, gqa-flint.
+
+Co-Authored-By: Claude <claude@treggat.us>
+---
+ docs/server-env.md                            |  19 ++-
+ include/xenithium/kernels/gemm/w4_sym.hpp     |  15 ++
+ .../kernels/linear_attention/mamba2.hpp       |   6 +-
+ include/xenithium/kernels/moe/moe_relu.hpp    |   3 +-
+ src/arch/nemotron/arch.cpp                    |   9 +
+ src/arch/nemotron/moe.cpp                     |   8 +-
+ src/arch/nemotron/settings.cpp                |   2 +-
+ src/arch/qwen35/gdn.cpp                       |   5 +-
+ src/arch/qwen35/serve.cpp                     |   7 +-
+ src/core/sampler.cpp                          |  60 ++++++-
+ src/kernels/CMakeLists.txt                    |   2 +-
+ src/kernels/gemm/w4_sym_rows.cpp              |  36 ++++
+ src/kernels/gemm/w4_sym_tile.hpp              | 133 +++++++++++++++
+ .../linear_attention/mamba2_core_rows.cpp     |  84 +++++-----
+ src/kernels/linear_attention/mamba2_rows.cpp  |  16 +-
+ src/kernels/moe/moe_relu.cpp                  |  27 ++-
+ src/kernels/moe/moe_relu_core.hpp             | 154 +++++++-----------
+ src/kernels/moe/moe_relu_rows.cpp             |   8 +-
+ tests/CMakeLists.txt                          |   1 +
+ tests/data/settings_catalog.json              |   3 +-
+ tests/test_gqa_flint.cpp                      |   7 +-
+ tests/test_mamba2.cpp                         |   2 +-
+ tests/test_moe_relu.cpp                       |  17 +-
+ tests/test_nemotron.cpp                       |   7 +
+ tests/test_sampler_top_p.cpp                  |  88 ++++++++++
+ 25 files changed, 531 insertions(+), 188 deletions(-)
+ create mode 100644 include/xenithium/kernels/gemm/w4_sym.hpp
+ create mode 100644 src/kernels/gemm/w4_sym_rows.cpp
+ create mode 100644 src/kernels/gemm/w4_sym_tile.hpp
+ create mode 100644 tests/test_sampler_top_p.cpp
+
+diff --git a/docs/server-env.md b/docs/server-env.md
+index f4efe17..4bf3c2b 100644
+--- a/docs/server-env.md
++++ b/docs/server-env.md
+@@ -612,7 +612,7 @@ environment, it is ignored with one warning line per setting, since one file may
+ | `cards.visible` | `XEN_TP`, `XEN_Q38_TP`, `XEN_CARD` | every model | load | checked by the server | the deployment's cards are not visible |
+ | `memory.does-not-fit` | `XEN_SLOTS`, `XEN_CONTEXT`, `XEN_KV_POOL_TOKENS` | every model | plan | checked by the server | the memory plan does not fit the card |
+ | `memory.host-ram` | `XEN_HOT`, `XEN_PREFIX_CACHE_GIB` | every model | plan | checked by the server | the host RAM the load pins does not fit the free RAM |
+-| `step-rows.wide-on-four-cards` | `XEN_STEP_ROWS` | qwen38, qwen35, llama, flint, muse_glimmer | settings | checked from the values | (with the values) |
++| `step-rows.wide-on-four-cards` | `XEN_STEP_ROWS` | qwen38, qwen35, llama, flint, muse_glimmer, nemotron | settings | checked from the values | (with the values) |
+ | `slots.past-16-on-four-cards` | `XEN_SLOTS` | qwen38 | settings | `(XEN_SLOTS at least 17 and XEN_Q38_TP not 4)` | more than 16 slots need four cards: XEN_Q38_TP 4 |
+ | `prefill-owner-rows.no-fetch` | `XEN_PREFILL_OWNER_ROWS`, `XEN_PREFILL_FETCH` | qwen38 | settings | `(XEN_PREFILL_OWNER_ROWS 1 and XEN_PREFILL_FETCH at least 1)` | the two-card owner rows replace the layer-ahead expert fetch: set XEN_PREFILL_FETCH 0 |
+ | `steering.one-card` | `XEN_Q38_TP`, `XEN_STEERING` | qwen38 | settings | `(XEN_STEERING set and XEN_Q38_TP not 1)` | activation steering runs on one card<br>fix: XEN_Q38_TP 1, or XEN_STEERING empty |
+@@ -621,9 +621,9 @@ environment, it is ignored with one warning line per setting, since one file may
+ | `qsa-prefill-rows.batch` | `XEN_QSA_PREFILL_ROWS` | qwen38 | value | checked by the server | a multiple of the prompt attention's batch |
+ | `qsa-prefill.xmx-shape` | `XEN_QSA_PREFILL` | qwen38 | plan | checked by the server | the integer-XMX prompt attention is not built for this KV and head group |
+ | `drafter-model.dflash2` | `XEN_DRAFTER_MODEL` | qwen38 | model | checked by the server | config.json does not name DFlash2DraftModel |
+-| `drafter-model.this-target` | `XEN_DRAFTER_MODEL` | qwen38, qwen35, llama, flint, muse_glimmer | model | checked by the server | a drafter for another model (hidden size or layers) |
++| `drafter-model.this-target` | `XEN_DRAFTER_MODEL` | qwen38, qwen35, llama, flint, muse_glimmer, nemotron | model | checked by the server | a drafter for another model (hidden size or layers) |
+ | `experts.cards` | `XEN_HOT`, `XEN_Q38_TP` | qwen38 | plan | checked by the server | the expert options do not fit these cards |
+-| `mtp-depth.adapter` | `XEN_MTP_DEPTH` | qwen38, qwen35, llama, flint, muse_glimmer | load | checked by the server | past the depth the adapter drafts |
++| `mtp-depth.adapter` | `XEN_MTP_DEPTH` | qwen38, qwen35, llama, flint, muse_glimmer, nemotron | load | checked by the server | past the depth the adapter drafts |
+ | `tp-split.uneven-experts` | `XEN_TP_SPLIT` | qwen38 | plan | checked by the server | an uneven split of the routed experts does not run with this checkpoint or these options |
+ | `trained-select.int8-v4` | `XEN_TRAINED_QSA_DELTA_DIR` | qwen35 | settings | `(XEN_TRAINED_QSA_DELTA_DIR set and XEN_KV not int8-v4)` | the trained page selection runs on the int8-v4 KV: set XEN_KV int8-v4 |
+ | `trained-select.block-drafter` | `XEN_TRAINED_QSA_DELTA_DIR` | qwen35 | settings | `(XEN_TRAINED_QSA_DELTA_DIR set and not (XEN_DRAFTER 1 and XEN_DRAFTER_MODEL set))` | the trained page selection needs a block drafter (XEN_DRAFTER on + XEN_DRAFTER_MODEL) |
+@@ -634,13 +634,14 @@ environment, it is ignored with one warning line per setting, since one file may
+ | `tp-split.mlp-two-cards` | `XEN_TP_SPLIT`, `XEN_TP` | qwen35 | settings | `(XEN_TP_SPLIT not even and XEN_TP not 2)` | a split other than even is built for two cards (one card holds every matrix whole): set XEN_TP_SPLIT even, or XEN_TP 2 |
+ | `segments.fit-a-step` | `XEN_SEG_ROWS`, `XEN_STEP_ROWS` | qwen35, muse_glimmer | settings | `(XEN_SEG_ROWS not 8 and XEN_STEP_ROWS 8)` | 16 rows per sequence need XEN_STEP_ROWS 16 or 32 |
+ | `draft-depths.fit-the-rows` | `XEN_DRAFT_DEPTHS` | qwen35, flint, muse_glimmer | settings | checked from the values | (with the values) |
+-| `drafter-model.block-drafter` | `XEN_DRAFTER_MODEL` | qwen35, llama, flint, muse_glimmer | model | checked by the server | config.json names no block drafter |
+-| `lora.adapter` | `XEN_LORA_ADAPTER` | qwen35, llama, flint, muse_glimmer | model | checked by the server | an adapter this runtime cannot serve |
+-| `trained-select.bank` | `XEN_TRAINED_QSA_DELTA_DIR` | qwen35, llama, flint, muse_glimmer | plan | checked by the server | a trained bank the load cannot read |
+-| `kv-pool.after-plan` | `XEN_KV_POOL_TOKENS` | qwen35, llama, flint, muse_glimmer | plan | checked by the server | the planned pool holds less than one max context |
+-| `decode-w4.built-for` | `XEN_DECODE_W4` | qwen35, llama, flint, muse_glimmer | load | checked by the server | the W4A8 decode GEMMs are not built for these matrices |
+-| `tp-split.uneven-mlp` | `XEN_TP_SPLIT` | qwen35, llama, flint, muse_glimmer | plan | checked by the server | an uneven split of the dense MLP does not run on this arch, card count or with these options |
++| `drafter-model.block-drafter` | `XEN_DRAFTER_MODEL` | qwen35, llama, flint, muse_glimmer, nemotron | model | checked by the server | config.json names no block drafter |
++| `lora.adapter` | `XEN_LORA_ADAPTER` | qwen35, llama, flint, muse_glimmer, nemotron | model | checked by the server | an adapter this runtime cannot serve |
++| `trained-select.bank` | `XEN_TRAINED_QSA_DELTA_DIR` | qwen35, llama, flint, muse_glimmer, nemotron | plan | checked by the server | a trained bank the load cannot read |
++| `kv-pool.after-plan` | `XEN_KV_POOL_TOKENS` | qwen35, llama, flint, muse_glimmer, nemotron | plan | checked by the server | the planned pool holds less than one max context |
++| `decode-w4.built-for` | `XEN_DECODE_W4` | qwen35, llama, flint, muse_glimmer, nemotron | load | checked by the server | the W4A8 decode GEMMs are not built for these matrices |
++| `tp-split.uneven-mlp` | `XEN_TP_SPLIT` | qwen35, llama, flint, muse_glimmer, nemotron | plan | checked by the server | an uneven split of the dense MLP does not run on this arch, card count or with these options |
+ | `step-rows.eight-rows-always` | `XEN_STEP_ROWS` | flint | settings | `(XEN_STEP_ROWS not 8 and XEN_SLOTS at least 9)` | 8-row steps hold at most 8 streams: XEN_SLOTS 1..8 |
++| `nemotron.one-card` | `XEN_TP` | nemotron | settings | `XEN_TP not 1` | nemotron runs on one card (XEN_TP 1) |
+ <!-- end of generated: refusals -->
+ 
+ Request-level features need no setting: structured output (`response_format` json_object /
+diff --git a/include/xenithium/kernels/gemm/w4_sym.hpp b/include/xenithium/kernels/gemm/w4_sym.hpp
+new file mode 100644
+index 0000000..8711c58
+--- /dev/null
++++ b/include/xenithium/kernels/gemm/w4_sym.hpp
+@@ -0,0 +1,15 @@
++// Xenithium · y [m][n] = x [m][k] . W^T in fp32 for a symmetric int4 matrix in groups of 64 k (w = scale x (code - 8)) over a prompt
++// chunk's rows. The matrix is stored as the affine ones are (W4 blocks, bf16 scales [k/64][n]); its biases, -8 x scale, are not read, so
++// it must be symmetric. A row's bits do not depend on the other rows of the call.
++#pragma once
++
++#include <sycl/sycl.hpp>
++
++#include "xenithium/kernels/gemm/w4a16_gemm.hpp"
++
++namespace xenithium::kernels {
++
++// n a multiple of 32, k of 64; ldx a multiple of 32 elements, x on a 64-byte line.
++sycl::event w4_sym_rows(sycl::queue &q, int m, const sycl::ext::oneapi::bfloat16 *x, int ldx, const W4Mat &w, float *y, int ldy);
++
++}  // namespace xenithium::kernels
+diff --git a/include/xenithium/kernels/linear_attention/mamba2.hpp b/include/xenithium/kernels/linear_attention/mamba2.hpp
+index 57442cf..4656c57 100644
+--- a/include/xenithium/kernels/linear_attention/mamba2.hpp
++++ b/include/xenithium/kernels/linear_attention/mamba2.hpp
+@@ -62,18 +62,18 @@ MambaEvents mamba_decode(sycl::queue &q, const MambaShape &s, int rows, const gd
+ 
+ // ---- many rows (prompts; mamba2_rows.cpp, 256 GRF) ----------------------------------------------------------------------
+ // The same block over m consecutive rows of one sequence. The recurrence runs row by row (S stays in registers over the call), so a
+-// prompt cut anywhere gives the same bits as one call. In and out run on the many-row affine GEMMs: w4a16_pf_aff_reserve(q, rows,
+-// max(hidden, inner)) before the first call.
++// prompt cut anywhere gives the same bits as one call. In and out run on w4_sym_rows: symmetric int4 g64 matrices.
+ struct MambaRowsScratch {
+   float *yq = nullptr;        // [rows_max][proj_n]
+   gdn_bf16 *cv = nullptr;     // [rows_max + 4][conv_ch]: x | B | C after the convolution (replayed rows first)
+   float *gates = nullptr;     // [rows_max + 4][2 heads]: step size | decay
++  float *v = nullptr;         // [rows_max][inner]: o silu(gate) before the norm
+   gdn_bf16 *y = nullptr;      // [rows_max][inner]
+   float *partial = nullptr;   // [rows_max][hidden]
+   bool out_later = false;     // stop with y; the caller runs mamba_rows_out over the rows of several calls
+ };
+ struct MambaRowsSizes {
+-  size_t yq = 0, cv = 0, gates = 0, y = 0, partial = 0;  // elements
++  size_t yq = 0, cv = 0, gates = 0, v = 0, y = 0, partial = 0;  // elements
+ };
+ [[nodiscard]] MambaRowsSizes mamba_rows_sizes(const MambaShape &s, int rows_max);
+ // x bf16 [m][hidden]; out bf16 [m][hidden]. st: S and win_in plus the pending log's rows [0, *accept) are the history; S and win_out are
+diff --git a/include/xenithium/kernels/moe/moe_relu.hpp b/include/xenithium/kernels/moe/moe_relu.hpp
+index 3da449f..9d77642 100644
+--- a/include/xenithium/kernels/moe/moe_relu.hpp
++++ b/include/xenithium/kernels/moe/moe_relu.hpp
+@@ -59,12 +59,13 @@ struct MoeReluScratch {
+   int32_t *row = nullptr;             // [rows_max x topk]: list position -> row
+   int32_t *seg = nullptr;             // [max segments][4]: expert, first list position (the shared expert: first row), rows, -
+   int32_t *seg_n = nullptr;           // [16]: [0] = segments
++  moe_bf16 *xg = nullptr;             // [rows_max x topk][hidden]: a prompt chunk's rows in list order (an expert's side by side)
+   moe_bf16 *h = nullptr;              // [rows_max x topk][inter], then [rows_max][shared_inter]
+   float *y = nullptr;                 // [rows_max x topk][hidden], then [rows_max][hidden]
+   int rows_max = 0;
+ };
+ struct MoeReluSizes {
+-  size_t logits = 0, ids = 0, seg = 0, h = 0, y = 0;  // elements (ids: also topw, slot, row)
++  size_t logits = 0, ids = 0, seg = 0, xg = 0, h = 0, y = 0;  // elements (ids: also topw, slot, row)
+ };
+ [[nodiscard]] MoeReluSizes moe_relu_sizes(const MoeReluShape &s, int rows_max);
+ 
+diff --git a/src/arch/nemotron/arch.cpp b/src/arch/nemotron/arch.cpp
+index edc45a7..5d74f07 100644
+--- a/src/arch/nemotron/arch.cpp
++++ b/src/arch/nemotron/arch.cpp
+@@ -272,6 +272,15 @@ class Nemotron final : public model::Arch {
+   // as self_attn.*, the router as mlp.gate.*, Mamba-2 as mamba.*. The routed and shared experts have their own store (moe.hpp).
+   std::vector<model::DenseSpec> dense_plan(const model::Checkpoint &ck, const model::DeployParams &p) const override {
+     using S = model::DenseSpec;
++    // The load's and the plan's way in: the whole shape check first (headers only). A tensor of another shape or type would otherwise be
++    // read as if it were right. Misshaped ones are named before missing ones.
++    if (std::vector<std::string> bad = validate(ck, nullptr); !bad.empty()) {
++      std::ranges::stable_partition(bad, [](const std::string &b) { return !b.starts_with("missing "); });
++      constexpr size_t kNamed = 6;
++      std::string what = "nemotron: not the checkpoint this arch reads, " + std::to_string(bad.size()) + " tensors differ: ";
++      for (size_t i = 0; i < std::min(kNamed, bad.size()); ++i) what += (i ? "; " : "") + bad[i];
++      throw std::runtime_error(what + (bad.size() > kNamed ? "; ..." : ""));
++    }
+     // (the split hints say how two cards would share a tensor; the runtime runs one)
+     std::vector<S> out;
+     auto there = [&](const std::string &name) {
+diff --git a/src/arch/nemotron/moe.cpp b/src/arch/nemotron/moe.cpp
+index fbdb8bc..f01ae7c 100644
+--- a/src/arch/nemotron/moe.cpp
++++ b/src/arch/nemotron/moe.cpp
+@@ -20,10 +20,10 @@ namespace {
+ constexpr size_t kLeast = 4096;       // an allocation's least bytes
+ constexpr size_t kSegCountBytes = 64;  // the segment count, on its own line
+ 
+-// The scratch's buffers in reserve_rows' order: logits, ids, topw, slot, row, seg, seg_n, h, y.
+-std::array<size_t, 9> scratch_parts(const k::MoeReluShape &s, int rows_max) {
++// The scratch's buffers in reserve_rows' order: logits, ids, topw, slot, row, seg, seg_n, h, y, xg.
++std::array<size_t, 10> scratch_parts(const k::MoeReluShape &s, int rows_max) {
+   const k::MoeReluSizes z = k::moe_relu_sizes(s, rows_max);
+-  std::array<size_t, 9> b = {z.logits * 4, z.ids * 4, z.ids * 4, z.ids * 4, z.ids * 4, z.seg * 4, kSegCountBytes, z.h * 2, z.y * 4};
++  std::array<size_t, 10> b = {z.logits * 4, z.ids * 4, z.ids * 4, z.ids * 4, z.ids * 4, z.seg * 4, kSegCountBytes, z.h * 2, z.y * 4, z.xg * 2};
+   for (size_t &x : b) x = std::max(x, kLeast);
+   return b;
+ }
+@@ -127,7 +127,7 @@ void MoeSet::reserve_rows(int rows_max) {
+   const auto at = [&](size_t i) { return scratch_mem_[i]; };
+   sc_.logits = static_cast<float *>(at(0)), sc_.ids = static_cast<int32_t *>(at(1)), sc_.topw = static_cast<float *>(at(2));
+   sc_.slot = static_cast<int32_t *>(at(3)), sc_.row = static_cast<int32_t *>(at(4)), sc_.seg = static_cast<int32_t *>(at(5));
+-  sc_.seg_n = static_cast<int32_t *>(at(6)), sc_.h = static_cast<bf16 *>(at(7)), sc_.y = static_cast<float *>(at(8));
++  sc_.seg_n = static_cast<int32_t *>(at(6)), sc_.h = static_cast<bf16 *>(at(7)), sc_.y = static_cast<float *>(at(8)), sc_.xg = static_cast<bf16 *>(at(9));
+   sc_.rows_max = rows_max;
+ }
+ 
+diff --git a/src/arch/nemotron/settings.cpp b/src/arch/nemotron/settings.cpp
+index 9e6f2d5..743fb38 100644
+--- a/src/arch/nemotron/settings.cpp
++++ b/src/arch/nemotron/settings.cpp
+@@ -17,7 +17,7 @@ st::Profile settings_profile(const model::ModelConfig *) {
+   p.has = {C::dense_runtime_cards, C::lm_head_formats, C::dense_step, C::gqa_prefill, C::int4_prefill_numerics};
+   qwen35::refuse_dense27_features(p);
+   std::erase_if(p.narrow, [](const auto &n) { return n.key == "XEN_SLOTS" || n.key == "XEN_PREFILL_ATTN"; });
+-  p.narrow.push_back({.key = "XEN_PREFILL_ATTN", .without = {"onednn", "fast", "int8", "int8-fast"}, .why = "q and k are not normed here: only the exact attention keeps the answers"});
++  p.narrow.push_back({.key = "XEN_PREFILL_ATTN", .without = {"onednn", "int8", "int8-fast"}, .why = "q and k are not normed here: int8 q codes lose too much"});
+   p.narrow.push_back({.key = "XEN_SLOTS", .lo = 1, .hi = 16});
+   const st::Rule own[] = {
+       {.id = "nemotron.one-card", .kind = st::RuleKind::refuses, .keys = {"XEN_TP"}, .when = st::is_not("XEN_TP", "1"), .why = "nemotron runs on one card (XEN_TP 1)"},
+diff --git a/src/arch/qwen35/gdn.cpp b/src/arch/qwen35/gdn.cpp
+index d68e164..02c351b 100644
+--- a/src/arch/qwen35/gdn.cpp
++++ b/src/arch/qwen35/gdn.cpp
+@@ -90,7 +90,7 @@ GdnSet GdnSet::from(const load::DenseStore &dense, const Config &cfg, int cards,
+ kernels::GdnRowsSizes GdnSet::rows_sizes(int card, int rows_max) const {
+   if (!mamba) return kernels::gdn_rows_sizes(shape_of(card), proj_n(card), rows_max);
+   const kernels::MambaRowsSizes z = kernels::mamba_rows_sizes(mshape, rows_max);
+-  return {.yq = z.yq, .ab = 0, .cv = (z.cv + 1) / 2, .qk = 0, .gate = z.gates, .lgate = 0, .o = z.y, .partial = z.partial};  // (cv: bf16 in a fp32 buffer)
++  return {.yq = z.yq, .ab = 0, .cv = (z.cv + 1) / 2, .qk = (z.v + 1) / 2, .gate = z.gates, .lgate = 0, .o = z.y, .partial = z.partial};  // (cv: bf16 in a fp32 buffer)
+ }
+ 
+ kernels::GdnScanSizes GdnSet::scan_sizes(int card, int rows_max) const { return mamba ? kernels::GdnScanSizes{} : kernels::gdn_scan_sizes(shape_of(card), rows_max); }
+@@ -112,9 +112,10 @@ kernels::GdnEvents GdnSet::decode(sycl::queue &q, int card, int l, int rows, con
+ kernels::GdnEvents GdnSet::rows(sycl::queue &q, int card, int l, int m, const kernels::gdn_bf16 *x, const kernels::GdnRowsState &st, const kernels::GdnRowsScratch &sc,
+                                 const kernels::PairRowsWire *wire, int wire_parity, kernels::gdn_bf16 *out) const {
+   if (!mamba) return kernels::gdn_rows(q, shape_of(card), m, x, w[static_cast<size_t>(card)][static_cast<size_t>(l)], st, sc, wire, wire_parity, out);
++  // (v takes qn and kn, which Model carves one after the other: Mamba-2 has neither)
+   if (sc.qkvz_ready) throw std::logic_error("qwen35 gdn: Mamba-2 projects its own rows");
+   return events_of(kernels::mamba_rows(q, mshape, m, x, mw[static_cast<size_t>(l)], st,
+-                                       {.yq = sc.yq, .cv = reinterpret_cast<kernels::gdn_bf16 *>(sc.cv), .gates = sc.gate, .y = sc.y, .partial = sc.partial, .out_later = sc.out_later}, out));
++                                       {.yq = sc.yq, .cv = reinterpret_cast<kernels::gdn_bf16 *>(sc.cv), .gates = sc.gate, .v = sc.qn, .y = sc.y, .partial = sc.partial, .out_later = sc.out_later}, out));
+ }
+ 
+ }  // namespace xenithium::arch::qwen35
+diff --git a/src/arch/qwen35/serve.cpp b/src/arch/qwen35/serve.cpp
+index 6eb9e7e..119c721 100644
+--- a/src/arch/qwen35/serve.cpp
++++ b/src/arch/qwen35/serve.cpp
+@@ -62,8 +62,9 @@ serve::Options resolve(serve::Options o, std::string_view arch_id) {
+   if (nemotron) {  // no drafter yet, text only; its int4 matrices are affine (a symmetric g64 store): the dequantised prefill GEMMs
+     o.drafter_model.clear(), o.drafter = 0;
+     if (o.prefill_w4 == "a8") o.prefill_w4 = "dequant";
+-    // its q and k are not normed: the int8 q codes with P hi only are off by up to 0.16 of a row's rms (test_gqa_flint's data), not 0.03
+-    if (o.prefill_attn == "auto") o.prefill_attn = "exact";
++    // its q and k are not normed: int8 q codes are off by up to 0.16 of a row's rms (test_gqa_flint's data), not 0.03. "fast" is bf16 q
++    // with P hi only here (model_options): within 0.012, as close to the exact answers over whole texts, 9 % faster at 142K tokens
++    if (o.prefill_attn == "auto") o.prefill_attn = "fast";
+     if (o.decode_attn == "auto") o.decode_attn = "exact";
+   }
+   const bool kv8 = o.kv != "bf16";  // int8 K codes (int8 or int8-v4)
+@@ -218,7 +219,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
+   if (o.prefill_attn == "onednn") mo.prefill_attn = kernels::kGqaAttnSdpa;
+   mo.prefill_attn_p_lo = o.prefill_attn == "exact" || o.prefill_attn == "int8" || o.prefill_attn == "onednn";
+   // int8 q.k (int8 / int8-fast: one code per element; fast on the int8 KV: hi + lo codes, P hi only)
+-  mo.prefill_attn_qk = o.prefill_attn.rfind("int8", 0) == 0 ? 1 : o.prefill_attn == "fast" && o.kv != "bf16" ? 2 : 0;
++  mo.prefill_attn_qk = o.prefill_attn.rfind("int8", 0) == 0 ? 1 : o.prefill_attn == "fast" && o.kv != "bf16" && !c.nemotron ? 2 : 0;
+   mo.prefill_w4_dequant = o.prefill_w4 == "dequant";
+   mo.prefill_w4_a8 = o.prefill_w4 == "a8";  // (on the nib blocks, staged as s4 operands)
+   mo.prefill_a8_keep = o.prefill_a8_keep;
+diff --git a/src/core/sampler.cpp b/src/core/sampler.cpp
+index 790560b..28989e6 100644
+--- a/src/core/sampler.cpp
++++ b/src/core/sampler.cpp
+@@ -2,6 +2,7 @@
+ #include "xenithium/util/gumbel.hpp"
+ 
+ #include <algorithm>
++#include <bit>
+ #include <cmath>
+ #include <limits>
+ #include <numeric>
+@@ -55,6 +56,30 @@ void select_top(const float *x, int64_t vocab, size_t n, Keep keep, std::vector<
+   out.insert(out.end(), buf.begin(), buf.end());
+ }
+ 
++// sum exp(x[i] - m) over a row whose maximum is m: fixed lanes of a fp32 exp (Cody-Waite, degree 6; 1e-7 of a term) the compiler
++// vectorises at any level, summed in fp64 by block. Under -87 a term is 0.
++double exp_sum(const float *x, int64_t n, float m) {
++  constexpr int kLanes = 16;
++  constexpr int64_t kBlock = 256;
++  double z = 0;
++  int64_t i = 0;
++  while (i + kLanes <= n) {
++    float sum[kLanes] = {};
++    for (const int64_t e = std::min(n - n % kLanes, i + kBlock); i < e; i += kLanes)
++      for (int j = 0; j < kLanes; ++j) {
++        const float d = x[i + j] - m, v = d > -87.0f ? d : -87.0f;
++        const float k = v * 1.44269504f + 12582912.0f, f = k - 12582912.0f;  // the nearest integer, also in k's low bits
++        const float u = (v - f * 0.693359375f) + f * 2.12194440e-4f;
++        const float p = 1.0f + u * (1.0f + u * (0.5f + u * (1.6666667e-1f + u * (4.1666668e-2f + u * (8.3333338e-3f + u * 1.3888889e-3f)))));
++        const float scale = std::bit_cast<float>((std::bit_cast<int32_t>(k) + 127) << 23);
++        sum[j] += d > -87.0f ? p * scale : 0.0f;
++      }
++    for (const float v : sum) z += v;
++  }
++  for (; i < n; ++i) z += std::exp(static_cast<double>(x[i]) - m);
++  return z;
++}
++
+ }  // namespace
+ 
+ Sampler::Sampler(const SamplingParams &p, const std::vector<int32_t> &prompt, bool couple_filtered) : p_(p), couple_filtered_(couple_filtered) {
+@@ -210,14 +235,35 @@ void Sampler::full_path(const float *logits, int64_t vocab, const uint64_t *allo
+     m = std::max(m, peak);
+   }
+   const float floor_x = p_.min_p > 0.0f ? m + std::log(p_.min_p) : kNegInf;
+-  idx.clear();
+-  for (int64_t base = 0; base < vocab; base += block) {
+-    if (row.block_max[static_cast<size_t>(base / block)] < floor_x) continue;
+-    const int64_t end = std::min(base + block, vocab);
+-    for (int64_t i = base; i < end; ++i)
+-      if (x[i] >= floor_x && x[i] > kNegInf) idx.push_back(static_cast<int32_t>(i));
+-  }
++  const auto collect = [&](float least) {  // the ids at or above it, ascending
++    idx.clear();
++    for (int64_t base = 0; base < vocab; base += block) {
++      if (row.block_max[static_cast<size_t>(base / block)] < least) continue;
++      const int64_t end = std::min(base + block, vocab);
++      for (int64_t i = base; i < end; ++i)
++        if (x[i] >= least && x[i] > kNegInf) idx.push_back(static_cast<int32_t>(i));
++    }
++  };
+   auto better = [&](int32_t a, int32_t b) { return x[a] > x[b] || (x[a] == x[b] && a < b); };
++  if (p_.top_p < 1.0f && p_.min_p <= 0.0f && p_.top_k <= 0 && m > kNegInf) {
++    // top_p alone: the total in bulk, then only the tokens that can be in the kept prefix are sorted. Every token above a level is
++    // before every one below it, so a level whose tokens reach the mass holds the whole prefix.
++    const double need = static_cast<double>(p_.top_p) * exp_sum(x, vocab, m);
++    for (const float depth : {4.0f, 8.0f, 12.0f, std::numeric_limits<float>::infinity()}) {
++      collect(m - depth);
++      row.w.resize(idx.size());
++      double mass = 0;
++      for (size_t i = 0; i < idx.size(); ++i) mass += std::exp(static_cast<double>(x[idx[i]]) - m);
++      if (mass < need && depth < std::numeric_limits<float>::infinity()) continue;
++      std::sort(idx.begin(), idx.end(), better);
++      double before = 0;
++      size_t keep = 0;
++      while (keep < idx.size() && (keep == 0 || before < need)) before += row.w[keep] = std::exp(static_cast<double>(x[idx[keep]]) - m), ++keep;
++      idx.resize(keep), row.w.resize(keep);
++      return;
++    }
++  }
++  collect(floor_x);
+   if (p_.top_k > 0 && static_cast<size_t>(p_.top_k) < idx.size()) {
+     std::nth_element(idx.begin(), idx.begin() + p_.top_k, idx.end(), better);
+     idx.resize(static_cast<size_t>(p_.top_k));
+diff --git a/src/kernels/CMakeLists.txt b/src/kernels/CMakeLists.txt
+index 3a3f021..a56cc00 100644
+--- a/src/kernels/CMakeLists.txt
++++ b/src/kernels/CMakeLists.txt
+@@ -8,7 +8,7 @@
+ 
+ xenithium_kernel_family(gemm
+   SOURCES int8_gemm.cpp w4a16_gemm.cpp dense.cpp pf_dense.cpp mlp.cpp w4kn_rows.cpp lora.cpp
+-  XL      w4a16_rows.cpp onednn_pf.cpp
++  XL      w4a16_rows.cpp onednn_pf.cpp w4_sym_rows.cpp
+   REF     lora_ref.cpp)
+ xenithium_kernel_family(attention
+   SOURCES gqa.cpp gqa_sel.cpp qsa.cpp kv_copy.cpp
+diff --git a/src/kernels/gemm/w4_sym_rows.cpp b/src/kernels/gemm/w4_sym_rows.cpp
+new file mode 100644
+index 0000000..09e0cf9
+--- /dev/null
++++ b/src/kernels/gemm/w4_sym_rows.cpp
+@@ -0,0 +1,36 @@
++// Xenithium · a symmetric int4 g64 matrix over the rows of a prompt chunk (w4_sym.hpp). 256 GRF.
++#include "xenithium/kernels/gemm/w4_sym.hpp"
++
++#include <algorithm>
++#include <stdexcept>
++
++#include "gemm/w4_sym_tile.hpp"
++
++namespace xenithium::kernels {
++namespace {
++class W4SymRowsK;
++}
++
++sycl::event w4_sym_rows(sycl::queue &q, int m, const sycl::ext::oneapi::bfloat16 *x, int ldx, const W4Mat &w, float *y, int ldy) {
++  using namespace sym;
++  constexpr int kRows = 32, kT = 2, kWg = 32;  // rows and column tiles an item; a core's threads a work-group: they share the codes
++  if (m < 1 || !x || !y || !w.valid() || w.n % (kT * kW) || w.k % kG || ldx < w.k || ldy < w.n || ldx % 32) throw std::invalid_argument("w4_sym_rows: shape (n % 32, k % 64, rows of whole 64-byte lines)");
++  const int n = w.n, G = w.k / kG, jobs = n / (kT * kW);
++  const uint8_t *codes = w.w;
++  const auto *scl = reinterpret_cast<const uint16_t *>(w.scales);
++  const size_t blocks = static_cast<size_t>((m + kRows - 1) / kRows), items = blocks * jobs;
++  return q.parallel_for<W4SymRowsK>(sycl::nd_range<1>((items + kWg - 1) / kWg * kWg, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
++    const size_t id = it.get_global_id(0);
++    if (id >= items) return;
++    // every row block of a tile before the next tile: a sweep over the whole matrix per row block would read it from memory each time
++    const int tile = static_cast<int>(id / blocks) * kT, r0 = static_cast<int>(id % blocks) * kRows, rows = m - r0 < kRows ? m - r0 : kRows;
++    esimd::simd<float, kT * kRows * kW> acc;
++    rows_dot<kRows, kT>(acc, codes, scl, n, tile, 0, G, rows, WideRows{x + static_cast<size_t>(r0) * ldx, ldx, rows});
++    for (int r = 0; r < rows; ++r)
++#pragma unroll
++      for (int t = 0; t < kT; ++t)
++        esimd::block_store<float, kW>(y + static_cast<size_t>(r0 + r) * ldy + (tile + t) * kW, esimd::simd<float, kW>(acc.template select<kW, 1>((t * kRows + r) * kW)));
++  });
++}
++
++}  // namespace xenithium::kernels
+diff --git a/src/kernels/gemm/w4_sym_tile.hpp b/src/kernels/gemm/w4_sym_tile.hpp
+new file mode 100644
+index 0000000..73aba81
+--- /dev/null
++++ b/src/kernels/gemm/w4_sym_tile.hpp
+@@ -0,0 +1,133 @@
++// Xenithium · the symmetric int4 g64 tile (internal): w = scale x (code - 8), the codes in the W4 blocks (w4_tile.hpp), a bf16 scale per 64
++// k and column. For the squared-ReLU experts (moe_relu_core.hpp) and the Mamba-2 prompt projections (w4_sym_rows.cpp).
++#pragma once
++
++#include <type_traits>
++
++#include <sycl/ext/intel/esimd.hpp>
++
++#include "xenithium/kernels/pack.hpp"
++#include "xenithium/kernels/tile/w4_tile.hpp"
++
++namespace xenithium::kernels::sym {
++
++namespace esimd = sycl::ext::intel::esimd;
++namespace xesimd = sycl::ext::intel::experimental::esimd;
++namespace xmx = esimd::xmx;
++using bf16 = sycl::ext::oneapi::bfloat16;
++
++inline constexpr int kW = kW4Width, kKC = w4::kKPerCall, kG = kW4AffGroup;  // 16 columns, 16 k a call, 64 k a scale
++
++inline esimd::simd<float, kW> bf16_row(const uint16_t *p) SYCL_ESIMD_FUNCTION {
++  esimd::simd<uint32_t, kW> u = esimd::block_load<uint16_t, kW>(p);
++  u <<= 16;
++  return u.template bit_cast_view<float>().read();
++}
++
++// One DPAS call's 256 codes as 16 x (code - 8) in bf16 VNNI: a nibble xor 8 in the top half of a signed byte is that value, so there
++// is nothing to subtract. The 16 is a power of two, taken out again with the scale: the same bits as (code - 8) itself.
++inline constexpr float kCodeUnit = 1.f / 16;
++inline esimd::simd<bf16, 2 * w4::kCallBytes> codes16(esimd::simd<uint8_t, w4::kCallBytes> bytes) SYCL_ESIMD_FUNCTION {
++  esimd::simd<uint32_t, w4::kCallBytes / 4> t = bytes.template bit_cast_view<uint32_t>().read();
++  t ^= 0x88888888u;
++  esimd::simd<uint32_t, w4::kCallBytes / 4> lo = (t << 4) & 0xF0F0F0F0u, hi = t & 0xF0F0F0F0u;
++  esimd::simd<bf16, 2 * w4::kCallBytes> b;
++  b.template select<w4::kCallBytes, 2>(0) = esimd::simd<float, w4::kCallBytes>(lo.template bit_cast_view<int8_t>().read());
++  b.template select<w4::kCallBytes, 2>(1) = esimd::simd<float, w4::kCallBytes>(hi.template bit_cast_view<int8_t>().read());
++  return b;
++}
++
++// The rows an item multiplies. Few: scattered, each at its own address. Wide: a segment's rows one after the other (stride lda), read
++// as blocks of up to 32 rows by 16 columns in one message, already packed as a DPAS operand; rows past `valid` read as 0.
++struct FewRows {
++  const bf16 *at[8];
++};
++struct WideRows {
++  const bf16 *base;
++  int lda, valid;
++};
++
++// acc[t][p] [M][16] += A . W^T for P chains of M rows (row p x 8 + r) and T neighbouring 16-column tiles, over the 64-k groups g0..g1:
++// per group the exact DPAS sum x its scale, the groups in order. The chains share the unpacked codes, the tiles the rows. codes: the
++// matrix's blocks, `tiles` a 128-k group; scl [k/64][n]. acc's stride is 8 rows a chain, 8 P a tile.
++template <int P, int M, int T, class Rows>
++inline void tile_dot(esimd::simd<float, T * P * 8 * kW> &acc, const uint8_t *codes, const uint16_t *scl, int n, int tile, int g0, int g1, const Rows &rows) SYCL_ESIMD_FUNCTION {
++  constexpr bool kWide = std::is_same_v<Rows, WideRows>;
++  static_assert(kWide || P == 1);
++  const int tiles = n / kW;
++  constexpr esimd::properties near{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::cached>};
++  const auto block = [&](int g, int t) SYCL_ESIMD_FUNCTION { return codes + (static_cast<size_t>(g >> 1) * tiles + tile + t) * kW4BlockBytes + (g & 1) * (kW4BlockBytes / 2); };
++  for (int g = g0; g < g1; ++g) {
++    esimd::simd<uint8_t, T * kW4BlockBytes / 2> raw;
++#pragma unroll
++    for (int t = 0; t < T; ++t) {
++      raw.template select<kW4BlockBytes / 2, 1>(t * kW4BlockBytes / 2) = esimd::block_load<uint8_t, kW4BlockBytes / 2>(block(g, t));
++      if (g + 2 < g1) {  // the group after the next
++        const auto *ahead = reinterpret_cast<const uint32_t *>(block(g + 2, t));
++        esimd::prefetch<uint32_t, 64>(ahead, near);
++        esimd::prefetch<uint32_t, 64>(ahead + 64, near);
++      }
++    }
++    esimd::simd<bf16, kWide ? 1 : P * M * kG> a;
++    if constexpr (!kWide)
++#pragma unroll
++      for (int r = 0; r < M; ++r) a.template select<kG, 1>(r * kG) = esimd::block_load<bf16, kG>(rows.at[r] + g * kG);
++    esimd::simd<float, T * P * M * kW> gs(0.f);
++#pragma unroll
++    for (int j = 0; j < kG / kKC; ++j) {
++      esimd::simd<bf16, P * M * kKC> at;
++      if constexpr (kWide) {
++        const int pitch = rows.lda * static_cast<int>(sizeof(bf16)) - 1;
++        at.template bit_cast_view<uint16_t>() = esimd::load_2d<uint16_t, kKC, P * M>(reinterpret_cast<const uint16_t *>(rows.base), pitch, rows.valid - 1, pitch, g * kG + j * kKC, 0);
++      } else {
++#pragma unroll
++        for (int r = 0; r < M; ++r) at.template select<kKC, 1>(r * kKC) = a.template select<kKC, 1>(r * kG + j * kKC);
++      }
++#pragma unroll
++      for (int t = 0; t < T; ++t) {
++        const esimd::simd<bf16, 2 * w4::kCallBytes> b = codes16(raw.template select<w4::kCallBytes, 1>(t * kW4BlockBytes / 2 + j * w4::kCallBytes));
++#pragma unroll
++        for (int p = 0; p < P; ++p)
++          gs.template select<M * kW, 1>((t * P + p) * M * kW) =
++              xmx::dpas<8, M, float, float, bf16, bf16>(gs.template select<M * kW, 1>((t * P + p) * M * kW).read(), b, at.template select<M * kKC, 1>(p * M * kKC).read());
++      }
++    }
++#pragma unroll
++    for (int t = 0; t < T; ++t) {
++      const esimd::simd<float, kW> sv = bf16_row(scl + static_cast<size_t>(g) * n + (tile + t) * kW) * kCodeUnit;
++#pragma unroll
++      for (int p = 0; p < P; ++p)
++#pragma unroll
++        for (int r = 0; r < M; ++r)
++          acc.template select<kW, 1>(((t * P + p) * 8 + r) * kW) =
++              xesimd::fma(gs.template select<kW, 1>(((t * P + p) * M + r) * kW).read(), sv, acc.template select<kW, 1>(((t * P + p) * 8 + r) * kW).read());
++    }
++  }
++}
++
++// n (1..S) rows of one item, S 8 or 32: the fewest chains, and one chain's smallest DPAS repeat count, that hold them (a row's bits are
++// the same in all). acc [T][S][16].
++template <int S, int T, class Rows>
++inline void rows_dot(esimd::simd<float, T * S * kW> &acc, const uint8_t *codes, const uint16_t *scl, int cols, int tile, int g0, int g1, int n, const Rows &p) SYCL_ESIMD_FUNCTION {
++  acc = 0.f;
++  if (n <= 8) {
++    esimd::simd<float, T * 8 * kW> a(0.f);
++    if (n == 1) tile_dot<1, 1, T>(a, codes, scl, cols, tile, g0, g1, p);
++    else if (n == 2) tile_dot<1, 2, T>(a, codes, scl, cols, tile, g0, g1, p);
++    else if (n <= 4) tile_dot<1, 4, T>(a, codes, scl, cols, tile, g0, g1, p);
++    else tile_dot<1, 8, T>(a, codes, scl, cols, tile, g0, g1, p);
++#pragma unroll
++    for (int t = 0; t < T; ++t) acc.template select<8 * kW, 1>(t * S * kW) = a.template select<8 * kW, 1>(t * 8 * kW);
++  } else if constexpr (S == 32) {
++    if (n <= 16) {
++      esimd::simd<float, T * 16 * kW> two(0.f);
++      tile_dot<2, 8, T>(two, codes, scl, cols, tile, g0, g1, p);
++#pragma unroll
++      for (int t = 0; t < T; ++t) acc.template select<16 * kW, 1>(t * S * kW) = two.template select<16 * kW, 1>(t * 16 * kW);
++    } else {
++      tile_dot<4, 8, T>(acc, codes, scl, cols, tile, g0, g1, p);
++    }
++  }
++}
++
++}  // namespace xenithium::kernels::sym
+diff --git a/src/kernels/linear_attention/mamba2_core_rows.cpp b/src/kernels/linear_attention/mamba2_core_rows.cpp
+index f3ffd65..3dcae25 100644
+--- a/src/kernels/linear_attention/mamba2_core_rows.cpp
++++ b/src/kernels/linear_attention/mamba2_core_rows.cpp
+@@ -1,6 +1,6 @@
+-// Xenithium · Mamba-2 over many rows: the recurrence and the gated norm (mamba2_rows.cpp has the block). 256 GRF: an item keeps
+-// 16 x 128 floats of S in registers over the call. A core runs 32 threads at 256 GRF, so a work-group that waits on barriers has at
+-// most 32 items (64 deadlock).
++// Xenithium · Mamba-2 over many rows: the recurrence, then the gated norm (mamba2_rows.cpp has the block). 256 GRF: an item keeps its rows
++// of S in registers over the call. The items share nothing and wait for nobody, so they spread over every core of the card (a
++// work-group stays on one: with the norm's barrier inside, 8 groups kept 24 of 32 cores idle).
+ #include <functional>
+ 
+ #include <sycl/ext/intel/esimd.hpp>
+@@ -14,82 +14,86 @@ namespace {
+ using namespace gdn_detail;
+ 
+ class MambaRowsK;
++class MambaRowsNormK;
+ 
+ constexpr int kHeadsG = 8, kSt = 128, kGW = kHeadsG * 64;
+-constexpr int kItemsG = 32, kVC = kGW / kItemsG;  // 16 columns of x (state rows) an item, 4 items a head
+-constexpr int kTile = 32;                         // rows staged at once
++constexpr int kSR = 4;     // state rows (columns of x) an item: 1,024 items, the card's threads at 256 GRF
++constexpr int kTile = 16;  // rows of x, step sizes and decays read at once
++constexpr int kNW = 64;    // columns of the norm at once
+ 
+ inline int clamp_accept(int a) SYCL_ESIMD_FUNCTION { return a < 0 ? 0 : (a > kGdnRows ? kGdnRows : a); }
+ 
+ }  // namespace
+ 
+ sycl::event mamba_rows_core(sycl::queue &q, const MambaShape &s, const MambaWeights &w, const MambaRowsScratch &sc, const int32_t *accept, float *S, int lo, int hi) {
+-  constexpr int kSqB = kTile * 2 * kSt * static_cast<int>(sizeof(bf16)), kSlm = kSqB + kTile * kItemsG * static_cast<int>(sizeof(float));
+   const int inner = s.inner(), bcw = s.bc_w(), CC = s.conv_ch(), ldy = s.proj_n(), heads = s.heads;
+   const float eps = s.eps;
+   const bf16 *cv = sc.cv, *nw = w.norm, *dd = w.d;
+   const float *gates = sc.gates, *yq = sc.yq;
+   bf16 *y = sc.y;
+-  return q.parallel_for<MambaRowsK>(sycl::nd_range<1>(static_cast<size_t>(s.groups) * kItemsG, kItemsG), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+-    esimd::slm_init<kSlm>();
+-    const int g = static_cast<int>(it.get_group(0)), i = static_cast<int>(it.get_local_id(0)), hv = g * kHeadsG + i / (kItemsG / kHeadsG), col = g * kGW + i * kVC;
++  float *v = sc.v;
++  q.parallel_for<MambaRowsK>(sycl::range<1>(static_cast<size_t>(inner / kSR)), [=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
++    const int col = static_cast<int>(id[0]) * kSR, hv = col / 64, g = col / kGW;
+     const int A = clamp_accept(accept[0]), t0 = lo == 0 ? 0 : A + lo, t1 = A + hi;
+     const float dv = static_cast<float>(dd[hv]);
+-    const esimd::simd<float, kVC> wn = esimd::block_load<bf16, kVC>(nw + col);
+     float *Sp = S + static_cast<size_t>(col) * kSt;
+-    esimd::simd<float, kVC * kSt> Sb;
++    esimd::simd<float, kSR * kSt> Sb;
+ #pragma unroll
+-    for (int j = 0; j < kVC * 2; ++j) Sb.template select<64, 1>(j * 64) = esimd::block_load<float, 64>(Sp + j * 64);
++    for (int j = 0; j < kSR * 2; ++j) Sb.template select<64, 1>(j * 64) = esimd::block_load<float, 64>(Sp + j * 64);
+     for (int b = t0; b < t1; b += kTile) {
+       const int n = t1 - b < kTile ? t1 - b : kTile;
+-      if (i < n) {  // B | C of tile row i, for the whole group
+-        const bf16 *p = cv + static_cast<size_t>(b + i) * CC + inner + g * kSt;
+-        esimd::slm_block_store<bf16, kSt>(static_cast<uint32_t>(i * 2 * kSt * sizeof(bf16)), esimd::block_load<bf16, kSt>(p));
+-        esimd::slm_block_store<bf16, kSt>(static_cast<uint32_t>((i * 2 + 1) * kSt * sizeof(bf16)), esimd::block_load<bf16, kSt>(p + bcw));
+-      }
+-      esimd::simd<float, kTile * kVC> v;  // x, then o silu(gate)
++      esimd::simd<float, kTile * kSR> x;
+       esimd::simd<float, kTile> d, a;
+       for (int r = 0; r < n; ++r) {
+-        v.template select<kVC, 1>(r * kVC) = esimd::block_load<bf16, kVC>(cv + static_cast<size_t>(b + r) * CC + col);
++        x.template select<kSR, 1>(r * kSR) = esimd::block_load<bf16, kSR>(cv + static_cast<size_t>(b + r) * CC + col);
+         const float *p = gates + static_cast<size_t>(b + r) * 2 * heads + hv;
+         d[r] = p[0], a[r] = p[heads];
+       }
+-      esimd::barrier();
+       for (int r = 0; r < n; ++r) {
+-        const esimd::simd<float, kVC> xv = v.template select<kVC, 1>(r * kVC);
+-        const esimd::simd<float, kSt> B = esimd::slm_block_load<bf16, kSt>(static_cast<uint32_t>(r * 2 * kSt * sizeof(bf16)));
++        const bf16 *p = cv + static_cast<size_t>(b + r) * CC + inner + g * kSt;
++        const esimd::simd<float, kSR> xv = x.template select<kSR, 1>(r * kSR);
++        const esimd::simd<float, kSt> B = esimd::block_load<bf16, kSt>(p);
+         const float ar = a[r], dr = d[r];
+ #pragma unroll
+-        for (int j = 0; j < kVC; ++j) {
++        for (int j = 0; j < kSR; ++j) {
+           const float dx = dr * xv[j];
+           Sb.template select<kSt, 1>(j * kSt) = Sb.template select<kSt, 1>(j * kSt) * ar + B * dx;
+         }
+         if (b + r < A) continue;  // a replayed row: its output went out in its own step
+-        const esimd::simd<float, kSt> C = esimd::slm_block_load<bf16, kSt>(static_cast<uint32_t>((r * 2 + 1) * kSt * sizeof(bf16)));
+-        esimd::simd<float, kVC> o;
++        const esimd::simd<float, kSt> C = esimd::block_load<bf16, kSt>(p + bcw);
++        esimd::simd<float, kSR> o;
+ #pragma unroll
+-        for (int j = 0; j < kVC; ++j) {
++        for (int j = 0; j < kSR; ++j) {
+           const esimd::simd<float, kSt> m = Sb.template select<kSt, 1>(j * kSt) * C;
+           o[j] = esimd::reduce<float>(m, std::plus<>());
+         }
+         o = o + xv * dv;
+-        const esimd::simd<float, kVC> gate = round_bf16<kVC>(esimd::block_load<float, kVC>(yq + static_cast<size_t>(b + r - A) * ldy + col));
+-        const esimd::simd<float, kVC> vr = round_bf16<kVC>(o) * (gate * sigmoid_v<kVC>(gate));
+-        v.template select<kVC, 1>(r * kVC) = vr;
+-        const esimd::simd<float, 1> sq = esimd::reduce<float>(vr * vr, std::plus<>());
+-        esimd::slm_scalar_store<float>(static_cast<uint32_t>(kSqB + (r * kItemsG + i) * static_cast<int>(sizeof(float))), sq[0]);
+-      }
+-      esimd::barrier();
+-      for (int r = 0; r < n; ++r) {
+-        if (b + r < A) continue;
+-        const esimd::simd<float, kItemsG> sq = esimd::slm_block_load<float, kItemsG>(static_cast<uint32_t>(kSqB + r * kItemsG * static_cast<int>(sizeof(float))));
+-        const float rr = rsqrt_ieee(esimd::reduce<float>(sq, std::plus<>()) / static_cast<float>(kGW) + eps);
+-        const esimd::simd<float, kVC> yr = v.template select<kVC, 1>(r * kVC) * rr * wn;
+-        esimd::block_store<bf16, kVC>(y + static_cast<size_t>(b + r - A) * inner + col, esimd::simd<bf16, kVC>(yr));
++        const size_t row = static_cast<size_t>(b + r - A);
++        const esimd::simd<float, kSR> gate = round_bf16<kSR>(esimd::block_load<float, kSR>(yq + row * ldy + col));
++        esimd::block_store<float, kSR>(v + row * inner + col, round_bf16<kSR>(o) * (gate * sigmoid_v<kSR>(gate)));
+       }
+     }
+ #pragma unroll
+-    for (int j = 0; j < kVC * 2; ++j) esimd::block_store<float, 64>(Sp + j * 64, Sb.template select<64, 1>(j * 64));
++    for (int j = 0; j < kSR * 2; ++j) esimd::block_store<float, 64>(Sp + j * 64, Sb.template select<64, 1>(j * 64));
++  });
++  // y = v / rms(v) x the weight, per row and group of 512 columns
++  const int groups = s.groups;
++  return q.parallel_for<MambaRowsNormK>(sycl::range<1>(static_cast<size_t>(hi - lo) * groups), [=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
++    const size_t row = static_cast<size_t>(lo) + id[0] / groups;
++    const int c0 = static_cast<int>(id[0] % groups) * kGW;
++    const float *p = v + row * inner + c0;
++    esimd::simd<float, kGW> x;
++#pragma unroll
++    for (int c = 0; c < kGW; c += kNW) x.template select<kNW, 1>(c) = esimd::block_load<float, kNW>(p + c);
++    esimd::simd<float, kNW> sq(0.f);
++#pragma unroll
++    for (int c = 0; c < kGW; c += kNW) sq += x.template select<kNW, 1>(c) * x.template select<kNW, 1>(c);
++    const float rr = rsqrt_ieee(esimd::reduce<float>(sq, std::plus<>()) / static_cast<float>(kGW) + eps);
++#pragma unroll
++    for (int c = 0; c < kGW; c += kNW) {
++      const esimd::simd<float, kNW> yr = x.template select<kNW, 1>(c) * rr * esimd::simd<float, kNW>(esimd::block_load<bf16, kNW>(nw + c0 + c));
++      esimd::block_store<bf16, kNW>(y + row * inner + c0 + c, esimd::simd<bf16, kNW>(yr));
++    }
+   });
+ }
+ 
+diff --git a/src/kernels/linear_attention/mamba2_rows.cpp b/src/kernels/linear_attention/mamba2_rows.cpp
+index c14fb9f..a23bb1f 100644
+--- a/src/kernels/linear_attention/mamba2_rows.cpp
++++ b/src/kernels/linear_attention/mamba2_rows.cpp
+@@ -1,10 +1,9 @@
+ // Xenithium · Mamba-2 over many rows (prompts; mamba2.hpp).
+-//   1 in    the many-row affine GEMM -> raw fp32 [m][proj_n]
++//   1 in    the symmetric int4 GEMM (w4_sym.hpp) -> raw fp32 [m][proj_n]
+ //   2 prep  the convolution of every channel over the replayed rows (the log) and the m new ones; step size and decay per (row, head);
+ //           then the window after the last row
+-//   3 core  (mamba2_core_rows.cpp, 256 GRF) one work-group per group of 8 heads: S in registers, the rows in tiles of 32 (B and C of a tile staged once for the group),
+-//           o, the gate and the group's norm in the same launch
+-//   4 out   the many-row affine GEMM, one rounding to bf16
++//   3 core  (mamba2_core_rows.cpp, 256 GRF) one item per 4 rows of S, which stay in registers over the call: o silu(gate); then the norm
++//   4 out   the same GEMM, one rounding to bf16
+ #include <algorithm>
+ #include <stdexcept>
+ 
+@@ -13,6 +12,7 @@
+ #include "linear_attention/gdn_core.hpp"
+ #include "xenithium/kernels/comm/copy.hpp"
+ #include "xenithium/kernels/comm/wire.hpp"
++#include "xenithium/kernels/gemm/w4_sym.hpp"
+ #include "xenithium/kernels/linear_attention/mamba2.hpp"
+ #include "xenithium/kernels/rows.hpp"
+ 
+@@ -57,14 +57,14 @@ sycl::event window(sycl::queue &q, const In &in, const int32_t *accept, int rows
+ 
+ MambaRowsSizes mamba_rows_sizes(const MambaShape &s, int rows_max) {
+   const size_t R = static_cast<size_t>(rows_max), L = R + kGdnRows;
+-  return {.yq = R * static_cast<size_t>(s.proj_n()), .cv = L * static_cast<size_t>(s.conv_ch()), .gates = L * 2 * static_cast<size_t>(s.heads), .y = R * static_cast<size_t>(s.inner()),
++  return {.yq = R * static_cast<size_t>(s.proj_n()), .cv = L * static_cast<size_t>(s.conv_ch()), .gates = L * 2 * static_cast<size_t>(s.heads), .v = R * static_cast<size_t>(s.inner()), .y = R * static_cast<size_t>(s.inner()),
+           .partial = R * static_cast<size_t>(s.hidden)};
+ }
+ 
+ MambaEvents mamba_rows(sycl::queue &q, const MambaShape &s, int m, const bf16 *x, const MambaWeights &w, const GdnRowsState &st, const MambaRowsScratch &sc, bf16 *out) {
+   if (s.head_dim != kHD || s.state != kSt || s.heads != s.groups * kHeadsG || w.in.n != s.proj_n() || w.in.k != s.hidden || w.out.n != s.hidden || w.out.k != s.inner())
+     throw std::invalid_argument("mamba_rows: weights do not match the shape");
+-  if (m < 1 || !st.S || !st.win_in || !st.win_out || !st.log_y || !st.accept || !sc.yq || !sc.cv || !sc.gates || !sc.y || !sc.partial) throw std::invalid_argument("mamba_rows: rows, state or scratch");
++  if (m < 1 || !st.S || !st.win_in || !st.win_out || !st.log_y || !st.accept || !sc.yq || !sc.cv || !sc.gates || !sc.v || !sc.y || !sc.partial) throw std::invalid_argument("mamba_rows: rows, state or scratch");
+   if (st.rec) throw std::invalid_argument("mamba_rows: no recorded launches");
+   const int snap = st.snap_pos >= 0 ? st.snap_pos - st.pos : 0;
+   if (st.snap_pos >= 0 && (st.pos < 0 || snap <= 0 || snap >= m || !st.snap_S || !st.snap_win)) throw std::invalid_argument("mamba_rows: a snapshot lies inside the call");
+@@ -72,7 +72,7 @@ MambaEvents mamba_rows(sycl::queue &q, const MambaShape &s, int m, const bf16 *x
+   const int32_t *accept = st.accept;
+   const In in{st.win_in, st.log_y, sc.yq, CC, ldy, inner};
+   MambaEvents e;
+-  e.in = w4a16_gemm_pf(q, m, x, s.hidden, w.in.w, w.in.scales, sc.yq, ldy, ldy, s.hidden);
++  e.in = w4_sym_rows(q, m, x, s.hidden, w.in, sc.yq, ldy);
+   const bf16 *conv = w.conv, *cbias = w.conv_bias, *alog = w.a_log, *dtb = w.dt_bias;
+   bf16 *cv = sc.cv;
+   float *gates = sc.gates;
+@@ -122,7 +122,7 @@ MambaEvents mamba_rows(sycl::queue &q, const MambaShape &s, int m, const bf16 *x
+ 
+ MambaEvents mamba_rows_out(sycl::queue &q, const MambaShape &s, int m, const MambaWeights &w, const MambaRowsScratch &sc, bf16 *out) {
+   MambaEvents e;
+-  e.out = w4a16_gemm_pf(q, m, sc.y, s.inner(), w.out.w, w.out.scales, sc.partial, s.hidden, s.hidden, s.inner());
++  e.out = w4_sym_rows(q, m, sc.y, s.inner(), w.out, sc.partial, s.hidden);
+   e.reduce = pair_reduce_rows(q, m, s.hidden, sc.partial, nullptr, 0, out);
+   return e;
+ }
+diff --git a/src/kernels/moe/moe_relu.cpp b/src/kernels/moe/moe_relu.cpp
+index a4f54b5..6ca0f24 100644
+--- a/src/kernels/moe/moe_relu.cpp
++++ b/src/kernels/moe/moe_relu.cpp
+@@ -23,6 +23,7 @@ class MoeReluRouteK;
+ class MoeReluGroup1K;
+ class MoeReluGroupK;
+ class MoeReluCombineK;
++class MoeReluSideK;
+ 
+ // At most this many segments: every expert may end in a short one.
+ int max_segments(const MoeReluShape &s, int m, int seg) {
+@@ -36,13 +37,15 @@ sycl::event route(sycl::queue &q, const MoeReluShape &s, int m, const float *bia
+   const float scale = s.scale, *logits = sc.logits;
+   int32_t *ids = sc.ids;
+   float *topw = sc.topw;
++  constexpr float kLeastSum = 1e-20f;
+   return q.parallel_for<MoeReluRouteK>(sycl::range<1>(static_cast<size_t>(m)), [=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
+     const size_t r = id[0];
+     esimd::simd<float, kExpertsMax> score(0.f), key(-1e30f);
+     const esimd::simd<int32_t, kExpertsMax> idx(0, 1);
+     for (int e = 0; e < E; e += 16) {
+       const esimd::simd<float, 16> l = esimd::block_load<float, 16>(logits + r * E + e), b = esimd::block_load<float, 16>(bias + e);
+-      const esimd::simd<float, 16> v = esimd::inv(esimd::simd<float, 16>(1.f) + esimd::exp(-l));
++      esimd::simd<float, 16> v = esimd::inv(esimd::simd<float, 16>(1.f) + esimd::exp(-l));
++      v.merge(0.f, !(v >= 0.f));  // not a number: that row's reply is lost, but its expert ids must stay ids (they index memory)
+       score.template select<16, 1>(e) = v;
+       key.template select<16, 1>(e) = v + b;
+     }
+@@ -56,7 +59,7 @@ sycl::event route(sycl::queue &q, const MoeReluShape &s, int m, const float *bia
+       w[j] = score[e], sum += w[j];
+       ids[r * K + j] = e;
+     }
+-    for (int j = 0; j < K; ++j) topw[r * K + j] = w[j] / sum * scale;
++    for (int j = 0; j < K; ++j) topw[r * K + j] = w[j] / esimd::max(sum, kLeastSum) * scale;  // (every score 0: no routed expert, as the checkpoint's code)
+   });
+ }
+ 
+@@ -129,6 +132,19 @@ sycl::event group_many(sycl::queue &q, const MoeReluShape &s, int m, const MoeRe
+   });
+ }
+ 
++// A chunk's rows copied into list order: the segments then read theirs as blocks.
++sycl::event side_by_side(sycl::queue &q, const MoeReluShape &s, int m, const bf16 *x, const MoeReluScratch &sc) {
++  constexpr int kPart = 128;  // columns a load
++  const int H = s.hidden, parts = H / kPart, A = m * s.topk;
++  const int32_t *row = sc.row;
++  bf16 *xg = sc.xg;
++  return q.parallel_for<MoeReluSideK>(sycl::range<1>(static_cast<size_t>(A)), [=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
++    const auto *from = reinterpret_cast<const uint32_t *>(x + static_cast<size_t>(row[id[0]]) * H);
++    auto *to = reinterpret_cast<uint32_t *>(xg + static_cast<size_t>(id[0]) * H);
++    for (int c = 0; c < parts; ++c) esimd::block_store<uint32_t, kPart / 2>(to + c * kPart / 2, esimd::block_load<uint32_t, kPart / 2>(from + c * kPart / 2));
++  });
++}
++
+ sycl::event combine(sycl::queue &q, const MoeReluShape &s, int m, const MoeReluScratch &sc, bf16 *out) {
+   const int H = s.hidden, K = s.topk, chunks = H / kCols;
+   const int32_t *ids = sc.ids, *slot = sc.slot;
+@@ -190,7 +206,7 @@ void moe_relu_pack(int hidden, const MoeReluSrc &src, const MoeReluLayout &lay,
+ MoeReluSizes moe_relu_sizes(const MoeReluShape &s, int rows_max) {
+   const size_t R = static_cast<size_t>(rows_max), A = R * s.topk;
+   const int segs = std::max(max_segments(s, rows_max, kMoeReluSegWide), max_segments(s, std::min(rows_max, kStepRows32), kMoeReluSeg));
+-  return {.logits = R * s.experts, .ids = A, .seg = static_cast<size_t>(segs) * 4, .h = A * s.inter + R * s.shared_inter, .y = (A + R) * s.hidden};
++  return {.logits = R * s.experts, .ids = A, .seg = static_cast<size_t>(segs) * 4, .xg = A * s.hidden, .h = A * s.inter + R * s.shared_inter, .y = (A + R) * s.hidden};
+ }
+ 
+ MoeAffEvents moe_relu(sycl::queue &q, const MoeReluShape &s, int m, const bf16 *x, const MoeReluWeights &w, const MoeReluScratch &sc, bf16 *out) {
+@@ -206,10 +222,11 @@ MoeAffEvents moe_relu(sycl::queue &q, const MoeReluShape &s, int m, const bf16 *
+   e.route = route(q, s, m, w.select_bias, sc);
+   if (few) {
+     group_few(q, s, m, sc);
+-    e.gate_up = up<kMoeReluSeg, 4>(q, s, segs, x, w, sc);
+-    e.down = down<kMoeReluSeg, 2>(q, s, segs, w, sc);
++    e.gate_up = up<kMoeReluSeg, 4, true, 1>(q, s, m, x, w, sc);
++    e.down = down<kMoeReluSeg, 2, true, 1>(q, s, m, w, sc);
+   } else {
+     group_many(q, s, m, sc, kMoeReluSegWide);
++    side_by_side(q, s, m, x, sc);
+     e.gate_up = moe_relu_up_wide(q, s, m, segs, x, w, sc);
+     e.down = moe_relu_down_wide(q, s, m, segs, w, sc);
+   }
+diff --git a/src/kernels/moe/moe_relu_core.hpp b/src/kernels/moe/moe_relu_core.hpp
+index 160ba8b..d509124 100644
+--- a/src/kernels/moe/moe_relu_core.hpp
++++ b/src/kernels/moe/moe_relu_core.hpp
+@@ -2,10 +2,12 @@
+ // moe_relu_rows.cpp 32-row ones at 256 GRF). See moe_relu.hpp.
+ #pragma once
+ 
++#include <algorithm>
+ #include <functional>
+ 
+ #include <sycl/ext/intel/esimd.hpp>
+ 
++#include "gemm/w4_sym_tile.hpp"
+ #include "xenithium/kernels/moe/moe_relu.hpp"
+ #include "xenithium/kernels/pack.hpp"
+ #include "xenithium/kernels/tile/w4_tile.hpp"
+@@ -13,104 +15,57 @@
+ namespace xenithium::kernels::relu_detail {
+ 
+ namespace esimd = sycl::ext::intel::esimd;
+-namespace xesimd = sycl::ext::intel::experimental::esimd;
+-namespace xmx = esimd::xmx;
+ using bf16 = moe_bf16;
+ 
+-inline constexpr int kW = kW4Width, kKC = w4::kKPerCall, kG = kW4AffGroup;  // 16 columns, 16 k a call, 64 k a scale
++namespace xesimd = sym::xesimd;
++using sym::FewRows, sym::WideRows, sym::rows_dot, sym::kW, sym::kG;
+ 
+-template <int S, int KS>
++template <int S, int KS, bool Split, int T>
+ class MoeReluUpK;
+-template <int S, int KS>
++template <int S, int KS, bool Split, int T>
+ class MoeReluDownK;
+ 
+-inline esimd::simd<float, kW> bf16_row(const uint16_t *p) SYCL_ESIMD_FUNCTION {
+-  esimd::simd<uint32_t, kW> u = esimd::block_load<uint16_t, kW>(p);
+-  u <<= 16;
+-  return u.template bit_cast_view<float>().read();
+-}
+-
+-// acc [M][16] += A [M rows at rows[r]][k groups g0..g1) . W^T for one 16-column tile: per 64-k group the exact DPAS sum x its scale, the
+-// groups in order. codes: the matrix's blocks, `tiles` a 128-k group; scl [k/64][n].
+-template <int M>
+-inline void tile_dot(esimd::simd<float, M * kW> &acc, const uint8_t *codes, const uint16_t *scl, int n, int tile, int g0, int g1, const bf16 *const *rows) SYCL_ESIMD_FUNCTION {
+-  const int tiles = n / kW;
+-  for (int g = g0; g < g1; ++g) {
+-    const uint8_t *wp = codes + (static_cast<size_t>(g >> 1) * tiles + tile) * kW4BlockBytes + (g & 1) * (kW4BlockBytes / 2);
+-    esimd::simd<uint8_t, kW4BlockBytes / 2> raw = esimd::block_load<uint8_t, kW4BlockBytes / 2>(wp);
+-    esimd::simd<bf16, M * kG> a;
+-#pragma unroll
+-    for (int r = 0; r < M; ++r) a.template select<kG, 1>(r * kG) = esimd::block_load<bf16, kG>(rows[r] + g * kG);
+-    esimd::simd<float, M * kW> gs(0.f);
+-#pragma unroll
+-    for (int j = 0; j < kG / kKC; ++j) {
+-      const esimd::simd<uint8_t, w4::kCallBytes> bytes = raw.template select<w4::kCallBytes, 1>(j * w4::kCallBytes);
+-      const esimd::simd<int16_t, w4::kCallBytes> lo = esimd::simd<int16_t, w4::kCallBytes>(bytes & 15) - kW4Zero, hi = esimd::simd<int16_t, w4::kCallBytes>(bytes >> 4) - kW4Zero;
+-      esimd::simd<bf16, 2 * w4::kCallBytes> b;
+-      b.template select<w4::kCallBytes, 2>(0) = esimd::simd<float, w4::kCallBytes>(lo);
+-      b.template select<w4::kCallBytes, 2>(1) = esimd::simd<float, w4::kCallBytes>(hi);
+-      esimd::simd<bf16, M * kKC> at;
+-#pragma unroll
+-      for (int r = 0; r < M; ++r) at.template select<kKC, 1>(r * kKC) = a.template select<kKC, 1>(r * kG + j * kKC);
+-      gs = xmx::dpas<8, M, float, float, bf16, bf16>(gs, b, at);
+-    }
+-    const esimd::simd<float, kW> sv = bf16_row(scl + static_cast<size_t>(g) * n + tile * kW);
+-#pragma unroll
+-    for (int r = 0; r < M; ++r)
+-      acc.template select<kW, 1>(r * kW) = xesimd::fma(gs.template select<kW, 1>(r * kW).read(), sv, acc.template select<kW, 1>(r * kW).read());
+-  }
+-}
+-
+-// n (1..8) rows of a segment's eight-row part: the smallest DPAS repeat count that holds them (a row's bits are the same in all).
+-template <typename Row>
+-inline void rows8(esimd::simd<float, 8 * kW> &acc, const uint8_t *codes, const uint16_t *scl, int cols, int tile, int g0, int g1, int n, Row row) SYCL_ESIMD_FUNCTION {
+-  const bf16 *p[8];
+-#pragma unroll
+-  for (int r = 0; r < 8; ++r) p[r] = row(r < n ? r : n - 1);
+-  acc = 0.f;
+-  if (n == 1) {
+-    esimd::simd<float, kW> a(0.f);
+-    tile_dot<1>(a, codes, scl, cols, tile, g0, g1, p);
+-    acc.template select<kW, 1>(0) = a;
+-  } else if (n == 2) {
+-    esimd::simd<float, 2 * kW> a(0.f);
+-    tile_dot<2>(a, codes, scl, cols, tile, g0, g1, p);
+-    acc.template select<2 * kW, 1>(0) = a;
+-  } else if (n <= 4) {
+-    esimd::simd<float, 4 * kW> a(0.f);
+-    tile_dot<4>(a, codes, scl, cols, tile, g0, g1, p);
+-    acc.template select<4 * kW, 1>(0) = a;
+-  } else {
+-    tile_dot<8>(acc, codes, scl, cols, tile, g0, g1, p);
+-  }
+-}
++// What a launch covers: up to `routed` segments of `ti` tiles, then the shared expert's `shared` segments of `ts`.
++struct Span {
++  int routed, shared, ti, ts;
++};
+ 
+-// One GEMM over the segments: a work-group of KS items (k parts) per (segment, column tile, eight-row part). Fin(acc row, row index in
+-// the segment's list, tile) stores a finished row.
+-template <int S, int KS, class Name, typename Tiles, typename Codes, typename Groups, typename Row, typename Fin>
+-sycl::event segments(sycl::queue &q, int max_segs, int tiles_max, const MoeReluScratch &sc, Tiles tiles_of, Codes codes_of, Groups groups_of, Row row_of, Fin fin) {
+-  constexpr int kParts = S / 8, kWg = KS > 1 ? KS : 8;
++// One GEMM over the segments, a job per (segment, T column tiles). With Split a work-group
++// of KS items takes a part of the k groups each (a step's few rows would keep most of the card idle); without, a work-group is a core's
++// threads, so that a core stays on one segment's rows. Fin(expert, list position,
++// tile, row) stores a finished row.
++template <int S, int KS, bool Split, int T, class Name, typename Codes, typename Groups, typename Lda, typename Row, typename Fin>
++sycl::event segments(sycl::queue &q, const Span &span, const MoeReluScratch &sc, Codes codes_of, Groups groups_of, Lda lda_of, Row row_of, Fin fin) {
++  static_assert(S == 8 || KS == 1, "32-row segments run without a k split");
++  static_assert(Split ? S == 8 && T == 1 && KS > 1 : KS == 1);
++  constexpr int kWg = Split ? KS : 32;
+   const int32_t *seg = sc.seg, *seg_n = sc.seg_n;
+-  const size_t jobs = static_cast<size_t>(max_segs) * tiles_max * kParts, items = KS > 1 ? jobs * KS : (jobs + kWg - 1) / kWg * kWg;
++  const int ti = span.ti / T, ts = span.ts / T, shared = span.shared;
++  const size_t jobs = static_cast<size_t>(span.routed) * ti + static_cast<size_t>(shared) * ts, items = Split ? jobs * KS : (jobs + kWg - 1) / kWg * kWg;
+   return q.parallel_for<Name>(sycl::nd_range<1>(items, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+-    if constexpr (KS > 1) esimd::slm_init<KS * 8 * kW * sizeof(float)>();
+-    const size_t job = KS > 1 ? it.get_group(0) : it.get_global_id(0);
+-    const int part = KS > 1 ? static_cast<int>(it.get_local_id(0)) : 0;
+-    const int sid = static_cast<int>(job / (static_cast<size_t>(tiles_max) * kParts)), rest = static_cast<int>(job % (static_cast<size_t>(tiles_max) * kParts));
+-    const int tile = rest / kParts, first = rest % kParts * 8;
++    if constexpr (Split) esimd::slm_init<KS * 8 * kW * sizeof(float)>();
++    const int job = static_cast<int>(Split ? it.get_group(0) : it.get_global_id(0)), routed = seg_n[0] - shared, first = routed * ti;
++    const int sid = job < first ? job / ti : routed + (job - first) / ts, tile = (job < first ? job % ti : (job - first) % ts) * T;
+     if (sid >= seg_n[0]) return;
+     const esimd::simd<int32_t, 4> sp = esimd::block_load<int32_t, 4>(seg + static_cast<size_t>(sid) * 4);
+-    const int e = sp[0], p0 = sp[1] + first, left = sp[2] - first, n = left < 8 ? left : 8;
+-    if (n <= 0 || tile >= tiles_of(e)) return;
+-    const int G = groups_of(e), g0 = part * G / KS, g1 = (part + 1) * G / KS;
++    const int e = sp[0], p0 = sp[1], n = sp[2], G = groups_of(e), cols = (job < first ? ti : ts) * T * kW;
+     const uint8_t *codes;
+     const uint16_t *scl;
+     codes_of(e, codes, scl);
+-    esimd::simd<float, 8 * kW> acc;
+-    rows8(acc, codes, scl, tiles_of(e) * kW, tile, g0, g1, n, [&](int r) SYCL_ESIMD_FUNCTION { return row_of(e, p0 + r); });
+-    if constexpr (KS == 1) {
+-      for (int r = 0; r < n; ++r) fin(e, p0 + r, tile, esimd::simd<float, kW>(acc.template select<kW, 1>(r * kW)));
+-    } else {
++    const auto row = [&]() SYCL_ESIMD_FUNCTION {
++      if constexpr (S == 32) {
++        return WideRows{row_of(e, p0), lda_of(e), n};
++      } else {
++        FewRows f;
++#pragma unroll
++        for (int r = 0; r < 8; ++r) f.at[r] = row_of(e, p0 + (r < n ? r : n - 1));
++        return f;
++      }
++    }();
++    esimd::simd<float, T * S * kW> acc;
++    if constexpr (Split) {
++      const int part = static_cast<int>(it.get_local_id(0));
++      rows_dot<S, T>(acc, codes, scl, cols, tile, part * G / KS, (part + 1) * G / KS, n, row);
+       esimd::slm_block_store<float, 8 * kW>(static_cast<uint32_t>(part * 8 * kW * sizeof(float)), acc);
+       esimd::barrier();
+       for (int r = part; r < n; r += KS) {
+@@ -119,6 +74,11 @@ sycl::event segments(sycl::queue &q, int max_segs, int tiles_max, const MoeReluS
+         for (int p = 0; p < KS; ++p) sum += esimd::slm_block_load<float, kW>(static_cast<uint32_t>((p * 8 + r) * kW * sizeof(float)));
+         fin(e, p0 + r, tile, sum);
+       }
++    } else {
++      rows_dot<S, T>(acc, codes, scl, cols, tile, 0, G, n, row);
++      for (int r = 0; r < n; ++r)
++#pragma unroll
++        for (int t = 0; t < T; ++t) fin(e, p0 + r, tile + t, esimd::simd<float, kW>(acc.template select<kW, 1>((t * S + r) * kW)));
+     }
+   });
+ }
+@@ -132,21 +92,25 @@ struct Place {
+ };
+ inline Place place(const MoeReluShape &s, const MoeReluScratch &sc) { return {s.experts, s.inter, s.shared_inter, s.hidden, static_cast<size_t>(sc.rows_max) * s.topk}; }
+ 
+-template <int S, int KS>
+-sycl::event up(sycl::queue &q, const MoeReluShape &s, int max_segs, const bf16 *x, const MoeReluWeights &w, const MoeReluScratch &sc) {
++inline Span span_of(const MoeReluShape &s, int m, int seg, int ti, int ts) { return {std::min(m * s.topk, s.experts + m * s.topk / seg), (m + seg - 1) / seg, ti, ts}; }
++
++template <int S, int KS, bool Split, int T>
++sycl::event up(sycl::queue &q, const MoeReluShape &s, int m, const bf16 *x, const MoeReluWeights &w, const MoeReluScratch &sc) {
+   const int E = s.experts, H = s.hidden, ti = s.inter / kW, ts = s.shared_inter / kW, G = H / kG;
+   const uint8_t *const *blobs = w.blobs;
+   const MoeReluLayout L = w.blob, LS = w.shared;
+   const int32_t *row = sc.row;
++  const bf16 *xg = sc.xg;
+   bf16 *h = sc.h;
+   const Place at = place(s, sc);
+-  return segments<S, KS, MoeReluUpK<S, KS>>(
+-      q, max_segs, ti > ts ? ti : ts, sc, [=](int e) SYCL_ESIMD_FUNCTION { return e < E ? ti : ts; },
++  return segments<S, KS, Split, T, MoeReluUpK<S, KS, Split, T>>(
++      q, span_of(s, m, S, ti, ts), sc,
+       [=](int e, const uint8_t *&c, const uint16_t *&sc16) SYCL_ESIMD_FUNCTION {
+         const uint8_t *b = blobs[e];
+         c = b + (e < E ? L.up_w : LS.up_w), sc16 = reinterpret_cast<const uint16_t *>(b + (e < E ? L.up_s : LS.up_s));
+       },
+-      [=](int) SYCL_ESIMD_FUNCTION { return G; }, [=](int e, int p) SYCL_ESIMD_FUNCTION { return x + static_cast<size_t>(e < E ? row[p] : p) * H; },
++      [=](int) SYCL_ESIMD_FUNCTION { return G; }, [=](int) SYCL_ESIMD_FUNCTION { return H; },
++      [=](int e, int p) SYCL_ESIMD_FUNCTION { return S == 32 && e < E ? xg + static_cast<size_t>(p) * H : x + static_cast<size_t>(e < E ? row[p] : p) * H; },
+       [=](int e, int p, int tile, esimd::simd<float, kW> v) SYCL_ESIMD_FUNCTION {
+         esimd::simd<float, kW> u = esimd::simd<bf16, kW>(v);
+         u.merge(0.f, u < 0.f);
+@@ -154,21 +118,21 @@ sycl::event up(sycl::queue &q, const MoeReluShape &s, int max_segs, const bf16 *
+       });
+ }
+ 
+-template <int S, int KS>
+-sycl::event down(sycl::queue &q, const MoeReluShape &s, int max_segs, const MoeReluWeights &w, const MoeReluScratch &sc) {
+-  const int E = s.experts, tiles = s.hidden / kW, gi = s.inter / kG, gs = s.shared_inter / kG;
++template <int S, int KS, bool Split, int T>
++sycl::event down(sycl::queue &q, const MoeReluShape &s, int m, const MoeReluWeights &w, const MoeReluScratch &sc) {
++  const int E = s.experts, tiles = s.hidden / kW, gi = s.inter / kG, gs = s.shared_inter / kG, wi = s.inter, ws = s.shared_inter;
+   const uint8_t *const *blobs = w.blobs;
+   const MoeReluLayout L = w.blob, LS = w.shared;
+   const bf16 *h = sc.h;
+   float *y = sc.y;
+   const Place at = place(s, sc);
+-  return segments<S, KS, MoeReluDownK<S, KS>>(
+-      q, max_segs, tiles, sc, [=](int) SYCL_ESIMD_FUNCTION { return tiles; },
++  return segments<S, KS, Split, T, MoeReluDownK<S, KS, Split, T>>(
++      q, span_of(s, m, S, tiles, tiles), sc,
+       [=](int e, const uint8_t *&c, const uint16_t *&sc16) SYCL_ESIMD_FUNCTION {
+         const uint8_t *b = blobs[e];
+         c = b + (e < E ? L.dn_w : LS.dn_w), sc16 = reinterpret_cast<const uint16_t *>(b + (e < E ? L.dn_s : LS.dn_s));
+       },
+-      [=](int e) SYCL_ESIMD_FUNCTION { return e < E ? gi : gs; }, [=](int e, int p) SYCL_ESIMD_FUNCTION { return h + at.h(e, p); },
++      [=](int e) SYCL_ESIMD_FUNCTION { return e < E ? gi : gs; }, [=](int e) SYCL_ESIMD_FUNCTION { return e < E ? wi : ws; }, [=](int e, int p) SYCL_ESIMD_FUNCTION { return h + at.h(e, p); },
+       [=](int e, int p, int tile, esimd::simd<float, kW> v) SYCL_ESIMD_FUNCTION { esimd::block_store<float, kW>(y + at.y(e, p) + tile * kW, v); });
+ }
+ 
+diff --git a/src/kernels/moe/moe_relu_rows.cpp b/src/kernels/moe/moe_relu_rows.cpp
+index 47445aa..0e4fbdd 100644
+--- a/src/kernels/moe/moe_relu_rows.cpp
++++ b/src/kernels/moe/moe_relu_rows.cpp
+@@ -3,11 +3,11 @@
+ 
+ namespace xenithium::kernels {
+ 
+-sycl::event moe_relu_up_wide(sycl::queue &q, const MoeReluShape &s, int, int max_segs, const moe_bf16 *x, const MoeReluWeights &w, const MoeReluScratch &sc) {
+-  return relu_detail::up<kMoeReluSegWide, 1>(q, s, max_segs, x, w, sc);
++sycl::event moe_relu_up_wide(sycl::queue &q, const MoeReluShape &s, int m, int, const moe_bf16 *x, const MoeReluWeights &w, const MoeReluScratch &sc) {
++  return relu_detail::up<kMoeReluSegWide, 1, false, 2>(q, s, m, x, w, sc);
+ }
+-sycl::event moe_relu_down_wide(sycl::queue &q, const MoeReluShape &s, int, int max_segs, const MoeReluWeights &w, const MoeReluScratch &sc) {
+-  return relu_detail::down<kMoeReluSegWide, 1>(q, s, max_segs, w, sc);
++sycl::event moe_relu_down_wide(sycl::queue &q, const MoeReluShape &s, int m, int, const MoeReluWeights &w, const MoeReluScratch &sc) {
++  return relu_detail::down<kMoeReluSegWide, 1, false, 2>(q, s, m, w, sc);
+ }
+ 
+ }  // namespace xenithium::kernels
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index d9d7d06..7430e9c 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -25,6 +25,7 @@ xenithium_test(ocast-host LIBS xenithium_model)  # activation steering: the bund
+ xenithium_test(eval LIBS xenithium_eval Threads::Threads)
+ xenithium_test(tokenizer LIBS xenithium_text)
+ target_compile_definitions(xenithium-test-tokenizer PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # tests/data goldens
++xenithium_test(sampler-top-p LIBS xenithium_serve)
+ xenithium_test(chat LIBS xenithium_text)
+ xenithium_test(header-gate LIBS xenithium_text)  # Muse: structured output starts at the answer's header, not in the reasoning
+ target_compile_definitions(xenithium-test-chat PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # tests/data goldens
+diff --git a/tests/data/settings_catalog.json b/tests/data/settings_catalog.json
+index 9a59fb7..c834fe1 100644
+--- a/tests/data/settings_catalog.json
++++ b/tests/data/settings_catalog.json
+@@ -209,5 +209,6 @@
+ "llama": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_STEP_ROWS","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_YARN_TIERS","XEN_W4_ITEMS","XEN_PREFILL_ATTN","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_LM_HEAD","XEN_STEP_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_MUSE_ANSWER_FALLBACK","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS","XEN_LORA_ADAPTER"],
+ "flint": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_DRAFTER","XEN_DRAFTER_MODEL","XEN_DRAFTER_DEFER","XEN_DRAFTER_CUT","XEN_STEP_ROWS","XEN_DRAFT_DEPTHS","XEN_ADAPTIVE_DEPTH","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_W4_ITEMS","XEN_PREFILL_ATTN","XEN_PREFILL_W4","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_GRAPHS","XEN_STEP_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_MUSE_ANSWER_FALLBACK","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS"],
+ "muse_glimmer": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_VISION","XEN_VISION_MAX_PIXELS","XEN_VISION_IMAGES","XEN_VISION_RAM_GIB","XEN_MEDIA_URLS","XEN_MEDIA_DOMAINS","XEN_VISION_FFMPEG","XEN_AUDIO","XEN_VIDEO_MAX_PIXELS","XEN_VIDEO_FPS","XEN_MEDIA_TIMEOUT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_DRAFTER","XEN_DRAFTER_MODEL","XEN_DRAFTER_DEFER","XEN_DRAFTER_CUT","XEN_DRAFTER_TREE","XEN_DRAFTER_TREE_SEQS","XEN_DRAFTER_TREE_NOISE","XEN_STEP_ROWS","XEN_SEG_ROWS","XEN_DRAFT_DEPTHS","XEN_DRAFTER_WIDE","XEN_DRAFTER_INT4","XEN_DRAFTER_TREE_WIDE","XEN_DRAFT_VOCAB","XEN_ADAPTIVE_DEPTH","XEN_UNEQUAL_SEGMENTS","XEN_LOOKUP","XEN_LOOKUP_DEEP","XEN_JUMP_FORWARD","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_YARN_TIERS","XEN_W4_ITEMS","XEN_DECODE_W4","XEN_DECODE_ATTN","XEN_PREFILL_ATTN","XEN_PREFILL_W4","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_PREFILL_SHORT","XEN_PREFILL_GEMM","XEN_PREFILL_GEMM_ROWS","XEN_PREFILL_A8_BODY","XEN_PREFILL_A8_KEEP","XEN_LM_HEAD","XEN_STEP_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_VISION_PROFILE","XEN_MUSE_ANSWER_FALLBACK","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS","XEN_LORA_ADAPTER"],
+-"nemochonk": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_HOT","XEN_RESERVE","XEN_DRAFTER","XEN_STEP_ROWS","XEN_DRAFT_DEPTHS","XEN_DRAFT_HEAD","XEN_MTP_DEPTH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_GDN_W4","XEN_WIRE","XEN_PREFILL_WIRE","XEN_LM_HEAD","XEN_LM_HEAD_TILES","XEN_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_MUSE_ANSWER_FALLBACK","XEN_DRAFT_GRAPHS","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS"]
++"nemochonk": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_HOT","XEN_RESERVE","XEN_DRAFTER","XEN_STEP_ROWS","XEN_DRAFT_DEPTHS","XEN_DRAFT_HEAD","XEN_MTP_DEPTH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_GDN_W4","XEN_WIRE","XEN_PREFILL_WIRE","XEN_LM_HEAD","XEN_LM_HEAD_TILES","XEN_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_MUSE_ANSWER_FALLBACK","XEN_DRAFT_GRAPHS","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS"],
++"nemotron": ["XEN_MODEL","XEN_MODELS_DIR","XEN_SERVED_NAME","XEN_CHAT_TEMPLATE","XEN_HOST","XEN_PORT","XEN_SLOTS","XEN_CONTEXT","XEN_TP","XEN_CARD","XEN_EMU_CARD","XEN_LAUNCH_PROFILE","XEN_KV_POOL_TOKENS","XEN_KV","XEN_RESERVE","XEN_STEP_ROWS","XEN_MTP_DEPTH","XEN_ACCEPT_BATCH","XEN_PREFILL_CHUNK","XEN_PREFILL_STALL_MS","XEN_PREFILL_PART_MS","XEN_PREFIX_CACHE","XEN_PREFIX_CACHE_GIB","XEN_PREFIX_MARK_MIN","XEN_PREFIX_LIVE","XEN_PC_MARK_LAST","XEN_PC_SLOT_RESERVE","XEN_PC_MARK_HEAD","XEN_PC_FORK_UNSHARED","XEN_PREFILL_SHARE","XEN_WIRE","XEN_PREFILL_WIRE","XEN_W4_ITEMS","XEN_PREFILL_ATTN","XEN_PREFILL_W4","XEN_ATTN_DEC_FA","XEN_ATTN_TAIL","XEN_LM_HEAD","XEN_STEP_GRAPHS","XEN_TEMPERATURE","XEN_TOP_P","XEN_TOP_K","XEN_MIN_P","XEN_PRESENCE_PENALTY","XEN_REPETITION_PENALTY","XEN_CONSTRAINT_IN_PROMPT","XEN_TOOL_GRAMMAR","XEN_THINKING","XEN_MAX_QUEUE","XEN_QUEUE_POLICY","XEN_QUEUE_AGING","XEN_QUEUE_TIMEOUT","XEN_IDLE_TIMEOUT","XEN_SSE_KEEPALIVE_MS","XEN_CORS_ORIGIN","XEN_ADMIN_TOKEN","XEN_LOOPBACK_ADMIN","XEN_API_KEYS_FILE","XEN_PRESET_NAME","XEN_SAMPLE_THREADS","XEN_WARMUP","XEN_LOG_INTERVAL","XEN_STUB","XEN_THREADS","--stub-step-ms","--stub-tokens-per-step","XEN_REPORT_LAUNCH","XEN_PF_LOG","XEN_MUSE_ANSWER_FALLBACK","XEN_DRAFT_GRAPHS","XEN_STEP_GRAPHS_MAX","XEN_GRAPH_ROOM_MIB","XEN_REQ_LOG","XEN_TOOL_PARSE_LOG","XEN_PC_LCP_LOG","XEN_DEPTH_TRACE","XEN_PF_ONEDNN_SLOTS","XEN_PF_ONEDNN","XEN_PF_ONEDNN_MIN_M","XEN_LAUNCH_FORMS"]
+ }}
+diff --git a/tests/test_gqa_flint.cpp b/tests/test_gqa_flint.cpp
+index 6c16c08..047561d 100644
+--- a/tests/test_gqa_flint.cpp
++++ b/tests/test_gqa_flint.cpp
+@@ -519,12 +519,12 @@ void run_nemotron(Ctx &cx, k::QsaKv kv, int m, int pos0) {
+   sc.partial = cx.alloc<float>(static_cast<size_t>(m) * H);
+   auto *out = cx.alloc<bf16>(static_cast<size_t>(m) * H);
+   const int slot_pages = r.c.slot_pages;
+-  auto rows = [&](int skip) {
++  auto rows = [&](int skip, bool p_lo = true) {
+     std::vector<int32_t> p4((m - skip + 3) / 4);
+     for (size_t i = 0; i < p4.size(); ++i) p4[i] = pos0 + skip + 4 * static_cast<int>(i);
+     cx.q.memcpy(dp4, p4.data(), p4.size() * 4).wait();
+     r.c.slot_pages = 0;
+-    k::gqa_rows(cx.q, r.s, m - skip, x + static_cast<size_t>(skip) * H, r.w, r.c, r.rope, dp4, pos0 + skip, sc, nullptr, 0, out, k::kGqaAttnFa, 0, true, 0);
++    k::gqa_rows(cx.q, r.s, m - skip, x + static_cast<size_t>(skip) * H, r.w, r.c, r.rope, dp4, pos0 + skip, sc, nullptr, 0, out, k::kGqaAttnFa, 0, p_lo, 0);
+     cx.q.wait_and_throw();
+     r.c.slot_pages = slot_pages;
+     std::vector<uint16_t> a(static_cast<size_t>(m - skip) * r.s.o_k());
+@@ -538,6 +538,9 @@ void run_nemotron(Ctx &cx, k::QsaKv kv, int m, int pos0) {
+     const auto b = rows(4);
+     expect(std::equal(b.begin(), b.end(), a.begin() + 4 * r.s.o_k()), lab + " == the same rows grouped 4 later, bit for bit");
+   }
++  const auto hi = rows(0, false);
++  check(cx, r, std::min(m, 40), pos0, hi, lab + ", P hi only", sc.y, sc.q, 2.0 / 128);
++  rows(0);  // (the cache as the exact form leaves it)
+   const int p = pos0 + m;
+   const std::string dec = "nemotron " + kn + " decode, 4 rows at " + std::to_string(p);
+   const auto four = step(cx, r, 4, p);
+diff --git a/tests/test_mamba2.cpp b/tests/test_mamba2.cpp
+index 83a434c..7637ffe 100644
+--- a/tests/test_mamba2.cpp
++++ b/tests/test_mamba2.cpp
+@@ -390,7 +390,7 @@ struct Prompt {
+   int cap;
+   Prompt(Rig &rig, int rows) : r(rig), cap(rows) {
+     const auto z = k::mamba_rows_sizes(r.s, rows);
+-    sc.yq = r.dev<float>(z.yq), sc.cv = r.dev<bf16>(z.cv), sc.gates = r.dev<float>(z.gates), sc.y = r.dev<bf16>(z.y), sc.partial = r.dev<float>(z.partial);
++    sc.yq = r.dev<float>(z.yq), sc.cv = r.dev<bf16>(z.cv), sc.gates = r.dev<float>(z.gates), sc.v = r.dev<float>(z.v), sc.y = r.dev<bf16>(z.y), sc.partial = r.dev<float>(z.partial);
+     x = r.dev<bf16>(static_cast<size_t>(rows) * r.s.hidden), out = r.dev<bf16>(static_cast<size_t>(rows) * r.s.hidden);
+     k::w4a16_pf_aff_reserve(r.q, rows, r.s.inner());
+   }
+diff --git a/tests/test_moe_relu.cpp b/tests/test_moe_relu.cpp
+index d2bc96b..e9535d9 100644
+--- a/tests/test_moe_relu.cpp
++++ b/tests/test_moe_relu.cpp
+@@ -106,7 +106,7 @@ struct Rig {
+     bias_dev = up(bias), w.select_bias = bias_dev;
+     const auto z = k::moe_relu_sizes(s, rows);
+     sc.logits = dev<float>(z.logits), sc.ids = dev<int32_t>(z.ids), sc.topw = dev<float>(z.ids), sc.slot = dev<int32_t>(z.ids), sc.row = dev<int32_t>(z.ids);
+-    sc.seg = dev<int32_t>(z.seg), sc.seg_n = dev<int32_t>(16), sc.h = dev<bf16>(z.h), sc.y = dev<float>(z.y), sc.rows_max = rows;
++    sc.seg = dev<int32_t>(z.seg), sc.seg_n = dev<int32_t>(16), sc.xg = dev<bf16>(z.xg), sc.h = dev<bf16>(z.h), sc.y = dev<float>(z.y), sc.rows_max = rows;
+     x = dev<bf16>(static_cast<size_t>(std::max(rows, 32)) * H), out = dev<bf16>(static_cast<size_t>(rows) * H);
+   }
+   ~Rig() {
+@@ -270,6 +270,21 @@ int main() {
+         for (int j = 0; j < K; ++j) sum += tw[static_cast<size_t>(i * K + j)];
+         off = std::max(off, std::fabs(sum - 2.5));
+       }
++      std::vector<uint16_t> odd = t;  // row 1: every score underflows to 0; row 3: not a number
++      for (size_t c = 0; c < H; ++c) {  // against the six experts the bias picks: logits about -1,000
++        double six = 0;
++        for (const int e : {3, 17, 40, 41, 90, 127}) six += r.router[static_cast<size_t>(e) * H + c];
++        odd[H + c] = k::bf16_bits(static_cast<float>(-450 * six)), odd[3 * H + c] = 0x7fc0;
++      }
++      for (const int m : {4, 32, 300}) {
++        const auto of = r.run(odd.data(), m), nf = r.run(t.data(), m);
++        bool in = true, calm = true, others = true;
++        (void)r.run(odd.data(), m);
++        const auto ido = r.get(r.sc.ids, static_cast<size_t>(m * K));
++        for (const int32_t e : ido) in &= e >= 0 && e < E;
++        for (size_t c = 0; c < H; ++c) calm &= std::isfinite(k::bf16_value(of[H + c])), others &= of[c] == nf[c] && of[2 * H + c] == nf[2 * H + c];
++        expect(in && calm && others, std::to_string(m) + " rows, one with every score 0 and one not a number: ids in range, the first finite, their neighbours untouched");
++      }
+       expect(z.finite && z.wrong_ids == 0 && off < 1e-5, "experts lifted by the bias with scores near 0: finite, weights sum to 2.5 (off by " + num(off) + ")");
+     }
+     // ties: equal scores (x = 0) and equal biases pick the lowest ids
+diff --git a/tests/test_nemotron.cpp b/tests/test_nemotron.cpp
+index d9bf821..8ba45f8 100644
+--- a/tests/test_nemotron.cpp
++++ b/tests/test_nemotron.cpp
+@@ -146,6 +146,13 @@ int main() {
+     expect(has(bad, "backbone.layers.1.mixer.gate.weight: BF16 [64, 2688], want BF16 [128, 2688]"), "a misshaped tensor is named with both shapes");
+     expect(!has(bad, "layers.0.mixer.D:") && !has(bad, "missing backbone.layers.0.mixer.D"), "a right tensor is not");
+     expect(has(bad, "strange.tensor"), "an unknown tensor is named");
++    std::string said;  // the load goes through the dense plan
++    try {
++      (void)arch->dense_plan(ck, {});
++    } catch (const std::exception &e) {
++      said = e.what();
++    }
++    expect(said.find("backbone.layers.1.mixer.gate.weight: BF16 [64, 2688]") != std::string::npos, "the load refuses a misshaped tensor by name: " + said.substr(0, 160));
+     throws([&] { (void)arch->dense_plan(ck, {.cards = 1}); }, "missing", "the dense plan refuses the checkpoint");
+   } catch (const std::exception &e) {
+     expect(false, std::string("exception: ") + e.what());
+diff --git a/tests/test_sampler_top_p.cpp b/tests/test_sampler_top_p.cpp
+new file mode 100644
+index 0000000..76d0311
+--- /dev/null
++++ b/tests/test_sampler_top_p.cpp
+@@ -0,0 +1,88 @@
++// The full-row sampling path (top_p over the whole vocabulary) against the plain rule written out: scale, sort, keep the shortest
++// prefix whose mass before its last token is under top_p of the total. Same tokens in the same order, same weights; and its time.
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <numeric>
++#include <random>
++#include <string>
++#include <vector>
++
++#include "xenithium/core/sampler.hpp"
++
++namespace {
++int g_fail = 0, g_n = 0;
++void expect(bool ok, const std::string &what) { ++g_n, g_fail += !ok, std::printf("[%s] %s\n", ok ? "PASS" : "FAIL", what.c_str()); }
++
++struct Kept {
++  std::vector<int32_t> idx;
++  std::vector<double> w;
++};
++Kept plain(const std::vector<float> &logits, float temperature, float top_p) {
++  const float inv = 1.0f / temperature;
++  std::vector<float> x(logits);
++  for (float &v : x) v *= inv;
++  std::vector<int32_t> id;
++  for (size_t i = 0; i < x.size(); ++i)
++    if (x[i] > -INFINITY) id.push_back(static_cast<int32_t>(i));
++  std::sort(id.begin(), id.end(), [&](int32_t a, int32_t b) { return x[a] > x[b] || (x[a] == x[b] && a < b); });
++  const float m = x[id[0]];
++  double z = 0, before = 0;
++  for (const int32_t i : id) z += std::exp(static_cast<double>(x[i]) - m);
++  Kept k;
++  for (const int32_t i : id) {
++    if (!k.idx.empty() && before >= static_cast<double>(top_p) * z) break;
++    k.idx.push_back(i), k.w.push_back(std::exp(static_cast<double>(x[i]) - m)), before += k.w.back();
++  }
++  return k;
++}
++}  // namespace
++
++int main() {
++  constexpr int kV = 131072;
++  std::mt19937 rng(5);
++  xenithium::core::Sampler::Row row;
++  int edges = 0;
++  for (const float peak : {0.f, 4.f, 10.f, 25.f, 200.f})  // from flat (half the vocabulary kept) to one certain token
++    for (const float t : {0.3f, 0.7f, 1.0f, 2.0f})
++      for (const float p : {0.1f, 0.8f, 0.95f, 0.9999f}) {
++        std::normal_distribution<float> n(0.f, 2.5f);
++        std::vector<float> x(kV);
++        for (float &v : x) v = std::round(n(rng) * 16) / 16;  // (ties, as rounded logits have)
++        for (int j = 0; j < 40; ++j) x[rng() % kV] += peak * static_cast<float>(j) / 40;
++        for (int j = 0; j < 900; ++j) x[kV - 1 - j] = -INFINITY;
++        xenithium::core::SamplingParams sp;
++        sp.temperature = t, sp.top_p = p, sp.top_k = 0;
++        const xenithium::core::Sampler s(sp, {});
++        s.prepare_row(x.data(), kV, nullptr, 0, row);
++        const Kept want = plain(x, t, p);
++        double off = 0;
++        const bool same = row.idx == want.idx && row.w.size() == want.w.size();
++        for (size_t i = 0; same && i < want.w.size(); ++i) off = std::max(off, std::fabs(row.w[i] - want.w[i]));
++        // the total is summed in fp32: a cut within its rounding may fall a token earlier or later. What differs is the end of one
++        // prefix, and weighs under a millionth of the mass.
++        const size_t a = row.idx.size(), b = want.idx.size(), c = std::min(a, b);
++        const std::vector<double> &longer = a > b ? row.w : want.w;
++        const double extra = std::accumulate(longer.begin() + static_cast<std::ptrdiff_t>(c), longer.end(), 0.0), mass = std::accumulate(want.w.begin(), want.w.end(), 0.0);
++        const bool edge = !same && std::equal(row.idx.begin(), row.idx.begin() + static_cast<std::ptrdiff_t>(c), want.idx.begin()) && extra < 1e-6 * mass;
++        edges += edge;
++        if (!(same && off == 0) && !edge) expect(false, "peak " + std::to_string(peak) + " T " + std::to_string(t) + " top_p " + std::to_string(p) + ": kept " + std::to_string(a) + ", want " + std::to_string(b));
++        else ++g_n;
++      }
++  expect(g_fail == 0, "80 rows of 131,072: the kept tokens, their order and weights (" + std::to_string(edges) + " cut within the total's rounding)");
++  std::normal_distribution<float> n(0.f, 2.5f);
++  std::vector<float> x(kV);
++  for (float &v : x) v = n(rng);
++  for (int j = 0; j < 40; ++j) x[rng() % kV] += 14;
++  xenithium::core::SamplingParams sp;
++  sp.temperature = 0.7f, sp.top_p = 0.95f, sp.top_k = 0;
++  const xenithium::core::Sampler s(sp, {});
++  const auto t0 = std::chrono::steady_clock::now();
++  for (int i = 0; i < 200; ++i) s.prepare_row(x.data(), kV, nullptr, 0, row);
++  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 200;
++  std::printf("  one row: %.3f ms, %zu tokens kept\n", ms, row.idx.size());
++  expect(ms < 0.5, "a row takes under 0.5 ms");
++  std::printf("sampler-top-p: %d checks, %d failed\n", g_n, g_fail);
++  return g_fail != 0;
++}

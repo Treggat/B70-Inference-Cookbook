@@ -1,0 +1,201 @@
+{
+ "model": "nemotron",
+ "records": 7000,
+ "chats": 6,
+ "reply": 1200,
+ "started": "2026-12-23 11:44 PM",
+ "metrics": {
+  "start": {
+   "num_preemptions_total": 0.0,
+   "swap_outs_total": 0.0,
+   "swap_ins_total": 0.0,
+   "swap_lost_total": 0.0,
+   "swap_ram_bytes": 0.0,
+   "swap_disk_bytes": 0.0,
+   "swap_written_bytes_total": 0.0,
+   "swap_read_bytes_total": 0.0
+  },
+  "alone": {
+   "num_preemptions_total": 0.0,
+   "swap_outs_total": 4.0,
+   "swap_ins_total": 0.0,
+   "swap_lost_total": 0.0,
+   "swap_ram_bytes": 2013265920.0,
+   "swap_disk_bytes": 1342177280.0,
+   "swap_written_bytes_total": 1342177280.0,
+   "swap_read_bytes_total": 0.0
+  },
+  "together": {
+   "num_preemptions_total": 0.0,
+   "swap_outs_total": 15.0,
+   "swap_ins_total": 10.0,
+   "swap_lost_total": 3.0,
+   "swap_ram_bytes": 1342177280.0,
+   "swap_disk_bytes": 671088640.0,
+   "swap_written_bytes_total": 6425673728.0,
+   "swap_read_bytes_total": 7482638336.0
+  },
+  "second": {
+   "num_preemptions_total": 0.0,
+   "swap_outs_total": 45.0,
+   "swap_ins_total": 37.0,
+   "swap_lost_total": 5.0,
+   "swap_ram_bytes": 1342177280.0,
+   "swap_disk_bytes": 1342177280.0,
+   "swap_written_bytes_total": 8438939648.0,
+   "swap_read_bytes_total": 8153726976.0
+  }
+ },
+ "together_s": 92.4,
+ "second_turn_s": 129.9,
+ "alone": [
+  {
+   "prompt": 164581,
+   "cached": 0,
+   "out": 1200,
+   "ttft": 40.6,
+   "wall": 45.3
+  },
+  {
+   "prompt": 164438,
+   "cached": 0,
+   "out": 1200,
+   "ttft": 40.7,
+   "wall": 45.7
+  },
+  {
+   "prompt": 164556,
+   "cached": 0,
+   "out": 1200,
+   "ttft": 41.0,
+   "wall": 45.7
+  },
+  {
+   "prompt": 164590,
+   "cached": 0,
+   "out": 1200,
+   "ttft": 41.1,
+   "wall": 45.8
+  },
+  {
+   "prompt": 164412,
+   "cached": 0,
+   "out": 1200,
+   "ttft": 41.1,
+   "wall": 46.5
+  },
+  {
+   "prompt": 164486,
+   "cached": 0,
+   "out": 1200,
+   "ttft": 41.0,
+   "wall": 46.0
+  }
+ ],
+ "together": [
+  {
+   "prompt": 164581,
+   "cached": 163840,
+   "out": 1200,
+   "ttft": 4.9,
+   "wall": 41.3,
+   "same": true
+  },
+  {
+   "prompt": 164438,
+   "cached": 163840,
+   "out": 1200,
+   "ttft": 30.4,
+   "wall": 36.5,
+   "same": true
+  },
+  {
+   "prompt": 164556,
+   "cached": 163840,
+   "out": 1200,
+   "ttft": 4.5,
+   "wall": 49.6,
+   "same": true
+  },
+  {
+   "prompt": 164590,
+   "cached": 0,
+   "out": 1200,
+   "ttft": 87.7,
+   "wall": 92.4,
+   "same": true
+  },
+  {
+   "prompt": 164412,
+   "cached": 163840,
+   "out": 1200,
+   "ttft": 9.4,
+   "wall": 58.2,
+   "same": true
+  },
+  {
+   "prompt": 164486,
+   "cached": 163840,
+   "out": 1200,
+   "ttft": 21.7,
+   "wall": 58.5,
+   "same": true
+  }
+ ],
+ "second": [
+  {
+   "prompt": 165805,
+   "cached": 163840,
+   "out": 105,
+   "ttft": 0.8,
+   "wall": 1.7,
+   "facts": 8,
+   "lost": []
+  },
+  {
+   "prompt": 165662,
+   "cached": 0,
+   "out": 105,
+   "ttft": 63.3,
+   "wall": 69.0,
+   "facts": 8,
+   "lost": []
+  },
+  {
+   "prompt": 165780,
+   "cached": 0,
+   "out": 105,
+   "ttft": 88.1,
+   "wall": 89.0,
+   "facts": 8,
+   "lost": []
+  },
+  {
+   "prompt": 165814,
+   "cached": 163840,
+   "out": 105,
+   "ttft": 2.6,
+   "wall": 3.5,
+   "facts": 8,
+   "lost": []
+  },
+  {
+   "prompt": 165636,
+   "cached": 163840,
+   "out": 105,
+   "ttft": 8.4,
+   "wall": 9.3,
+   "facts": 8,
+   "lost": []
+  },
+  {
+   "prompt": 165710,
+   "cached": 0,
+   "out": 105,
+   "ttft": 129.4,
+   "wall": 129.8,
+   "facts": 8,
+   "lost": []
+  }
+ ]
+}

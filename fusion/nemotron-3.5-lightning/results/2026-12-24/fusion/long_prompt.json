@@ -1,0 +1,21 @@
+{
+ "model": "nemotron",
+ "effort": "none",
+ "date": "2026-12-24",
+ "runs": [
+  {
+   "tokens": 122607,
+   "cached": 0,
+   "seconds_to_first_word": 29.4,
+   "codes_found": 5,
+   "codes": 5
+  },
+  {
+   "tokens": 380575,
+   "cached": 0,
+   "seconds_to_first_word": 176.2,
+   "codes_found": 5,
+   "codes": 5
+  }
+ ]
+}
