@@ -18,11 +18,11 @@ Clones [Xenithium](https://github.com/Niluthon/xenithium) from its author into `
 scripts/apply_patches.sh
 ```
 
-It stops at the first problem and leaves Xenithium as it was. Twelve patches:
+It stops at the first problem and leaves Xenithium as it was. Thirteen patches:
 
 | patch | what it adds |
 |---|---|
-| 1, 2 | the Glimmer recipe's memory plan and format fixes, unchanged (patch 12 is its third) |
+| 1, 2 | the Glimmer recipe's memory plan and format fixes, unchanged (patches 12 and 13 are its other two) |
 | 3 | the [Qwen4 recipe](../../qwen4-35b-a3b/README.md)'s seven patches, carried to this commit as one. Nemotron uses its store for chats that do not fit the card |
 | 4 | the model in parts: its config, 4-bit weights in groups of 64, the Mamba-2 block, the ReLU expert block, tokenizer and chat format |
 | 5 | the whole model on Xenithium's runtime, without a drafter |
@@ -32,7 +32,8 @@ It stops at the first problem and leaves Xenithium as it was. Twelve patches:
 | 9 | whole chats move to RAM, then to a drive, and come back without being read again |
 | 10 | what sixteen agents found: exact prompt attention, no starving of long reads, swap memory reserved at load, earlier thinking kept |
 | 11 | tool calls are read by their tokens, so a file that quotes tool calls arrives whole |
-| 12 | the Docker image builds with xgrammar, and the number of build jobs is a setting |
+| 12 | Glimmer's parser: a tool message cut at the token limit is not completed from quoted closing tags. It does not touch Nemotron's replies |
+| 13 | the Docker image builds with xgrammar, and the number of build jobs is a setting |
 
 The message at the top of each patch file says what it changes and what was measured. Numbers in those messages are from the build of that step and have
 no raw file here unless [the results](RESULTS.md) name one. Patches 1 to 3 are there because our build has them: the numbers on

@@ -29,7 +29,8 @@ For Muse Glimmer 1.5, which Xenithium itself supports (the work of [munikor](htt
 |---|---|
 | 1. memory plan | plans one card's context pool at its real size: it had counted all 52 layers for every token instead of 13 |
 | 2. formats and quoted tool calls | a JSON format or a forced tool works with thinking on; a file that quotes tool calls is not cut short |
-| 3. Docker image | as patch 8 above |
+| 3. cut tool messages | a reply that stops at its token limit inside a tool call is no longer returned as a finished call when its file had quoted one: the file would have ended inside the quote |
+| 4. Docker image | as patch 8 above |
 
 For Nemotron 3.5 Lightning, which Xenithium does not run. The recipe's first three patches are the two Glimmer patches above and the seven Qwen4 patches
 carried to its commit as one; then:
@@ -44,7 +45,8 @@ carried to its commit as one; then:
 | 9. long chats | patch 4 of Qwen4 for this model: whole chats move to RAM, then to a drive |
 | 10. what sixteen agents found | exact prompt attention, a long read no longer starves, swap memory reserved at load, earlier thinking kept in the prompt |
 | 11. tool calls | a real tool call is told from a quoted one by its token, as patch 7 above does for Qwen4. This model's tokenizer does not mark those tokens as special, so the engine had read its replies as plain text |
-| 12. Docker image | as patch 8 above |
+| 12. cut tool messages | Glimmer's patch 3 above |
+| 13. Docker image | as patch 8 above |
 
 ## Recipes
 

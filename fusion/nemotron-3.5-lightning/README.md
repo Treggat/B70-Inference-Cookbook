@@ -3,7 +3,7 @@
 [Back to the chapter](../README.md)
 
 NVIDIA's Nemotron 3.5 Lightning 30B-A3B on one Intel Arc Pro B70: text and tool calls, with thinking budgets, sixteen remembered chats and up to 400,000
-tokens in one. Xenithium does not run this model; eight of the twelve patches here add it. Since 2026-12-24 it is the model behind our coding agents, in place of
+tokens in one. Xenithium does not run this model; eight of the thirteen patches here add it. Since 2026-12-24 it is the model behind our coding agents, in place of
 the [vLLM recipe](../../vllm/nemotron-3.5-lightning/README.md).
 
 In short: it writes faster than our vLLM setup at 1, 4 and 10 chats, is as often right on the 700 graded questions, is as close to the model by perplexity, and
@@ -53,7 +53,8 @@ four-chat ranges are the spread over the four chats of one run. Everything else 
 
 **Measured on our own build** of the engine: the same Xenithium commit with these patches, plus two private changes that the patches leave out (a redirect to
 our web console, and names of our machines in comments). The tool call row is from the build with patch 11. Every other number is from a build without it;
-speed and perplexity were measured again with it and did not move, and the graded questions, the honesty tests and the agent run were not repeated. Xenithium with only these patches compiles without a warning and passes its 51 CPU tests; we have not run it on a card, and have not built the Docker image.
+speed and perplexity were measured again with it and did not move, and the graded questions, the honesty tests and the agent run were not repeated. Patch 12
+is for Glimmer's replies and was added after all of them. Xenithium with only these patches compiles without a warning and passes its 51 CPU tests; we have not run it on a card, and have not built the Docker image.
 
 Do not compare the perplexity with another model's: each splits the text into different tokens. [docs/RESULTS.md](docs/RESULTS.md) has the conditions, the
 honesty tests and the raw files.
@@ -117,7 +118,7 @@ MODEL="$MODEL" DRAFTER="$DRAFTER" serve/serve-nemotron.sh
 | `bench/` | the tests of the results sheet, plain Python: `sanity.py` first, then `speed.py`, `long_prompt.py`, `many_chats.py`, `quoted_calls.py`, `perplexity.py`; `client.py` is what they share, `data/` their fixed prompts |
 | `docs/` | the recipe, the results and the pitfalls |
 | `results/` | raw numbers of the runs, without the generated text |
-| `patches/` | twelve patches for the pinned commit, with Xenithium's `LICENSE` and `NOTICE`; the message at the top of each says what it changes |
+| `patches/` | thirteen patches for the pinned commit, with Xenithium's `LICENSE` and `NOTICE`; the message at the top of each says what it changes |
 | `scripts/` | fetch, apply, build |
 | `serve/` | the launcher and its settings |
 
@@ -127,7 +128,7 @@ MODEL="$MODEL" DRAFTER="$DRAFTER" serve/serve-nemotron.sh
 - **[NVIDIA](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16)** for the model and its MTP layer.
 - **[useful-quants](https://huggingface.co/useful-quants/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-W4A16)** for the 4-bit weights.
 - **[vLLM](https://github.com/vllm-project/vllm)**, whose NemotronH model and grouped expert kernel the port was checked against.
-- **[munikor](https://github.com/Niluthon/xenithium/pull/96)** and the others who brought Glimmer to Xenithium: three of the patches (1, 2 and 12) are also the Glimmer recipe's.
+- **[munikor](https://github.com/Niluthon/xenithium/pull/96)** and the others who brought Glimmer to Xenithium: four of the patches (1, 2, 12 and 13) are also the Glimmer recipe's.
 - **[Vcvzgbzz](https://github.com/Vcvzgbzz/qwen4-35b-3Ab-b70-cookbook)** for the shapes of the speed tests. The prompts are our own.
 - **[Project Gutenberg](https://www.gutenberg.org/)** for the prose of the perplexity test, *The Hound of the Baskervilles*.
 - **[xgrammar](https://github.com/mlc-ai/xgrammar)**, which Xenithium uses for some output formats.
