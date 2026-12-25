@@ -37,7 +37,8 @@ Speeds are tokens per second after the first token, thinking included.
 cannot load, so perplexity and right answers will compare engine and weights together.
 
 **Measured on our own build** of the engine: the same Xenithium commit with these patches, and with our Qwen4 patches, which Glimmer does not use.
-Xenithium with only these three patches compiles without a warning and passes its 47 CPU tests; we have not run it on a card, and have not built the Docker image.
+Xenithium with only these four patches compiles without a warning and passes its 47 CPU tests; we have not run it on a card, and have not built the Docker image.
+Patch 3 was added on 2026-12-24, after these measurements: it changes only how a reply cut at its token limit is read.
 
 Do not compare the perplexity with another model's: each splits the text into different tokens. [docs/RESULTS.md](docs/RESULTS.md) has the conditions and raw files.
 
@@ -98,7 +99,7 @@ MODEL="$MODEL" DRAFTER="$DRAFTER" serve/serve-glimmer.sh
 | `bench/` | the tests of the results sheet, plain Python: `sanity.py` first, then `formats.py`, `speed.py`, `long_prompt.py`, `many_chats.py`, `quoted_calls.py`, `perplexity.py`; `again.py` repeats graded questions that hit the token cap; `client.py` is what they share, `data/` their fixed prompts |
 | `docs/` | the recipe, the results and the pitfalls |
 | `results/` | raw numbers of every run, without the generated text |
-| `patches/` | three patches for the pinned commit, with Xenithium's `LICENSE` and `NOTICE`; the message at the top of each says what it changes |
+| `patches/` | four patches for the pinned commit, with Xenithium's `LICENSE` and `NOTICE`; the message at the top of each says what it changes |
 | `scripts/` | fetch, apply, build, and `relay_weights.py` for the weights |
 | `serve/` | the launcher and its settings |
 

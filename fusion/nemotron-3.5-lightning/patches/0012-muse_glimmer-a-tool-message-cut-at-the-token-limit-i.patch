@@ -1,0 +1,149 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Treggat <taggert2222@gmail.com>
+Date: Thu, 24 Dec 2026 20:25:25 -0700
+Subject: [PATCH] muse_glimmer: a tool message cut at the token limit is not
+ completed from quoted closing tags
+
+A reply that stopped at its token limit inside a tool message was returned as a complete call when the value had
+already quoted a whole call: the unfinished text went to message_calls(), which took the quoted
+"</atem:parameter></atem:invoke>" for the call's own end. A write_file then wrote a file that stopped inside the quote
+(content "See ...Hello" for "See <a whole quoted call> and mo"), with nothing to say it was short.
+
+The Muse parser now takes the server's cut() (it ignored it), and a cut message guesses nothing: a call counts only
+when its own end is there, outside a quote. A call that was complete before the cut, and the calls before a cut one
+in the same message, are still returned. A reply the model ended itself is read as before.
+
+Also: without the tools' schemas, a second call in one message was read into the first call's last value, since an
+offered tool could not be told from a quoted name. There any call that follows outside a quote now ends the one
+before. With schemas, a following call to a tool that was not offered still counts as quoted text: that is what keeps
+a file with made-up example calls whole.
+
+Tests (chat): cut after a quoted call, cut at the end of a quoted call, cut after the whole message, cut in the
+second call of a message, each in pieces of 1 and 7 bytes and whole; two calls without schemas. Before: 10 of the new
+checks failed. Not run on a card.
+
+Co-Authored-By: Claude <claude@treggat.us>
+---
+ src/text/chat/parser_muse.cpp | 20 +++++++++++++-------
+ tests/test_chat.cpp           | 33 +++++++++++++++++++++++++++++++++
+ 2 files changed, 46 insertions(+), 7 deletions(-)
+
+diff --git a/src/text/chat/parser_muse.cpp b/src/text/chat/parser_muse.cpp
+index 24ddb71..b340543 100644
+--- a/src/text/chat/parser_muse.cpp
++++ b/src/text/chat/parser_muse.cpp
+@@ -68,7 +68,10 @@ const Value *function_of(const Value *tools, std::string_view name) {
+ // closing tags; before that, a value ends where a parameter not yet given or another call to an offered tool follows,
+ // unless it stands in a quoted "<atem:function_calls>" that is still open. A quote the value never closes would hide the
+ // call's own next parameter: then the last one after it that the tool has.
+-std::vector<std::string> message_calls(std::string_view body, const Value *tools) {
++// cut: the message stopped at the token limit. Its last closing tags may then be quoted ones with the rest of the value
++// lost, so nothing is guessed: a call counts only when its own end is there, outside a quote. Without the tools' schemas
++// an offered tool cannot be told from a quoted name: any call that follows outside a quote ends the one before.
++std::vector<std::string> message_calls(std::string_view body, const Value *tools, bool cut = false) {
+   std::vector<std::string> calls;
+   while (!body.empty() && is_space(body.back())) body.remove_suffix(1);
+   std::string_view tail = body;  // the message without its wrapper's end: "</atem:invoke>" is last then
+@@ -112,13 +115,13 @@ std::vector<std::string> message_calls(std::string_view body, const Value *tools
+             last = p;
+             const size_t e = skip_space(tail, o + kInvokeClose.size());
+             if (e >= tail.size()) {  // the end of the message
+-              if (quote && late_end != npos) break;
++              if (quote && (cut || late_end != npos)) break;
+               end = p, next = npos, closed = true;
+               break;
+             }
+             if (quote || !starts_with(tail.substr(e), kInvokeOpen)) continue;
+             const size_t g = tail.find('>', e);
+-            if (g == npos || !function_of(tools, name_attr(tail.substr(e, g - e + 1)))) continue;
++            if (g == npos || (tools && !function_of(tools, name_attr(tail.substr(e, g - e + 1))))) continue;
+             end = p, next = e, closed = true;
+             break;
+           }
+@@ -134,6 +137,7 @@ std::vector<std::string> message_calls(std::string_view body, const Value *tools
+           if (props && props->get(key)) late_end = p, late_next = o;
+         }
+       }
++      if (end == npos && cut) return calls;  // the rest of the value is lost: no guess at where it would have ended
+       if (end == npos && late_end != npos) end = late_end, next = late_next;
+       if (end == npos && last != npos) end = last, closed = true;  // text after the closing tags: the last ones there are
+       if (end == npos) return calls;                               // unfinished
+@@ -204,11 +208,13 @@ class MuseParser final : public text::OutputParser {
+     if (channel_ == Channel::initial && !starts_with(h, "to=") && !starts_with(h, "assistant to="))
+       inner_->feed(header_, out);
+     if (channel_ == Channel::legacy && !buf_.empty()) inner_->feed(buf_, out);
+-    if (channel_ == Channel::tool) tool_message(out);
++    if (channel_ == Channel::tool) tool_message(out, cut_);
+     inner_->finish(out);
+     restore(out, from);
+   }
+ 
++  void cut() override { cut_ = true; }  // (not passed on: the inner parser is fed whole calls only)
++
+   int tool_calls() const override { return inner_->tool_calls(); }
+   bool tool_markup() const override { return inner_->tool_markup(); }
+ 
+@@ -269,8 +275,8 @@ class MuseParser final : public text::OutputParser {
+     for (size_t i = from; i < out.size(); ++i) unmask(out[i].text);
+   }
+ 
+-  void tool_message(std::vector<text::Delta> &out) {
+-    for (const std::string &xml : message_calls(buf_, schemas_)) inner_->feed(xml, out);
++  void tool_message(std::vector<text::Delta> &out, bool cut = false) {
++    for (const std::string &xml : message_calls(buf_, schemas_, cut)) inner_->feed(xml, out);
+     buf_.clear();
+   }
+ 
+@@ -328,7 +334,7 @@ class MuseParser final : public text::OutputParser {
+   MuseParserOptions o_;
+   bool thinking_, tools_;
+   const Value *schemas_;
+-  bool first_ = true, seen_self_ = false, seen_visible_ = false;
++  bool first_ = true, seen_self_ = false, seen_visible_ = false, cut_ = false;
+   std::string header_;
+   std::unique_ptr<text::OutputParser> inner_;
+   std::string buf_;
+diff --git a/tests/test_chat.cpp b/tests/test_chat.cpp
+index db6c00f..24fc437 100644
+--- a/tests/test_chat.cpp
++++ b/tests/test_chat.cpp
+@@ -328,6 +328,39 @@ void muse_cases() {
+   recovery_case(*fmt, "muse/cut inside a quoted call", true, &files,
+                 plan + "<|start|>assistant to=write_file<|message|><atem:function_calls>\n<atem:invoke name=\"write_file\">\n" + param("path", "a") + "<atem:parameter name=\"content\">See " + quoted.substr(0, quoted.find("Hello")),
+                 want_of("Check.", "", {}));
++  {  // a reply cut at its token limit: a call counts only with its own end. The quoted closing tags of a value whose rest is lost are not it
++    const std::string open_msg = plan + "<|start|>assistant to=write_file<|message|><atem:function_calls>\n<atem:invoke name=\"write_file\">\n" + param("path", "a");
++    struct Cut { const char *what; std::string reply; bool cut; int calls; std::string content; };
++    const Cut cuts[] = {
++        {"cut after a quoted call", open_msg + "<atem:parameter name=\"content\">See " + quoted + " and mo", true, 0, ""},
++        {"cut at the end of a quoted call", open_msg + "<atem:parameter name=\"content\">See " + quoted, true, 0, ""},
++        {"the same reply, ended by the model", open_msg + "<atem:parameter name=\"content\">See " + quoted + " and mo", false, 1, "See <atem:function_calls>\n<atem:invoke name=\"write_file\">\n<atem:parameter name=\"path\">example.txt</atem:parameter>\n<atem:parameter name=\"content\">Hello"},
++        {"cut after the whole message", plan + to_tool("write_file", invoke("write_file", param("path", "a") + param("content", "See " + quoted + " end"))), true, 1, "See " + quoted + " end"},
++        {"cut in the second call of a message", plan + to_tool("write_file", invoke("write_file", param("path", "a") + param("content", "1")) + "<atem:invoke name=\"write_file\">\n" + param("path", "b") + "<atem:parameter name=\"content\">See " + quoted + " and mo").substr(0, std::string::npos), true, 1, "1"},
++    };
++    for (const Cut &c : cuts)
++      for (const size_t step : {size_t{1}, size_t{7}, c.reply.size()}) {
++        auto p = fmt->parser(true, &files);
++        std::vector<text::Delta> out;
++        for (size_t i = 0; i < c.reply.size(); i += step) p->feed(std::string_view(c.reply).substr(i, step), out);
++        if (c.cut) p->cut();
++        p->finish(out);
++        int n = 0;
++        std::string content;
++        for (const auto &x : out)
++          if (json::Value v; x.kind == text::Delta::tool_args && json::parse(x.text, v) && n++ == 0 && v.get_string("content")) content = *v.get_string("content");
++        check(n == c.calls && content == c.content, std::string("muse/") + c.what + " (pieces of " + std::to_string(step) + "): " + std::to_string(n) + " calls, content " + show(content));
++      }
++    // without the tools' schemas a second call in the message is a call of its own, whatever its name
++    auto p = fmt->parser(true, true);
++    std::vector<text::Delta> out;
++    p->feed(plan + to_tool("write_file", invoke("write_file", param("path", "a") + param("content", "1")) + invoke("other", param("x", "2"))), out);
++    p->finish(out);
++    std::string names;
++    for (const auto &x : out)
++      if (x.kind == text::Delta::tool_start) names += "[" + x.text + "]";
++    check(names == "[write_file][other]", "muse/no schemas: two calls in one message stay two: " + names);
++  }
+ 
+   auto parser = fmt->parser(true, &tools);
+   std::vector<text::Delta> d;

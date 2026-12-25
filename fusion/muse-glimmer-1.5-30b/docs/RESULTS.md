@@ -2,6 +2,11 @@
 
 The summary is the [results sheet](../README.md#results-sheet) on the recipe page. Newest first.
 
+## 2026-12-24: patch 3, CPU tests
+
+Xenithium `f1cdf12` with this recipe's four patches, built the same way: no compiler warnings, 47 of 47 CPU tests pass, with the new cases of patch 3 among the
+chat test's checks. Not run on a card. Every number below is from a build without patch 3, which changes only how a reply cut at its token limit is read.
+
 ## 2026-12-23: the patched public engine, CPU tests
 
 Xenithium `f1cdf12` with only this recipe's three patches, built without Docker with the compiler and libraries of our own build, xgrammar on: no compiler warnings, 47 of 47
